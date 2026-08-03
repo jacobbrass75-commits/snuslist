@@ -15,6 +15,7 @@ Complete this card for each release. Blank fields are a stop condition. The auth
 | Tax configuration |  |  |  |  |
 | Identity and address providers |  |  |  |  |
 | Email, maintenance, and on-call operations |  |  |  |  |
+| Final Snus-branded customer domain and social metadata |  |  |  |  |
 | Final privacy, sales, promotion, and renewal terms |  |  |  |  |
 | Go / no-go decision |  |  |  |  |
 
@@ -38,7 +39,7 @@ Final counsel-approved Terms, Privacy Notice, delivery/refusal/refund rules, sup
 
 After counsel approves both pages, mark their release metadata `final`, assign non-preview versions, run `npm run policy:digest`, and store the printed `policy-sha256:...` value as the `final_policies.evidence_ref`. Set `POLICY_DOCUMENT_DIGEST` to the 64-character digest only. After deployment, fetch `/policy-release.json` and verify its status, document versions, digest, and evidence reference match the approved record before changing either runtime switch.
 
-The private build intentionally ships `noindex,nofollow` and a disallow-all `robots.txt`. At an authorized public launch, update the canonical/social origin to the final customer domain, replace both indexing blocks, add the public sitemap, and verify the resulting source through an external crawler before announcing the URL.
+The private build intentionally ships `noindex,nofollow` and a disallow-all `robots.txt`. Its Sites preview hostname still contains the deprecated prototype word `snooze`; never advertise or publicly launch on that hostname. Before an authorized public launch, attach a Snus-branded customer domain, update every canonical/Open Graph/Twitter origin to that exact domain, replace both indexing blocks, add the public sitemap, and verify the resulting source through an external crawler before announcing the URL.
 
 ## 2. Product and supply chain
 

@@ -50,6 +50,30 @@ test("customer-facing identity, Boulder map, and 100-person cap are explicit", (
   assert.match(worker, /full: waitlist\.full/);
 });
 
+test("every customer surface uses the Snus brand", () => {
+  const customerFiles = [
+    "index.html",
+    "legal.html",
+    "privacy.html",
+    "terms.html",
+    "order-confirmation.html",
+    "subscription.html",
+    "under-21.html",
+    "ops.html",
+    "app.js",
+    "scroll-world.js",
+    "order-confirmation.js",
+    "subscription.js",
+    "ops.js"
+  ];
+  const legacyPrivatePreviewOrigin = "https://snooze-supply-colorado.jabis2cool.chatgpt.site";
+
+  for (const file of customerFiles) {
+    const source = readFileSync(resolve(root, file), "utf8").replaceAll(legacyPrivatePreviewOrigin, "");
+    assert.doesNotMatch(source, /\bsnooze\b/i, `${file} must use Snus, never Snooze`);
+  }
+});
+
 test("source HTML does not reference missing local assets", () => {
   const pages = ["index.html", "legal.html", "privacy.html", "terms.html", "order-confirmation.html", "subscription.html", "ops.html", "under-21.html"];
   for (const page of pages) {
