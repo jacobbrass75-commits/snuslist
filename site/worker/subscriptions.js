@@ -306,7 +306,7 @@ async function createRenewalOrder(subscription, renewal, invoice, event, env) {
   const statusUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(statusToken)}`;
   const [confirmation, operator] = await Promise.all([
     encryptText(JSON.stringify({
-      template: "snooze-order-confirmation", email, recipientName, orderReference,
+      template: "snus-order-confirmation", email, recipientName, orderReference,
       items: renewal.items.map((item) => ({ sku: item.sku, name: item.product_name, quantity: item.quantity, unitAmount: item.unit_amount })),
       totals: { subtotalAmount: renewal.subtotalAmount, discountAmount: 0, deliveryAmount: renewal.deliveryAmount, taxAmount: renewal.taxAmount, totalAmount: renewal.totalAmount, currency: "usd" },
       mode: "subscription_renewal", cadenceDays: subscription.cadence_days,
@@ -314,7 +314,7 @@ async function createRenewalOrder(subscription, renewal, invoice, event, env) {
       message: "Your monthly renewal payment is confirmed. Delivery is not scheduled until the route team completes its review."
     }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${confirmationId}`),
     encryptText(JSON.stringify({
-      template: "snooze-operator-new-order", email: env.OPERATIONS_EMAIL, orderReference,
+      template: "snus-operator-new-order", email: env.OPERATIONS_EMAIL, orderReference,
       serviceZip: subscription.service_zip, itemCount: renewal.items.reduce((sum, item) => sum + Number(item.quantity), 0),
       totalAmount: renewal.totalAmount, currency: "usd", mode: "subscription_renewal", operationsUrl
     }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${operatorId}`)
@@ -426,12 +426,12 @@ async function markRenewalPaidException(subscription, invoice, eventId, value, e
   const statusUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(statusToken)}`;
   const [operatorPayload, customerPayload] = await Promise.all([
     encryptText(JSON.stringify({
-    template: "snooze-operator-paid-exception", email: env.OPERATIONS_EMAIL,
+    template: "snus-operator-paid-exception", email: env.OPERATIONS_EMAIL,
     checkoutReference: publicSubscriptionReference(subscription.id), orderReference, invoiceRef, eventId, code,
     operationsUrl: `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`
     }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${operatorOutboxId}`),
     encryptText(JSON.stringify({
-      template: "snooze-order-paid-exception",
+      template: "snus-order-paid-exception",
       email,
       orderReference,
       statusUrl,

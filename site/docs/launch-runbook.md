@@ -20,7 +20,9 @@ Complete this card for each release. Blank fields are a stop condition. The auth
 
 Controlled launch sequence: keep subscriptions and promotions off; confirm the route desk reports no blockers; enable one-time checkout for one preselected verified adult; place one low-value sandbox/live-authorized order; verify provider payment, D1 order, inventory lot, both emails, route scheduling, attended handoff, and the audit trail; then decide whether to continue.
 
-Rollback immediately if there is a paid exception, provider/D1 mismatch, terminal notification, identity or address uncertainty, expired evidence, inventory mismatch, maintenance gap, or unexplained customer-status error. Disable `LIVE_CHECKOUT_ENABLED`, preserve payment and audit records, stop new scheduling, notify the owner/on-call operator, reconcile affected customers without requesting duplicate payment, and record the incident and restart approval.
+Rollback immediately if there is a paid exception, provider/D1 mismatch, terminal notification, identity or address uncertainty, expired evidence, inventory mismatch, maintenance gap, or unexplained customer-status error. Use the route desk's pause-only emergency stop first, then disable `LIVE_CHECKOUT_ENABLED`; preserve payment and audit records, stop new scheduling, notify the owner/on-call operator, reconcile affected customers without requesting duplicate payment, and record the incident and restart approval.
+
+The durable `site_settings.commerce_paused` latch defaults to paused and blocks new checkout independently of the deployment switch. The route desk can move it only from unpaused to paused and writes one immutable `commerce.checkout_paused` audit event with the incident reason and evidence reference. It never cancels paid orders, releases reservations, or interrupts fulfillment. Resuming requires a deployment administrator to confirm a blocker-free preflight, record a separate restart approval in the incident log and immutable audit trail, clear the latch through the controlled database procedure, and enable `LIVE_CHECKOUT_ENABLED` last. Never add a low-friction resume action to the route desk.
 
 ## 1. Business and licensing
 
@@ -123,7 +125,7 @@ Recurring billing must remain disabled until a reviewed pre-charge capacity allo
 6. Review all policy pages and remove `noindex` only when the public operation is authorized.
 7. Configure the platform scheduled handler every minute or use an authenticated maintenance call; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed. Bounded batches intentionally spread a 100-member private drop over several invocations.
 8. Confirm the production Worker is on Workers Paid before setting `WORKERS_PAID_PLAN_CONFIRMED=true`; the application stays fail-closed on the 50-query D1 Free limit.
-9. Document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED` immediately.
+9. Document secret rotation and rollback, identify the route-desk operators who can engage the durable checkout pause immediately, and identify the deployment administrator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED`.
 10. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, invoice-backed lots, and evidenced attended route slots. Never seed fictional production inventory or capacity.
 11. Enable required D1 compliance controls with evidence and expiry dates.
-12. Enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, route-capacity, and delivery records.
+12. After the owner go/no-go, record restart approval, clear the durable checkout pause through the controlled database procedure, enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, route-capacity, and delivery records.

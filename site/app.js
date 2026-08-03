@@ -1,4 +1,4 @@
-const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
+const config = window.SNUS_CONFIG || { apiBase: "/api/v1" };
 const sessionStore = createSessionStore();
 
 const story = {
@@ -159,7 +159,7 @@ async function loadStorefront() {
     const payload = await apiFetch("/storefront", { method: "GET" });
     const supportEmail = String(payload.support?.email || "").trim();
     if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) {
-      sessionStore.setItem("snooze-support-email", supportEmail);
+      sessionStore.setItem("snus-support-email", supportEmail);
       const footerSupport = document.getElementById("footer-support");
       const footerSupportLink = document.getElementById("footer-support-link");
       footerSupportLink.textContent = supportEmail;
@@ -340,7 +340,7 @@ function setupAgeGate() {
   const error = document.getElementById("age-error");
 
   ageGate.addEventListener("cancel", (event) => {
-    if (sessionStore.getItem("snooze-age-gate") !== "passed") event.preventDefault();
+    if (sessionStore.getItem("snus-age-gate") !== "passed") event.preventDefault();
   });
 
   form.addEventListener("submit", (event) => {
@@ -350,11 +350,11 @@ function setupAgeGate() {
       confirmation.focus();
       return;
     }
-    sessionStore.setItem("snooze-age-gate", "passed");
+    sessionStore.setItem("snus-age-gate", "passed");
     ageGate.close();
   });
 
-  if (sessionStore.getItem("snooze-age-gate") === "passed") {
+  if (sessionStore.getItem("snus-age-gate") === "passed") {
     if (ageGate.open) ageGate.close();
     return;
   }
@@ -644,7 +644,7 @@ function setupCart() {
   const monthlyMode = document.getElementById("monthly-mode");
   const recurringConsent = document.getElementById("recurring-consent");
   monthlyMode.addEventListener("change", () => {
-    sessionStore.removeItem("snooze-checkout-key");
+    sessionStore.removeItem("snus-checkout-key");
     if (monthlyMode.checked) {
       if (!subscriptionCartDetails([...state.cart.entries()]).eligible) {
         monthlyMode.checked = false;
@@ -664,9 +664,9 @@ function setupCart() {
   });
   recurringConsent.addEventListener("change", () => {
     state.purchase.recurringConsent = state.purchase.mode === "subscription" && recurringConsent.checked;
-    sessionStore.removeItem("snooze-checkout-key");
+    sessionStore.removeItem("snus-checkout-key");
     if (state.purchase.recurringConsent) persistPurchaseChoiceForReturn();
-    else sessionStore.removeItem("snooze-purchase-choice");
+    else sessionStore.removeItem("snus-purchase-choice");
     document.getElementById("checkout-note").textContent = state.purchase.recurringConsent
       ? "Monthly renewal authorized. Verify the delivery address to continue."
       : "Review and accept the monthly renewal authorization to continue.";
@@ -777,7 +777,9 @@ function renderCart() {
     (monthlyMode && !state.purchase.recurringConsent) ||
     (state.checkout.turnstileRequired && !state.checkout.flowReady && !state.checkout.turnstileToken);
   checkoutButton.textContent = checkoutButtonLabel();
-  document.getElementById("checkout-details-form").setAttribute("aria-busy", String(state.checkout.busy));
+  const checkoutForm = document.getElementById("checkout-details-form");
+  checkoutForm.setAttribute("aria-busy", String(state.checkout.busy));
+  checkoutForm.inert = state.checkout.busy;
   const route = document.getElementById("checkout-route");
   route.classList.toggle("is-verified", state.checkout.deliveryVerified);
   route.textContent = state.checkout.route
@@ -867,24 +869,15 @@ async function handleCheckout() {
         form.reportValidity();
         throw userError("Enter the verified recipient and physical Colorado delivery address.");
       }
-      const formData = new FormData(form);
+      const deliveryPayload = checkoutDeliveryPayload(form);
+      const deliveryFingerprint = JSON.stringify(deliveryPayload);
       const grant = await apiFetch("/checkout/delivery-grants", {
         method: "POST",
-        body: JSON.stringify({
-          recipientName: formData.get("recipientName"),
-          email: formData.get("email"),
-          phone: formData.get("phone"),
-          line1: formData.get("line1"),
-          line2: formData.get("line2"),
-          city: formData.get("city"),
-          state: "CO",
-          postalCode: formData.get("postalCode"),
-          country: "US",
-          acceptPolicies: formData.get("acceptPolicies") === "on",
-          privacyPolicyVersion: state.privacyPolicyVersion,
-          termsVersion: state.termsVersion
-        })
+        body: JSON.stringify(deliveryPayload)
       });
+      if (deliveryFingerprint !== JSON.stringify(checkoutDeliveryPayload(form))) {
+        throw userError("Delivery details changed during verification. Review them and verify the address again.");
+      }
       state.checkout.deliveryVerified = grant.verified === true;
       state.checkout.addressConfirmed = false;
       state.checkout.normalizedAddress = grant.normalizedAddress || null;
@@ -915,7 +908,7 @@ async function handleCheckout() {
       if (!age.url) throw userError("Identity verification could not be opened.");
       state.checkout.ageStatus = "pending";
       persistPurchaseChoiceForReturn();
-      sessionStore.setItem("snooze-checkout-return", "pending");
+      sessionStore.setItem("snus-checkout-return", "pending");
       window.location.assign(age.url);
       return;
     }
@@ -927,6 +920,24 @@ async function handleCheckout() {
     state.checkout.busy = false;
     renderCart();
   }
+}
+
+function checkoutDeliveryPayload(form) {
+  const formData = new FormData(form);
+  return {
+    recipientName: formData.get("recipientName"),
+    email: formData.get("email"),
+    phone: formData.get("phone"),
+    line1: formData.get("line1"),
+    line2: formData.get("line2"),
+    city: formData.get("city"),
+    state: "CO",
+    postalCode: formData.get("postalCode"),
+    country: "US",
+    acceptPolicies: formData.get("acceptPolicies") === "on",
+    privacyPolicyVersion: state.privacyPolicyVersion,
+    termsVersion: state.termsVersion
+  };
 }
 
 async function hydrateExistingFlow() {
@@ -1166,11 +1177,11 @@ function checkoutIdempotencyKey(items) {
     subscriptionTermsVersion: mode === "subscription" ? state.purchase.termsVersion : null
   });
   try {
-    const stored = JSON.parse(sessionStore.getItem("snooze-checkout-key") || "null");
+    const stored = JSON.parse(sessionStore.getItem("snus-checkout-key") || "null");
     if (stored?.signature === signature && /^[A-Za-z0-9._:-]{16,200}$/.test(stored.key || "")) return stored.key;
   } catch { /* Replace invalid browser state. */ }
   const key = crypto.randomUUID();
-  sessionStore.setItem("snooze-checkout-key", JSON.stringify({ signature, key }));
+  sessionStore.setItem("snus-checkout-key", JSON.stringify({ signature, key }));
   return key;
 }
 
@@ -1211,10 +1222,10 @@ function subscriptionCartDetails(entries) {
 
 function persistPurchaseChoiceForReturn() {
   if (state.purchase.mode !== "subscription" || !state.purchase.recurringConsent || !state.purchase.termsVersion) {
-    sessionStore.removeItem("snooze-purchase-choice");
+    sessionStore.removeItem("snus-purchase-choice");
     return;
   }
-  sessionStore.setItem("snooze-purchase-choice", JSON.stringify({
+  sessionStore.setItem("snus-purchase-choice", JSON.stringify({
     mode: "subscription",
     recurringConsent: true,
     termsVersion: state.purchase.termsVersion
@@ -1224,12 +1235,12 @@ function persistPurchaseChoiceForReturn() {
 function restorePurchaseChoiceForReturn() {
   const params = new URLSearchParams(window.location.search);
   const returning = params.has("verification") || params.has("checkout");
-  if (!returning || sessionStore.getItem("snooze-checkout-return") !== "pending") {
-    sessionStore.removeItem("snooze-purchase-choice");
+  if (!returning || sessionStore.getItem("snus-checkout-return") !== "pending") {
+    sessionStore.removeItem("snus-purchase-choice");
     return { mode: "one_time", recurringConsent: false, termsVersion: null };
   }
   try {
-    const stored = JSON.parse(sessionStore.getItem("snooze-purchase-choice") || "null");
+    const stored = JSON.parse(sessionStore.getItem("snus-purchase-choice") || "null");
     if (
       stored?.mode === "subscription" && stored.recurringConsent === true &&
       /^[A-Za-z0-9._:-]{8,100}$/.test(String(stored.termsVersion || ""))
@@ -1242,13 +1253,13 @@ function clearPurchaseChoice() {
   state.purchase.mode = "one_time";
   state.purchase.recurringConsent = false;
   state.purchase.termsVersion = null;
-  sessionStore.removeItem("snooze-purchase-choice");
-  sessionStore.removeItem("snooze-checkout-key");
+  sessionStore.removeItem("snus-purchase-choice");
+  sessionStore.removeItem("snus-checkout-key");
 }
 
 function restoreCart() {
   try {
-    const parsed = JSON.parse(sessionStore.getItem("snooze-cart") || "[]");
+    const parsed = JSON.parse(sessionStore.getItem("snus-cart") || "[]");
     if (!Array.isArray(parsed)) return new Map();
     return new Map(parsed.filter(([sku, quantity]) =>
       /^[A-Za-z0-9._-]{1,80}$/.test(String(sku)) && Number.isInteger(quantity) && quantity >= 1 && quantity <= 24
@@ -1259,7 +1270,7 @@ function restoreCart() {
 }
 
 function persistCart() {
-  sessionStore.setItem("snooze-cart", JSON.stringify([...state.cart.entries()]));
+  sessionStore.setItem("snus-cart", JSON.stringify([...state.cart.entries()]));
 }
 
 function resetCheckoutState({ preservePurchase = false } = {}) {
@@ -1272,10 +1283,10 @@ function resetCheckoutState({ preservePurchase = false } = {}) {
   state.checkout.route = null;
   state.checkout.paymentState = "not_started";
   clearCheckoutReturnState();
-  sessionStore.removeItem("snooze-checkout-key");
+  sessionStore.removeItem("snus-checkout-key");
   if (!preservePurchase) {
     clearPurchaseChoice();
-    sessionStore.removeItem("snooze-checkout-return");
+    sessionStore.removeItem("snus-checkout-return");
   }
 }
 

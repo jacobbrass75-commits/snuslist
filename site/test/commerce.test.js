@@ -17,10 +17,12 @@ function setFinalPolicyFixture() {
 function configuredEnv(overrides = {}) {
   const now = 1_800_000_000_000;
   const encodedKey = Buffer.alloc(32, 7).toString("base64");
-  const settings = overrides.settings || {
+  const settings = {
+    commerce_paused: 0,
     privacy_policy_version: "privacy-2026-08-02",
     terms_version: "terms-2026-08-02",
-    subscription_terms_version: "subscription-2026-08-03"
+    subscription_terms_version: "subscription-2026-08-03",
+    ...(overrides.settings || {})
   };
   const policyDigest = "a".repeat(64);
   const controls = overrides.controls || REQUIRED_COMMERCE_CONTROLS.map((control) => ({
@@ -125,6 +127,17 @@ function configuredEnv(overrides = {}) {
 test("commerce is fail-closed behind the runtime kill switch", async () => {
   const state = await getCommerceState({ LIVE_CHECKOUT_ENABLED: "false" }, 1_800_000_000_000);
   assert.deepEqual(state, { available: false, reason: "kill_switch" });
+});
+
+test("commerce is fail-closed behind the durable operator pause", async () => {
+  const env = configuredEnv({ settings: {
+    commerce_paused: 1,
+    privacy_policy_version: "privacy-2026-08-02",
+    terms_version: "terms-2026-08-02",
+    subscription_terms_version: "subscription-2026-08-03"
+  } });
+  assert.deepEqual(await getCommerceState(env, env.now), { available: false, reason: "operator_pause" });
+  assert.notEqual((await getCommerceState(env, env.now, env.now, null, { ignoreOperatorPause: true })).reason, "operator_pause");
 });
 
 test("commerce requires Turnstile to be explicitly enabled and fully configured", async () => {

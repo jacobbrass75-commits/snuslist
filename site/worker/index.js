@@ -34,7 +34,7 @@ import {
   reconcileExpiredStripeCheckouts,
   storefrontCheckoutContext
 } from "./commerce.js";
-import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
+import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, pauseOperationsCommerce, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
@@ -101,6 +101,11 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/readiness`) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return getOperationsReadiness(request, env);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/commerce/pause`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations-commerce-pause", 10, 15 * 60 * 1000);
+    return pauseOperationsCommerce(request, env);
   }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/provider-probes/stripe-webhook`) {
     assertSameOrigin(request);

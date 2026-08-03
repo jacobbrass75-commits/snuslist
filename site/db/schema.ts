@@ -12,6 +12,7 @@ export const siteSettings = sqliteTable(
     id: integer("id").primaryKey(),
     waitlistCapacity: integer("waitlist_capacity").notNull().default(100),
     waitlistOpen: integer("waitlist_open", { mode: "boolean" }).notNull().default(true),
+    commercePaused: integer("commerce_paused", { mode: "boolean" }).notNull().default(true),
     marketingConsentVersion: text("marketing_consent_version").notNull(),
     privacyPolicyVersion: text("privacy_policy_version").notNull(),
     termsVersion: text("terms_version").notNull(),

@@ -1,4 +1,4 @@
-const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
+const config = window.SNUS_CONFIG || { apiBase: "/api/v1" };
 
 const token = readAndRemoveManageToken();
 const main = document.getElementById("subscription-main");
@@ -119,7 +119,7 @@ function renderSubscription(subscription) {
 }
 
 function readAndRemoveManageToken() {
-  const storageKey = "snooze-subscription-manage-token";
+  const storageKey = "snus-subscription-manage-token";
   const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const query = new URLSearchParams(window.location.search);
   const queryCredential = query.get("token") || "";
@@ -202,7 +202,7 @@ async function hydrateSupportContact() {
 }
 
 function restoreSupportContact() {
-  try { showSupportContact(sessionStorage.getItem("snooze-support-email")); } catch { /* Network responses may still supply it. */ }
+  try { showSupportContact(sessionStorage.getItem("snus-support-email")); } catch { /* Network responses may still supply it. */ }
 }
 
 function showSupportContact(value) {
@@ -211,7 +211,7 @@ function showSupportContact(value) {
   supportLink.textContent = supportEmail;
   supportLink.href = `mailto:${supportEmail}`;
   support.hidden = false;
-  try { sessionStorage.setItem("snooze-support-email", supportEmail); } catch { /* The visible contact remains usable. */ }
+  try { sessionStorage.setItem("snus-support-email", supportEmail); } catch { /* The visible contact remains usable. */ }
 }
 
 function normalizedStatus(value) {

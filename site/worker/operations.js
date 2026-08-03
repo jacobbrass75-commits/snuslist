@@ -121,7 +121,7 @@ export async function createWaitlistCampaign(request, env) {
   }
 
   const encryptedCampaign = await encryptText(JSON.stringify({
-    template: "snooze-drop-invite",
+    template: "snus-drop-invite",
     campaignId,
     title,
     message,
@@ -199,10 +199,10 @@ export async function getOperationsReadiness(request, env) {
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
   const [commerce, commercePreflight, providerProbe, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries] = await Promise.all([
     getCommerceState(env, now),
-    getCommerceState(previewEnv, now),
+    getCommerceState(previewEnv, now, now, null, { ignoreOperatorPause: true }),
     getStripeWebhookProbeState(env, now),
     env.DB.prepare(`
-      SELECT waitlist_open, waitlist_capacity, privacy_policy_version, terms_version, subscription_terms_version,
+      SELECT waitlist_open, waitlist_capacity, commerce_paused, privacy_policy_version, terms_version, subscription_terms_version,
         (SELECT COUNT(*) FROM waitlist_members WHERE status = 'pending') AS waitlist_pending,
         (SELECT COUNT(*) FROM waitlist_members WHERE status = 'active') AS waitlist_active,
         (SELECT COUNT(*) FROM waitlist_members WHERE status = 'active'
@@ -456,6 +456,7 @@ export async function getOperationsReadiness(request, env) {
     && Number(queues?.waitlist_failed || 0) === 0
     && Number(settings?.waitlist_active || 0) + Number(settings?.waitlist_pending || 0) < Math.min(100, Number(settings?.waitlist_capacity || 0));
   const checks = [
+    readinessCheck("operator_pause", "Emergency checkout pause", settings?.commerce_paused === 1 ? "waiting" : "ready", settings?.commerce_paused === 1 ? "New checkout is paused in the durable operator latch." : "The operator latch permits new checkout when the deployment switch and every readiness gate also pass.", settings?.commerce_paused === 1 ? "Keep paused until the controlled launch is approved; resume only through the deployment-admin procedure." : "Use the pause control immediately if payment, inventory, licensing, identity, or delivery state becomes uncertain."),
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
     readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
     readinessCheck(
@@ -510,6 +511,7 @@ export async function getOperationsReadiness(request, env) {
     generatedAt: now,
     summary: {
       checkoutAvailable: commerce.available,
+      commercePaused: settings?.commerce_paused !== 0,
       readyToEnable: commercePreflight.available && paymentMode === "live" && blockerCount === 0,
       sandboxReady: commercePreflight.available && paymentMode === "test" && blockerCount === 0,
       paymentMode,
@@ -578,6 +580,37 @@ export async function getOperationsReadiness(request, env) {
     paymentEventRecoveryTotal: stalePaymentEvents + retryingPaymentEvents,
     paymentEventRecoveriesTruncated: stalePaymentEvents + retryingPaymentEvents > (paymentEventRecoveries.results || []).length
   });
+}
+
+export async function pauseOperationsCommerce(request, env) {
+  await requireOperator(request, env);
+  const input = await readJson(request);
+  const reason = String(input?.reason || "").trim();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  if (input?.confirmed !== true || input?.confirmation !== "PAUSE NEW CHECKOUT") {
+    throw httpError(400, "commerce_pause_confirmation_required", "Confirm the exact emergency checkout pause before continuing.");
+  }
+  if (reason.length < 10 || reason.length > 500) {
+    throw httpError(400, "invalid_commerce_pause_reason", "Enter a 10–500 character incident reason.");
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._:/#-]{7,199}$/.test(evidenceRef)) {
+    throw httpError(400, "invalid_commerce_pause_evidence", "Enter an 8–200 character incident or evidence reference.");
+  }
+  const now = Date.now();
+  const eventId = crypto.randomUUID();
+  const results = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      SELECT ?, 'operator:route-desk', 'commerce.checkout_paused', 'site_settings', '1', ?, ?
+      WHERE EXISTS (SELECT 1 FROM site_settings WHERE id = 1 AND commerce_paused = 0)
+    `).bind(eventId, JSON.stringify({ reason, evidenceRef }), now),
+    env.DB.prepare(`
+      UPDATE site_settings SET commerce_paused = 1, updated_at = ?
+      WHERE id = 1 AND commerce_paused = 0
+    `).bind(now)
+  ]);
+  const changed = Number(results[1]?.meta?.changes || 0) === 1;
+  return jsonResponse({ paused: true, duplicate: !changed, pausedAt: changed ? now : null, evidenceRef }, changed ? 201 : 200);
 }
 
 export async function runStripeWebhookProbe(request, env) {
@@ -1497,7 +1530,7 @@ export async function manageOperationsOrderStatusAccess(request, env, orderId, c
   const orderReference = publicOrderReference(orderId);
   const statusUrl = `${publicOrigin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(token)}`;
   const payload = await encryptText(JSON.stringify({
-    template: "snooze-order-status-link",
+    template: "snus-order-status-link",
     email,
     orderReference,
     statusUrl,
@@ -1732,7 +1765,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
   const subjectRef = `${delivery.id}:${nextStatus}:${now}`;
   const scheduledAt = notificationScheduledAt;
   const encrypted = await encryptText(JSON.stringify({
-    template: "snooze-delivery-update",
+    template: "snus-delivery-update",
     email,
     recipientName,
     orderReference: publicOrderReference(delivery.order_id),

@@ -106,6 +106,19 @@ test("payment returns never auto-submit except an exact completed verification c
   assert.match(resume, /has not confirmed an order or charge/);
 });
 
+test("delivery verification freezes mutable fields and rejects stale provider responses", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const start = app.indexOf("async function handleCheckout()");
+  const end = app.indexOf("async function hydrateExistingFlow()", start);
+  const checkout = app.slice(start, end);
+  assert.match(app, /checkoutForm\.inert = state\.checkout\.busy/);
+  assert.match(checkout, /const deliveryPayload = checkoutDeliveryPayload\(form\)/);
+  assert.match(checkout, /const deliveryFingerprint = JSON\.stringify\(deliveryPayload\)/);
+  assert.match(checkout, /deliveryFingerprint !== JSON\.stringify\(checkoutDeliveryPayload\(form\)\)/);
+  assert.match(checkout, /Delivery details changed during verification/);
+  assert.ok(checkout.indexOf("deliveryFingerprint !==") < checkout.indexOf("state.checkout.deliveryVerified ="));
+});
+
 test("order confirmation keeps estimates nonfinal and status capabilities out of URLs", () => {
   const confirmation = readFileSync(resolve(root, "order-confirmation.js"), "utf8");
   const statusState = readFileSync(resolve(root, "order-status-state.js"), "utf8");
@@ -271,6 +284,10 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(ops, /route-slots\/\$\{encodeURIComponent\(slotId\)\}\/transitions/);
   assert.match(opsHtml, /id="ops-provider-probe"/);
   assert.match(ops, /provider-probes\/stripe-webhook/);
+  assert.match(opsHtml, /id="ops-commerce-pause-form"/);
+  assert.match(opsHtml, /Pause new checkout now/);
+  assert.match(ops, /internal\/commerce\/pause/);
+  assert.match(ops, /PAUSE NEW CHECKOUT/);
 });
 
 test("every displayed pouch uses an exact cited product package image", () => {

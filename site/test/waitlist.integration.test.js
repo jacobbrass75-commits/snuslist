@@ -85,7 +85,7 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
     pii_key_version: 2
   });
   assert.equal(emails.length, 1);
-  assert.equal(emails[0].template, "snooze-waitlist-confirmation");
+  assert.equal(emails[0].template, "snus-waitlist-confirmation");
   assert.equal(emails[0].email, "ada@example.com");
   assert.equal(emails[0].businessName, "Snus Supply Test LLC");
   assert.equal(emails[0].businessPostalAddress, "123 Test Street, Denver, CO 80202");
@@ -241,7 +241,7 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   }), env, testContext(pendingTasks));
   assert.equal(maintenance.status, 200, await maintenance.clone().text());
   assert.equal(emails.length, 2);
-  assert.equal(emails[1].template, "snooze-drop-invite");
+  assert.equal(emails[1].template, "snus-drop-invite");
   assert.equal(emails[1].businessName, "Snus Supply Test LLC");
   assert.equal(emails[1].businessPostalAddress, "123 Test Street, Denver, CO 80202");
   assert.equal(emails[1].supportEmail, "support@snussupply.co");
@@ -264,7 +264,7 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   const memberId = member.id;
   const queuedBeforeUnsubscribe = crypto.randomUUID();
   const queuedPayload = await encryptText(JSON.stringify({
-    template: "snooze-drop-invite",
+    template: "snus-drop-invite",
     campaignId: "drop-unsubscribe-race",
     email: "ada@example.com",
     unsubscribeUrl: emails[1].unsubscribeUrl
@@ -284,7 +284,7 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(queuedBeforeUnsubscribe).count, 0);
 
   const staleAfterUnsubscribe = crypto.randomUUID();
-  const stalePayload = await encryptText(JSON.stringify({ template: "snooze-drop-invite", email: "ada@example.com" }), CURRENT_KEY, `waitlist-outbox:${staleAfterUnsubscribe}`);
+  const stalePayload = await encryptText(JSON.stringify({ template: "snus-drop-invite", email: "ada@example.com" }), CURRENT_KEY, `waitlist-outbox:${staleAfterUnsubscribe}`);
   native.prepare(`
     INSERT INTO waitlist_outbox (
       id, member_id, kind, campaign_id, payload_cipher, payload_iv, pii_key_version,

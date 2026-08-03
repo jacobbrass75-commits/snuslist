@@ -263,6 +263,43 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(readiness.summary.paymentMode, "test");
   assert.equal(readiness.summary.blockerCount, 0);
   assert.ok(readiness.checks.some((check) => check.id === "inventory" && check.status === "ready"));
+  const pauseResponse = await callApi(worker, env, "/api/v1/internal/commerce/pause", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: {
+      reason: "Pause for an inventory reconciliation incident.",
+      evidenceRef: "incident-checkout-pause-0001",
+      confirmed: true,
+      confirmation: "PAUSE NEW CHECKOUT"
+    }
+  });
+  assert.equal(pauseResponse.status, 201, await pauseResponse.clone().text());
+  const pausePayload = await pauseResponse.json();
+  assert.deepEqual({ ...pausePayload, pausedAt: null }, {
+    paused: true,
+    duplicate: false,
+    pausedAt: null,
+    evidenceRef: "incident-checkout-pause-0001"
+  });
+  assert.ok(Number(pausePayload.pausedAt) >= now);
+  assert.equal(native.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").get().commerce_paused, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'commerce.checkout_paused'").get().count, 1);
+  const pausedStorefront = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  assert.equal((await pausedStorefront.json()).commerce.available, false);
+  const duplicatePause = await callApi(worker, env, "/api/v1/internal/commerce/pause", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: {
+      reason: "Pause for an inventory reconciliation incident.",
+      evidenceRef: "incident-checkout-pause-0001",
+      confirmed: true,
+      confirmation: "PAUSE NEW CHECKOUT"
+    }
+  });
+  assert.equal(duplicatePause.status, 200, await duplicatePause.clone().text());
+  assert.equal((await duplicatePause.json()).duplicate, true);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'commerce.checkout_paused'").get().count, 1);
+  native.prepare("UPDATE site_settings SET commerce_paused = 0 WHERE id = 1").run();
   native.prepare("UPDATE inventory_lots SET quantity_available = 5 WHERE id IN ('lot_bad', 'lot_bad_sku')").run();
 
   const missingBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: {} });
@@ -284,7 +321,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const flowPayload = await flowResponse.json();
   assert.equal(flowPayload.privacyPolicyVersion, "privacy-2026-08-02");
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
-  assert.match(cookie, /^__Host-snooze_flow=/);
+  assert.match(cookie, /^__Host-snus_flow=/);
   const flowId = cookie.split("=", 2)[1].split(".", 1)[0];
   const reusedBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", {
     method: "POST", body: { turnstileToken: "valid-checkout" }
@@ -365,7 +402,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const ageSignature = await timedSignature(ageEvent, env.AGE_VERIFICATION_WEBHOOK_SECRET_PREVIOUS);
   const ageWebhook = await worker.fetch(new Request(`${ORIGIN}/api/v1/webhooks/age-verification`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Snooze-Signature": ageSignature },
+    headers: { "Content-Type": "application/json", "X-Snus-Signature": ageSignature },
     body: ageEvent
   }), env, testContext());
   assert.equal(ageWebhook.status, 200);
@@ -627,9 +664,9 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE status = 'sent'").get().count, 2);
   assert.deepEqual(
     providerState.emails.map((email) => email.template).sort(),
-    ["snooze-operator-new-order", "snooze-order-confirmation"]
+    ["snus-operator-new-order", "snus-order-confirmation"]
   );
-  const customerConfirmation = providerState.emails.find((email) => email.template === "snooze-order-confirmation");
+  const customerConfirmation = providerState.emails.find((email) => email.template === "snus-order-confirmation");
   assert.equal(customerConfirmation.email, "ada@example.com");
   assert.equal(customerConfirmation.items.reduce((sum, item) => sum + Number(item.quantity), 0), 2);
   assert.equal(customerConfirmation.totals.totalAmount, 1720);
@@ -637,7 +674,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const emailStatusToken = new URLSearchParams(emailStatusUrl.hash.slice(1)).get("token");
   assert.equal(emailStatusUrl.origin, ORIGIN);
   assert.match(emailStatusToken, /^ost_[A-Za-z0-9_-]{40,100}$/);
-  const operatorAlert = providerState.emails.find((email) => email.template === "snooze-operator-new-order");
+  const operatorAlert = providerState.emails.find((email) => email.template === "snus-operator-new-order");
   assert.equal(operatorAlert.email, "operations@example.com");
   assert.equal(operatorAlert.serviceZip, "80202");
 
@@ -1395,7 +1432,7 @@ test("maintenance converts a paid expiring Checkout into an ops-visible non-rout
   assert.equal(exceptionDelivery.status, "cancelled");
   assert.equal(exceptionDelivery.failed_reason, "payment_confirmed_during_expiry_reconciliation");
   assert.equal(native.prepare("SELECT quantity FROM order_items WHERE order_id = ?").get(exceptionOrder.id).quantity, 2);
-  const exceptionNotice = providerState.emails.find((email) => email.template === "snooze-order-paid-exception");
+  const exceptionNotice = providerState.emails.find((email) => email.template === "snus-order-paid-exception");
   assert.equal(exceptionNotice.email, "ada@example.com");
   assert.match(exceptionNotice.statusUrl, /^https:\/\/shop\.example\.com\/order-confirmation\.html\?ref=SS-[A-F0-9]{12}#token=ost_/);
   const exceptionStatusToken = new URLSearchParams(new URL(exceptionNotice.statusUrl).hash.slice(1)).get("token");
@@ -1499,7 +1536,7 @@ test("paid exceptions do not label a local fallback total as provider-reported",
   const order = native.prepare("SELECT id, total_amount, payment_amount_authority FROM orders WHERE checkout_id = ?").get(seeded.checkoutId);
   assert.equal(order.total_amount, 2500);
   assert.equal(order.payment_amount_authority, "local_fallback");
-  const notice = providerState.emails.find((email) => email.template === "snooze-order-paid-exception");
+  const notice = providerState.emails.find((email) => email.template === "snus-order-paid-exception");
   const token = new URLSearchParams(new URL(notice.statusUrl).hash.slice(1)).get("token");
   const response = await callApi(worker, env, "/api/v1/orders/status", {
     method: "GET",
@@ -1833,7 +1870,7 @@ function seedCommerce(database, now, { lotQuantity = 10 } = {}) {
   database.prepare(`
     UPDATE site_settings
     SET privacy_policy_version = 'privacy-2026-08-02', terms_version = 'terms-2026-08-02',
-      subscription_terms_version = 'subscription-2026-08-03', updated_at = ?
+      subscription_terms_version = 'subscription-2026-08-03', commerce_paused = 0, updated_at = ?
     WHERE id = 1
   `).run(now);
   database.prepare(`

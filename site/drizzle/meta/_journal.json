@@ -134,6 +134,69 @@
       "when": 1785735922942,
       "tag": "0018_checkout_provider_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1785737000000,
+      "tag": "0019_catalog_product_media_authorization",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1785738000000,
+      "tag": "0020_waitlist_club_hard_cap",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1785739000000,
+      "tag": "0021_payment_recovery_and_order_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1785740000000,
+      "tag": "0022_subscription_manage_token_lifecycle",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1785741000000,
+      "tag": "0023_delivery_route_capacity",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1785742000000,
+      "tag": "0024_inventory_custody_ledger",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1785743000000,
+      "tag": "0025_inventory_receipts_and_route_lifecycle",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1785744000000,
+      "tag": "0026_provider_runtime_probe",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1785755000000,
+      "tag": "0027_emergency_commerce_pause",
+      "breakpoints": true
     }
   ]
 }

@@ -9,9 +9,9 @@ import {
   resolveStatusAccess
 } from "./order-status-state.js";
 
-const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
-const SESSION_STORAGE_KEY = "snooze-order-session-id";
-const SUPPORT_STORAGE_KEY = "snooze-support-email";
+const config = window.SNUS_CONFIG || { apiBase: "/api/v1" };
+const SESSION_STORAGE_KEY = "snus-order-session-id";
+const SUPPORT_STORAGE_KEY = "snus-support-email";
 const pageUrl = new URL(window.location.href);
 const hasExplicitSession = pageUrl.searchParams.has("session_id");
 const querySessionId = pageUrl.searchParams.get("session_id");
@@ -205,9 +205,9 @@ function renderStatus(status) {
       deliveryStatus === "delivered" ? "is-complete" : deliveryStatus === "failed" ? "is-warning" : "");
     }
     try {
-      sessionStorage.removeItem("snooze-cart");
-      sessionStorage.removeItem("snooze-checkout-key");
-      sessionStorage.removeItem("snooze-checkout-return");
+      sessionStorage.removeItem("snus-cart");
+      sessionStorage.removeItem("snus-checkout-key");
+      sessionStorage.removeItem("snus-checkout-return");
     } catch { /* Payment status remains usable when browser storage is unavailable. */ }
   } else if (status.paymentStatus === "paid_exception") {
     const exceptionRefunded = Number(status.totals?.refundedAmount || 0);

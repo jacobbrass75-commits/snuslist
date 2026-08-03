@@ -147,7 +147,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "X-Snooze-Signature": await timedSignature(ageEvent, env.AGE_VERIFICATION_WEBHOOK_SECRET)
+      "X-Snus-Signature": await timedSignature(ageEvent, env.AGE_VERIFICATION_WEBHOOK_SECRET)
     },
     body: ageEvent
   }), env, testContext());
@@ -221,7 +221,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 1);
   assert.equal(native.prepare("SELECT provider_payment_ref FROM orders").get().provider_payment_ref, "pi_initial123");
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 9);
-  const confirmation = providerState.emails.find((email) => email.template === "snooze-order-confirmation");
+  const confirmation = providerState.emails.find((email) => email.template === "snus-order-confirmation");
   assert.equal(confirmation.mode, "subscription");
   assert.equal(confirmation.cadenceDays, 30);
   const manageUrl = new URL(confirmation.manageUrl);
@@ -322,7 +322,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   `).get() }, { status: "fulfilled", event_id: "evt_invoicepaidmonthly123" });
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 0);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_2'").get().quantity_available, 0);
-  const renewalConfirmation = providerState.emails.filter((email) => email.template === "snooze-order-confirmation").at(-1);
+  const renewalConfirmation = providerState.emails.filter((email) => email.template === "snus-order-confirmation").at(-1);
   assert.equal(renewalConfirmation.items.length, 1);
   assert.equal(renewalConfirmation.items[0].quantity, 2);
   const renewalStatusUrl = new URL(renewalConfirmation.statusUrl);
@@ -469,7 +469,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     total_amount: renewalExceptionOrder.total_amount
   }, { status: "paid_exception", payment_amount_authority: "provider_reported", payment_breakdown_authority: "unavailable", total_amount: 2484 });
   assert.equal(native.prepare("SELECT status FROM deliveries WHERE order_id = ?").get(renewalExceptionOrder.id).status, "cancelled");
-  const renewalExceptionNotice = providerState.emails.find((email) => email.template === "snooze-order-paid-exception");
+  const renewalExceptionNotice = providerState.emails.find((email) => email.template === "snus-order-paid-exception");
   assert.equal(renewalExceptionNotice.email, "ada@example.com");
   assert.match(renewalExceptionNotice.statusUrl, /^https:\/\/shop\.example\.com\/order-confirmation\.html\?ref=SS-[A-F0-9]{12}#token=ost_/);
   const renewalExceptionToken = new URLSearchParams(new URL(renewalExceptionNotice.statusUrl).hash.slice(1)).get("token");
@@ -630,7 +630,7 @@ function seedSubscriptionCommerce(database, now) {
   database.prepare(`
     UPDATE site_settings
     SET privacy_policy_version = 'privacy-2026-08-02', terms_version = 'terms-2026-08-02',
-      subscription_terms_version = ?, updated_at = ?
+      subscription_terms_version = ?, commerce_paused = 0, updated_at = ?
     WHERE id = 1
   `).run(SUBSCRIPTION_TERMS_VERSION, now);
   database.prepare(`

@@ -68,7 +68,7 @@ export async function processWaitlistOutbox(env, outboxId) {
         unsubscribeUrl: `${publicOrigin}/api/v1/waitlist/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`
       };
     }
-    const template = row.kind === "drop_invite" ? "snooze-drop-invite" : "snooze-waitlist-confirmation";
+    const template = row.kind === "drop_invite" ? "snus-drop-invite" : "snus-waitlist-confirmation";
     if (row.kind === "drop_invite" && !await campaignDeliveryAllowed(env, Date.now())) {
       await env.DB.prepare("UPDATE waitlist_outbox SET status = 'pending', next_attempt_at = ? WHERE id = ? AND status = 'sending'")
         .bind(Date.now() + 60_000, row.id).run();
@@ -140,7 +140,7 @@ export async function processCommerceOutbox(env, outboxId) {
       piiKeyForVersion(env, row.pii_key_version),
       `commerce-outbox:${row.id}`
     ));
-    const compliance = emailComplianceContext(env, !String(payload.template || "").startsWith("snooze-operator"));
+    const compliance = emailComplianceContext(env, !String(payload.template || "").startsWith("snus-operator"));
     const response = await fetch(env.EMAIL_PROVIDER_ENDPOINT, {
       method: "POST",
       headers: {

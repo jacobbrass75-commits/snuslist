@@ -29,7 +29,7 @@ import {
   updateSubscriptionFromWebhook
 } from "./subscriptions.js";
 
-const FLOW_COOKIE = "__Host-snooze_flow";
+const FLOW_COOKIE = "__Host-snus_flow";
 const FLOW_TTL_MS = 90 * 60 * 1000;
 // Stripe measures its 30-minute minimum from provider-side Session creation.
 // Keep a 15-minute network/DB margin so the absolute timestamp remains valid
@@ -71,7 +71,7 @@ function parseWebhookRotationExpiry(value) {
   return Number.isFinite(numeric) ? numeric : Date.parse(text);
 }
 
-export async function getCommerceState(env, now = Date.now(), requiredThrough = now, reservedCheckoutId = null) {
+export async function getCommerceState(env, now = Date.now(), requiredThrough = now, reservedCheckoutId = null, { ignoreOperatorPause = false } = {}) {
   const operationalThrough = Math.max(requiredThrough, now + DELIVERY_OPERATING_HORIZON_MS);
   const requiredEnv = [
     "PAYMENT_PROVIDER", "PAYMENT_PROVIDER_SECRET", "PAYMENT_PROVIDER_API_VERSION", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_EXPECT_LIVEMODE",
@@ -86,6 +86,10 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     "POLICY_DOCUMENT_DIGEST"
   ];
   if (env.LIVE_CHECKOUT_ENABLED !== "true") return { available: false, reason: "kill_switch" };
+  if (!ignoreOperatorPause) {
+    const operatorState = await env.DB.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").first();
+    if (operatorState?.commerce_paused !== 0) return { available: false, reason: "operator_pause" };
+  }
   if (requiredEnv.some((key) => !env[key])) return { available: false, reason: "adapter_configuration" };
   if (env.REQUIRE_TURNSTILE !== "true" || !env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY) {
     return { available: false, reason: "bot_protection" };
@@ -506,7 +510,7 @@ export async function createAgeGrant(request, env) {
 export async function handleAgeWebhook(request, env) {
   if (!env.AGE_VERIFICATION_WEBHOOK_SECRET) throw httpError(503, "webhook_unconfigured", "Webhook unavailable.");
   const rawBody = await readRawBody(request);
-  const signature = request.headers.get("X-Snooze-Signature");
+  const signature = request.headers.get("X-Snus-Signature");
   if (!await verifyRotatingTimedSignature(
     rawBody,
     signature,
@@ -1572,7 +1576,7 @@ async function prepareWebhookExhaustionAlert(event, row, env) {
   const id = crypto.randomUUID();
   const subjectRef = `payment-event:${event.id}`;
   const payload = await encryptText(JSON.stringify({
-    template: "snooze-operator-webhook-exhausted",
+    template: "snus-operator-webhook-exhausted",
     email: env.OPERATIONS_EMAIL,
     eventId: event.id,
     eventType: row?.event_type || event.type,
@@ -1958,7 +1962,7 @@ async function fulfillStripeCheckout(event, env) {
   const confirmationOutboxId = crypto.randomUUID();
   const operatorOutboxId = crypto.randomUUID();
   const confirmationPayload = {
-    template: "snooze-order-confirmation",
+    template: "snus-order-confirmation",
     email: customerEmail,
     recipientName: delivery.recipientName,
     orderReference,
@@ -1983,7 +1987,7 @@ async function fulfillStripeCheckout(event, env) {
     message: "Payment is confirmed. Delivery is not scheduled until the route team completes its review."
   };
   const operatorPayload = {
-    template: "snooze-operator-new-order",
+    template: "snus-operator-new-order",
     email: env.OPERATIONS_EMAIL,
     orderReference,
     serviceZip: delivery.address.postalCode,
@@ -2280,7 +2284,7 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
   const orderReference = publicOrderReference(orderId);
   const outboxId = crypto.randomUUID();
   const payload = await encryptText(JSON.stringify({
-    template: "snooze-operator-paid-exception",
+    template: "snus-operator-paid-exception",
     email: env.OPERATIONS_EMAIL,
     checkoutReference: publicOrderReference(checkoutId),
     orderReference,
@@ -2303,7 +2307,7 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
     ? `${new URL(env.PUBLIC_ORIGIN).origin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(statusToken)}`
     : null;
   const customerPayload = customerOutboxId ? await encryptText(JSON.stringify({
-    template: "snooze-order-paid-exception",
+    template: "snus-order-paid-exception",
     email: customerEmail,
     orderReference,
     statusUrl,
@@ -2442,7 +2446,7 @@ async function recordUnmaterializedPaidException(
 
   const outboxId = crypto.randomUUID();
   const payload = await encryptText(JSON.stringify({
-    template: "snooze-operator-paid-exception",
+    template: "snus-operator-paid-exception",
     email: env.OPERATIONS_EMAIL,
     checkoutReference: publicOrderReference(attempt.id),
     eventId,
@@ -2457,7 +2461,7 @@ async function recordUnmaterializedPaidException(
   }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
   const customerOutboxId = customerEmail ? crypto.randomUUID() : null;
   const customerPayload = customerOutboxId ? await encryptText(JSON.stringify({
-    template: "snooze-order-paid-exception",
+    template: "snus-order-paid-exception",
     email: customerEmail,
     checkoutReference: publicOrderReference(attempt.id),
     paymentStatus: "paid_exception",

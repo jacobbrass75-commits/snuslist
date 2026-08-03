@@ -1,4 +1,4 @@
-const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
+const config = window.SNUS_CONFIG || { apiBase: "/api/v1" };
 
 const INACTIVITY_LIMIT_MS = 15 * 60 * 1000;
 const state = { token: "", orders: [], routeSlots: [], routeZones: [], inventorySkus: [], inventoryLots: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
@@ -20,6 +20,8 @@ const inventoryReceiveForm = document.getElementById("ops-inventory-receive-form
 const inventoryReceiveStatus = document.getElementById("ops-inventory-receive-status");
 const inventoryForm = document.getElementById("ops-inventory-form");
 const inventoryStatus = document.getElementById("ops-inventory-status");
+const commercePauseForm = document.getElementById("ops-commerce-pause-form");
+const commercePauseStatus = document.getElementById("ops-commerce-pause-status");
 
 campaignForm.elements.campaignId.value = `drop-${new Date().toISOString().slice(0, 10)}-01`;
 setRouteSlotDefaults();
@@ -62,6 +64,7 @@ document.getElementById("ops-notification-failures").addEventListener("click", r
 document.getElementById("ops-payment-event-recoveries").addEventListener("click", retryPaymentEvent);
 document.getElementById("ops-checkout-recoveries").addEventListener("click", retryCheckoutRecovery);
 document.getElementById("ops-provider-probe").addEventListener("click", runProviderProbe);
+commercePauseForm.addEventListener("submit", pauseCommerce);
 routeSlotForm.addEventListener("submit", handleRouteSlotCreate);
 routeTransitionForm.addEventListener("submit", handleRouteSlotTransition);
 routeTransitionForm.elements.slotId.addEventListener("change", syncRouteTransitionActions);
@@ -426,8 +429,14 @@ function renderReadiness() {
     document.getElementById("ops-payment-event-recoveries").innerHTML = "";
     document.getElementById("ops-checkout-recoveries").innerHTML = "";
     document.getElementById("ops-provider-probe-detail").textContent = "No current read-only probe result.";
+    document.getElementById("ops-commerce-pause-state").textContent = "Latch unavailable";
+    document.getElementById("ops-commerce-pause").disabled = true;
     return;
   }
+  const commercePaused = summary.commercePaused === true;
+  document.getElementById("ops-commerce-pause-state").textContent = commercePaused ? "Checkout paused" : "Checkout permitted";
+  document.getElementById("ops-commerce-pause").disabled = commercePaused || state.busy;
+  commercePauseForm.classList.toggle("is-paused", commercePaused);
   const unsafeLive = summary.checkoutAvailable && summary.blockerCount > 0;
   summaryElement.className = unsafeLive || (!summary.readyToEnable && !summary.sandboxReady) ? "is-blocked" : summary.checkoutAvailable ? "is-live" : "is-ready";
   summaryElement.textContent = unsafeLive
@@ -466,9 +475,9 @@ function renderReadiness() {
   const paymentRecoveries = state.readiness?.paymentEventRecoveries || [];
   const paymentRecoveryTotal = Number(state.readiness?.paymentEventRecoveryTotal ?? paymentRecoveries.length);
   document.getElementById("ops-payment-event-recoveries").innerHTML = paymentRecoveries.length ? `
-    <div class="ops-panel-heading"><h2>Payment-event recovery</h2><span>${paymentRecoveryTotal} unresolved${state.readiness?.paymentEventRecoveriesTruncated ? ` Â· showing first ${paymentRecoveries.length}` : ""}</span></div>
+    <div class="ops-panel-heading"><h2>Payment-event recovery</h2><span>${paymentRecoveryTotal} unresolved${state.readiness?.paymentEventRecoveriesTruncated ? ` · showing first ${paymentRecoveries.length}` : ""}</span></div>
     <div class="ops-failure-list">${paymentRecoveries.map((recovery) => `
-      <article class="${Number(recovery.attempts) >= 24 ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.eventType)}</strong><span>${escapeHtml(statusLabel(recovery.status))} Â· ${Number(recovery.attempts)} attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` Â· ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe event: <code>${escapeHtml(recovery.eventId)}</code> Â· object <code>${escapeHtml(recovery.objectRef)}</code></time><small>${recovery.replayAvailable ? "A signature-verified encrypted payload is available for audited replay." : "No durable payload is available; reconcile this legacy event in Stripe."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-payment-event="${escapeAttribute(recovery.eventId)}">Replay verified event</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
+      <article class="${Number(recovery.attempts) >= 24 ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.eventType)}</strong><span>${escapeHtml(statusLabel(recovery.status))} · ${Number(recovery.attempts)} attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` · ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe event: <code>${escapeHtml(recovery.eventId)}</code> · object <code>${escapeHtml(recovery.objectRef)}</code></time><small>${recovery.replayAvailable ? "A signature-verified encrypted payload is available for audited replay." : "No durable payload is available; reconcile this legacy event in Stripe."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-payment-event="${escapeAttribute(recovery.eventId)}">Replay verified event</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
     `).join("")}</div>
   ` : "";
   const checkoutRecoveries = state.readiness?.checkoutRecoveries || [];
@@ -479,6 +488,36 @@ function renderReadiness() {
       <article class="${recovery.blocking ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.reference)}</strong><span>${recovery.blocking ? "Launch blocker" : "Retry window"} · ${escapeHtml(statusLabel(recovery.phase))} · ${Number(recovery.attempts)} provider attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` · ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe lookup: <code>${escapeHtml(recovery.lookupRef)}</code> · Updated ${escapeHtml(formatDateTime(recovery.updatedAt))}</time><small>${recovery.replayAvailable ? "Replay the exact saved request from this desk. Inventory remains reserved until Stripe returns an authoritative session." : "Legacy recovery has no saved request. Search Stripe by the full lookup value and preserve inventory until provider state is established."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-checkout="${escapeAttribute(recovery.lookupRef)}">Replay saved request</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
     `).join("")}</div>
   ` : "";
+}
+
+async function pauseCommerce(event) {
+  event.preventDefault();
+  if (!state.token || state.busy || state.readiness?.summary?.commercePaused) return;
+  if (!commercePauseForm.reportValidity()) return;
+  const formData = new FormData(commercePauseForm);
+  setBusy(true);
+  commercePauseStatus.textContent = "Recording the emergency stop…";
+  try {
+    const result = await opsFetch("/internal/commerce/pause", {
+      method: "POST",
+      body: JSON.stringify({
+        reason: formData.get("reason"),
+        evidenceRef: formData.get("evidenceRef"),
+        confirmed: formData.get("confirmed") === "on",
+        confirmation: "PAUSE NEW CHECKOUT"
+      })
+    });
+    commercePauseForm.reset();
+    commercePauseStatus.textContent = result.duplicate
+      ? "New checkout was already paused. No duplicate audit event was created."
+      : "New checkout is paused. Existing paid orders and fulfillment remain available.";
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    commercePauseStatus.textContent = error.userMessage || "Checkout could not be paused. Use the deployment emergency switch now.";
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function runProviderProbe() {
@@ -921,6 +960,7 @@ function setBusy(busy) {
     inventoryReceiveForm.elements.sku.disabled = !state.inventorySkus.length;
     inventoryForm.elements.lotId.disabled = !state.inventoryLots.length;
     syncInventoryReceiptVariance();
+    document.getElementById("ops-commerce-pause").disabled = state.readiness?.summary?.commercePaused !== false;
   }
 }
 
