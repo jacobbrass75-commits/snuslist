@@ -30,6 +30,10 @@ Rollback immediately if there is a paid exception, provider/D1 mismatch, termina
 
 Evidence maps to the server controls `state_retail_license`, `delivery_permit`, and `tax_configuration`.
 
+Final counsel-approved Terms, Privacy Notice, delivery/refusal/refund rules, support contact, vendor disclosures, retention schedule, and the required nicotine warning map to `final_policies`. Store a dated evidence reference and expiry that identifies the exact deployed policy versions and a SHA-256 digest of the reviewed HTML; a non-preview version string alone is never sufficient to open the waitlist, a drop campaign, or checkout.
+
+The private build intentionally ships `noindex,nofollow` and a disallow-all `robots.txt`. At an authorized public launch, update the canonical/social origin to the final customer domain, replace both indexing blocks, add the public sitemap, and verify the resulting source through an external crawler before announcing the URL.
+
 ## 2. Product and supply chain
 
 - Load only exact SKUs purchased through an authorized commercial channel.
@@ -71,7 +75,7 @@ Evidence maps to `age_verification` and `service_zone`.
 ## 5. Waitlist and privacy
 
 - Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs.
-- Verify double opt-in, generic duplicate/full responses, one-click unsubscribe, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
+- Verify double opt-in, generic duplicate/full responses, a working unsubscribe action in every marketing message, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
 - During PII-key rotation, retain each prior `PII_ENCRYPTION_KEY_V<n>` and `PII_LOOKUP_HMAC_KEY_V<n>` until its versioned waitlist, checkout, order, and outbox rows have been re-encrypted or deleted under the retention schedule. Re-consent any pre-AAD waitlist row before making it campaign-eligible.
 - Define and test a Stripe Customer retention/deletion procedure. Local D1 redaction does not erase provider-held names, email addresses, phone numbers, or delivery addresses, and interrupted Session creation can leave a Customer without a local order.
 - Replace the draft Privacy Notice with the operator identity, contact channel, vendors, purposes, retention periods, rights, and jurisdiction-specific disclosures.

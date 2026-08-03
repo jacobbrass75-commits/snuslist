@@ -1,5 +1,5 @@
 import { getCommerceState, getSubscriptionState, retryAmbiguousPaymentSession } from "./commerce.js";
-import { REQUIRED_COMMERCE_CONTROLS, decryptText, encryptText, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, readJson, sha256 } from "./lib.js";
+import { REQUIRED_COMMERCE_CONTROLS, configuredPolicyEvidenceRef, decryptText, encryptText, hasConfiguredBusinessContact, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, readJson, sha256 } from "./lib.js";
 import { processCommerceOutbox } from "./notifications.js";
 
 const ACTIVE_ORDER_STATUSES = ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "failed_delivery"];
@@ -26,11 +26,15 @@ export async function createWaitlistCampaign(request, env) {
   const publicOrigin = validatedPublicOrigin(env.PUBLIC_ORIGIN);
   const launchUrl = validatedCampaignLaunchUrl(input?.launchPath, publicOrigin);
   const currentKeyVersion = Number(env.PII_KEY_VERSION);
-  if (!env.PII_ENCRYPTION_KEY || !Number.isInteger(currentKeyVersion) || currentKeyVersion < 1 || !env.EMAIL_PROVIDER_TOKEN || !isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) || env.WORKERS_PAID_PLAN_CONFIRMED !== "true") {
+  if (
+    !env.PII_ENCRYPTION_KEY || !Number.isInteger(currentKeyVersion) || currentKeyVersion < 1 || !configuredPolicyEvidenceRef(env) ||
+    !env.EMAIL_PROVIDER_TOKEN || !isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) || env.WORKERS_PAID_PLAN_CONFIRMED !== "true" ||
+    !hasConfiguredBusinessContact(env)
+  ) {
     throw httpError(503, "campaign_unconfigured", "Drop campaigns are not fully configured.");
   }
   const now = Date.now();
-  const [maintenance, existing, audience, keyVersions] = await Promise.all([
+  const [maintenance, existing, audience, keyVersions, finalPolicies] = await Promise.all([
     env.DB.prepare("SELECT status, started_at, last_success_at FROM maintenance_state WHERE id = 1").first(),
     env.DB.prepare(`
       SELECT CASE WHEN
@@ -56,8 +60,21 @@ export async function createWaitlistCampaign(request, env) {
         AND consent_version = (SELECT marketing_consent_version FROM site_settings WHERE id = 1)
         AND (? = 'all' OR EXISTS (SELECT 1 FROM json_each(waitlist_members.lanes_json) WHERE value = ?))
       ORDER BY pii_key_version
-    `).bind(cadence, lane, lane).all()
+    `).bind(cadence, lane, lane).all(),
+    env.DB.prepare(`
+      SELECT control.evidence_ref, settings.privacy_policy_version, settings.terms_version
+      FROM compliance_controls control, site_settings settings
+      WHERE control.control = 'final_policies' AND control.approved = 1
+        AND length(trim(control.evidence_ref)) >= 8
+        AND control.approved_at <= ? AND (control.expires_at IS NULL OR control.expires_at > ?)
+        AND settings.id = 1
+    `).bind(now, now).first()
   ]);
+  if (
+    finalPolicies?.evidence_ref !== configuredPolicyEvidenceRef(env) ||
+    !isFinalPolicyVersion(finalPolicies.privacy_policy_version) ||
+    !isFinalPolicyVersion(finalPolicies.terms_version)
+  ) throw httpError(503, "campaign_policies_unapproved", "Finalize the approved privacy notice and terms before sending a drop campaign.");
   try {
     for (const row of keyVersions.results || []) piiKeyForVersion(env, row.pii_key_version);
   } catch {
@@ -269,7 +286,10 @@ export async function getOperationsReadiness(request, env) {
   const configuredControls = new Map((controls.results || []).map((row) => [row.control, row]));
   const missingControls = REQUIRED_COMMERCE_CONTROLS.filter((control) => {
     const row = configuredControls.get(control);
-    return !row || row.approved !== 1 || !row.evidence_ref || row.approved_at > now || (row.expires_at && row.expires_at <= now + OPERATING_HORIZON_MS);
+    const evidenceReady = control === "final_policies"
+      ? row?.evidence_ref === configuredPolicyEvidenceRef(env)
+      : Boolean(row?.evidence_ref);
+    return !row || row.approved !== 1 || !evidenceReady || row.approved_at > now || (row.expires_at && row.expires_at <= now + OPERATING_HORIZON_MS);
   });
   const failedNotifications = Number(queues?.waitlist_failed || 0) + Number(queues?.commerce_failed || 0);
   const pendingNotifications = Number(queues?.waitlist_pending || 0) + Number(queues?.commerce_pending || 0);
@@ -298,11 +318,17 @@ export async function getOperationsReadiness(request, env) {
     && Boolean(env.PII_ENCRYPTION_KEY && env.PII_LOOKUP_HMAC_KEY && env.RATE_LIMIT_HMAC_KEY && env.EMAIL_PROVIDER_TOKEN)
     && Number.isInteger(Number(env.PII_KEY_VERSION)) && Number(env.PII_KEY_VERSION) > 0
     && isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) && isHttpsUrl(env.PUBLIC_ORIGIN)
+    && hasConfiguredBusinessContact(env)
     && String(env.MAINTENANCE_TOKEN || "").length >= 32
+    && Boolean(configuredPolicyEvidenceRef(env))
     && env.WORKERS_PAID_PLAN_CONFIRMED === "true"
     && waitlistKeysAvailable
     && (env.REQUIRE_TURNSTILE !== "true" || Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY));
+  const waitlistPolicyReady = !missingControls.includes("final_policies")
+    && isFinalPolicyVersion(settings?.privacy_policy_version)
+    && isFinalPolicyVersion(settings?.terms_version);
   const waitlistEffectiveOpen = settings?.waitlist_open === 1 && waitlistRuntimeConfigured && maintenanceHealthy
+    && waitlistPolicyReady
     && Number(settings?.waitlist_legacy || 0) === 0 && Number(settings?.waitlist_stale_consent || 0) === 0
     && Number(queues?.waitlist_failed || 0) === 0;
   const checks = [
@@ -412,6 +438,11 @@ function validatedCampaignLaunchUrl(value, publicOrigin) {
   const url = new URL(path, publicOrigin);
   if (url.origin !== publicOrigin) throw httpError(400, "invalid_campaign_path", "Use a same-site path for the drop link.");
   return url.href;
+}
+
+function isFinalPolicyVersion(value) {
+  const version = String(value || "").trim();
+  return version.length >= 6 && !/^(?:preview|draft)[-_:]/i.test(version);
 }
 
 function campaignText(value, minimum, maximum, label) {

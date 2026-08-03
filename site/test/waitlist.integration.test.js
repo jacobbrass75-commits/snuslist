@@ -11,8 +11,8 @@ const PREVIOUS_KEY = Buffer.alloc(32, 19).toString("base64");
 
 test("waitlist signup encrypts and sends the confirmation with the current PII key", async (context) => {
   const { db, native } = createMigratedD1();
-  native.prepare("UPDATE site_settings SET waitlist_open = 1 WHERE id = 1").run();
   const now = Date.now();
+  enableWaitlist(native, now);
   native.prepare(`
     INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
     VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
@@ -27,6 +27,14 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   });
 
   const pendingTasks = [];
+  native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'final_policies'").run();
+  const unapprovedPolicies = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  assert.equal(unapprovedPolicies.status, 503);
+  native.prepare("UPDATE compliance_controls SET approved = 1 WHERE control = 'final_policies'").run();
+  const placeholderContact = await worker.fetch(waitlistSignupRequest(), { ...env, SUPPORT_EMAIL: "support@example.com" }, testContext(pendingTasks));
+  assert.equal(placeholderContact.status, 503);
+  const missingContact = await worker.fetch(waitlistSignupRequest(), { ...env, SUPPORT_EMAIL: "" }, testContext(pendingTasks));
+  assert.equal(missingContact.status, 503);
   const response = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
 
   assert.equal(response.status, 202, await response.clone().text());
@@ -41,7 +49,12 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
     pii_key_version: 2
   });
   assert.equal(emails.length, 1);
+  assert.equal(emails[0].template, "snooze-waitlist-confirmation");
   assert.equal(emails[0].email, "ada@example.com");
+  assert.equal(emails[0].businessName, "Snooze Supply Test LLC");
+  assert.equal(emails[0].businessPostalAddress, "123 Test Street, Denver, CO 80202");
+  assert.equal(emails[0].supportEmail, "support@snoozesupply.co");
+  assert.equal(emails[0].nicotineWarning, "WARNING: This product contains nicotine. Nicotine is an addictive chemical.");
   assert.match(emails[0].confirmationUrl, /^https:\/\/shop\.example\.com\/api\/v1\/waitlist\/confirm\?token=/);
 
   const confirmationPrompt = await worker.fetch(new Request(emails[0].confirmationUrl), env, testContext(pendingTasks));
@@ -139,6 +152,10 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(maintenance.status, 200, await maintenance.clone().text());
   assert.equal(emails.length, 2);
   assert.equal(emails[1].template, "snooze-drop-invite");
+  assert.equal(emails[1].businessName, "Snooze Supply Test LLC");
+  assert.equal(emails[1].businessPostalAddress, "123 Test Street, Denver, CO 80202");
+  assert.equal(emails[1].supportEmail, "support@snoozesupply.co");
+  assert.equal(emails[1].nicotineWarning, "WARNING: This product contains nicotine. Nicotine is an addictive chemical.");
   assert.equal(emails[1].campaignId, "drop-2026-08-03-01");
   assert.equal(emails[1].email, "ada@example.com");
   assert.equal(emails[1].launchUrl, `${ORIGIN}/#shop`);
@@ -243,7 +260,7 @@ test("maintenance decrypts a pending waitlist outbox item with its previous PII 
 test("waitlist lookup-key rotation rejoins and migrates the same member", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
-  native.prepare("UPDATE site_settings SET waitlist_open = 1 WHERE id = 1").run();
+  enableWaitlist(native, now);
   native.prepare(`
     INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
     VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
@@ -300,8 +317,24 @@ function waitlistEnv(db) {
     WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
     PUBLIC_ORIGIN: ORIGIN,
+    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
+    SUPPORT_EMAIL: "support@snoozesupply.co",
+    POLICY_DOCUMENT_DIGEST: "a".repeat(64),
     PAYMENT_PROVIDER: "stripe"
   };
+}
+
+function enableWaitlist(database, now) {
+  database.prepare(`
+    UPDATE site_settings
+    SET waitlist_open = 1, privacy_policy_version = 'privacy-2026-08-02', terms_version = 'terms-2026-08-02', updated_at = ?
+    WHERE id = 1
+  `).run(now);
+  database.prepare(`
+    INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
+    VALUES ('final_policies', 1, 'CO', ?, ?, ?, ?, ?)
+  `).run(`policy-sha256:${"a".repeat(64)}`, now - 60_000, now + 24 * 60 * 60 * 1000, now, now);
 }
 
 function emailProvider(emails) {

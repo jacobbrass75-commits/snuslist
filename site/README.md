@@ -42,6 +42,7 @@ The Worker expects a D1 binding named `DB`. Waitlist activation also requires:
 - `PUBLIC_ORIGIN`
 - `WORKERS_PAID_PLAN_CONFIRMED=true` (required because the maintenance/recovery path can exceed D1's 50-query Free limit)
 - `WAITLIST_ENABLED=true` (runtime switch; the database switch must also be open)
+- `BUSINESS_NAME`, `BUSINESS_POSTAL_ADDRESS`, and `SUPPORT_EMAIL` (required in every confirmation/campaign payload and before either the list or checkout can open)
 - `PII_ENCRYPTION_KEY` (base64-encoded 32-byte key)
 - `PII_KEY_VERSION`
 - `PII_LOOKUP_HMAC_KEY` (base64-encoded, at least 32 bytes)

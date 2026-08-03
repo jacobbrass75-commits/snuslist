@@ -57,6 +57,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: ORIGIN,
+    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
+    SUPPORT_EMAIL: "support@snoozesupply.co",
+    POLICY_DOCUMENT_DIGEST: "a".repeat(64),
     SOURCE_RETAIL_LOCATION_ID: "location_1",
     DELIVERY_EMPLOYEE_REFS: "employee_7"
   };
@@ -374,6 +378,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const order = await orderResponse.json();
   assert.equal(order.paymentStatus, "confirmed");
   assert.equal(order.orderStatus, "paid_pending_review");
+  assert.equal(order.supportEmail, "support@snoozesupply.co");
   assert.equal(order.deliveryStatus, "pending");
   assert.equal(order.totals.discountAmount, 1000);
   assert.equal(order.totals.totalAmount, 1720);
@@ -960,6 +965,10 @@ function lifecycleEnv(db, encodedKey) {
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: ORIGIN,
+    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
+    SUPPORT_EMAIL: "support@snoozesupply.co",
+    POLICY_DOCUMENT_DIGEST: "a".repeat(64),
     DELIVERY_EMPLOYEE_REFS: "employee_7"
   };
 }
@@ -1093,14 +1102,21 @@ function seedCommerce(database, now) {
     INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
   `).run(now - 2 * 60 * 60 * 1000, through, now, now);
   const controls = [
-    "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog",
+    "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog",
     "tax_configuration", "age_verification", "service_zone", "promotion_approval", "subscription_approval"
   ];
   const insertControl = database.prepare(`
     INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
     VALUES (?, 1, 'CO', ?, ?, ?, ?, ?)
   `);
-  for (const control of controls) insertControl.run(control, `evidence_${control}`, now - 2 * 60 * 60 * 1000, through, now, now);
+  for (const control of controls) insertControl.run(
+    control,
+    control === "final_policies" ? `policy-sha256:${"a".repeat(64)}` : `evidence_${control}`,
+    now - 2 * 60 * 60 * 1000,
+    through,
+    now,
+    now
+  );
   database.prepare(`
     INSERT INTO catalog_skus VALUES (
       'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,

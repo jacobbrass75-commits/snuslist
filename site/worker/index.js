@@ -1,8 +1,10 @@
 import {
   API_PREFIX,
   assertSameOrigin,
+  configuredPolicyEvidenceRef,
   encryptText,
   hmac,
+  hasConfiguredBusinessContact,
   httpError,
   jsonResponse,
   lookupHmacKeyForVersion,
@@ -212,6 +214,9 @@ async function storefront(env) {
   const waitlistOpen = Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true" && await waitlistRuntimeReady(env);
 
   return jsonResponse({
+    support: {
+      email: hasConfiguredBusinessContact(env) ? String(env.SUPPORT_EMAIL).trim() : null
+    },
     waitlist: {
       open: waitlistOpen,
       consentVersion: settings?.marketing_consent_version || null,
@@ -720,7 +725,8 @@ function waitlistConfigured(env) {
     env.PII_ENCRYPTION_KEY && env.PII_LOOKUP_HMAC_KEY && env.RATE_LIMIT_HMAC_KEY &&
     Number.isInteger(Number(env.PII_KEY_VERSION)) && Number(env.PII_KEY_VERSION) > 0 &&
     env.EMAIL_PROVIDER_TOKEN && isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) && isHttpsUrl(env.PUBLIC_ORIGIN) &&
-    env.WORKERS_PAID_PLAN_CONFIRMED === "true" &&
+    hasConfiguredBusinessContact(env) &&
+    env.WORKERS_PAID_PLAN_CONFIRMED === "true" && configuredPolicyEvidenceRef(env) &&
     String(env.MAINTENANCE_TOKEN || "").length >= 32 &&
     (env.REQUIRE_TURNSTILE !== "true" || (env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY))
   );
@@ -728,8 +734,9 @@ function waitlistConfigured(env) {
 
 async function waitlistRuntimeReady(env) {
   if (!waitlistConfigured(env)) return false;
-  const [maintenance, keyVersions, lookupKeyVersions] = await Promise.all([
-      env.DB.prepare("SELECT status, started_at, last_success_at FROM maintenance_state WHERE id = 1").first(),
+  const now = Date.now();
+  const [maintenance, keyVersions, lookupKeyVersions, finalPolicies] = await Promise.all([
+    env.DB.prepare("SELECT status, started_at, last_success_at FROM maintenance_state WHERE id = 1").first(),
     env.DB.prepare(`
       SELECT pii_key_version FROM (
         SELECT pii_key_version FROM waitlist_members WHERE status IN ('pending', 'active')
@@ -739,14 +746,24 @@ async function waitlistRuntimeReady(env) {
     env.DB.prepare(`
       SELECT DISTINCT lookup_key_version FROM waitlist_members
       WHERE status IN ('pending', 'active', 'unsubscribed') ORDER BY lookup_key_version
-    `).all()
+    `).all(),
+    env.DB.prepare(`
+      SELECT control.evidence_ref, settings.privacy_policy_version, settings.terms_version
+      FROM compliance_controls control, site_settings settings
+      WHERE control.control = 'final_policies' AND control.approved = 1
+        AND length(trim(control.evidence_ref)) >= 8
+        AND control.approved_at <= ? AND (control.expires_at IS NULL OR control.expires_at > ?)
+        AND settings.id = 1
+    `).bind(now, now).first()
   ]);
-    const now = Date.now();
-    if (
-      !["succeeded", "running"].includes(maintenance?.status) ||
-      Number(maintenance.last_success_at || 0) < now - 15 * 60 * 1000 ||
-      (maintenance.status === "running" && Number(maintenance.started_at || 0) < now - 15 * 60 * 1000)
-    ) return false;
+  if (
+    !["succeeded", "running"].includes(maintenance?.status) ||
+    Number(maintenance.last_success_at || 0) < now - 15 * 60 * 1000 ||
+    (maintenance.status === "running" && Number(maintenance.started_at || 0) < now - 15 * 60 * 1000) ||
+    finalPolicies?.evidence_ref !== configuredPolicyEvidenceRef(env) ||
+    !isFinalPolicyVersion(finalPolicies?.privacy_policy_version) ||
+    !isFinalPolicyVersion(finalPolicies?.terms_version)
+  ) return false;
   try {
     for (const row of keyVersions.results || []) piiKeyForVersion(env, row.pii_key_version);
     piiKeyForVersion(env, Number(env.PII_KEY_VERSION));
@@ -756,6 +773,11 @@ async function waitlistRuntimeReady(env) {
     return false;
   }
   return true;
+}
+
+function isFinalPolicyVersion(value) {
+  const version = String(value || "").trim();
+  return version.length >= 6 && !/^(?:preview|draft)[-_:]/i.test(version);
 }
 
 function isHttpsUrl(value) {

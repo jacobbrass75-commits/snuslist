@@ -1,4 +1,4 @@
-import { decryptText, piiKeyForVersion } from "./lib.js";
+import { decryptText, hasConfiguredBusinessContact, piiKeyForVersion } from "./lib.js";
 
 export async function processWaitlistOutbox(env, outboxId) {
   const now = Date.now();
@@ -66,6 +66,8 @@ export async function processWaitlistOutbox(env, outboxId) {
         unsubscribeUrl: `${publicOrigin}/api/v1/waitlist/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`
       };
     }
+    const template = row.kind === "drop_invite" ? "snooze-drop-invite" : "snooze-waitlist-confirmation";
+    const compliance = emailComplianceContext(env, true);
     const response = await fetch(env.EMAIL_PROVIDER_ENDPOINT, {
       method: "POST",
       headers: {
@@ -74,7 +76,11 @@ export async function processWaitlistOutbox(env, outboxId) {
         "Idempotency-Key": row.id
       },
       signal: AbortSignal.timeout(10_000),
-      body: JSON.stringify({ template: "snooze-waitlist-confirmation", ...message })
+      body: JSON.stringify({
+        ...message,
+        template,
+        ...compliance
+      })
     });
     if (!response.ok) throw codedError(`email_http_${response.status}`);
     await env.DB.prepare("UPDATE waitlist_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
@@ -106,6 +112,7 @@ export async function processCommerceOutbox(env, outboxId) {
       piiKeyForVersion(env, row.pii_key_version),
       `commerce-outbox:${row.id}`
     ));
+    const compliance = emailComplianceContext(env, !String(payload.template || "").startsWith("snooze-operator"));
     const response = await fetch(env.EMAIL_PROVIDER_ENDPOINT, {
       method: "POST",
       headers: {
@@ -114,7 +121,10 @@ export async function processCommerceOutbox(env, outboxId) {
         "Idempotency-Key": row.id
       },
       signal: AbortSignal.timeout(10_000),
-      body: JSON.stringify(payload)
+      body: JSON.stringify({
+        ...payload,
+        ...compliance
+      })
     });
     if (!response.ok) throw codedError(`email_http_${response.status}`);
     await env.DB.prepare("UPDATE commerce_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
@@ -149,6 +159,17 @@ async function runWithConcurrency(rows, limit, task) {
       await task(row);
     }
   }));
+}
+
+function emailComplianceContext(env, required) {
+  const context = {
+    businessName: String(env.BUSINESS_NAME || "").trim(),
+    businessPostalAddress: String(env.BUSINESS_POSTAL_ADDRESS || "").trim(),
+    supportEmail: String(env.SUPPORT_EMAIL || "").trim(),
+    nicotineWarning: "WARNING: This product contains nicotine. Nicotine is an addictive chemical."
+  };
+  if (required && !hasConfiguredBusinessContact(env)) throw codedError("email_compliance_unconfigured");
+  return context;
 }
 
 function codedError(code) {

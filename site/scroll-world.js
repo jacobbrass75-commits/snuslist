@@ -125,14 +125,14 @@
       dot.setAttribute("aria-label", `Go to ${section.label}`);
       dot.style.setProperty("--scene-accent", section.accent || "#c8d58a");
       dot.innerHTML = `<span>${pad(index + 1)}</span><i></i><em>${escapeHtml(section.label || "")}</em>`;
-      dot.addEventListener("click", () => jumpTo(index));
+      dot.addEventListener("click", () => jumpTo(index, true));
       route.appendChild(dot);
       dots.push(dot);
 
       const navButton = element("button", "sw-nav__item");
       navButton.type = "button";
       navButton.textContent = section.navLabel || section.label || "";
-      navButton.addEventListener("click", () => jumpTo(index));
+      navButton.addEventListener("click", () => jumpTo(index, true));
       nav.appendChild(navButton);
     });
 
@@ -152,6 +152,7 @@
     let ticking = false;
     let layoutWidth = window.innerWidth;
     let userReady = false;
+    let pendingFocusIndex = null;
 
     function layout() {
       viewportHeight = window.innerHeight;
@@ -167,12 +168,17 @@
       read();
     }
 
-    function jumpTo(index) {
+    function jumpTo(index, moveFocus = false) {
       const segment = sections[index]._segment;
+      if (moveFocus) {
+        pendingFocusIndex = index;
+        copies[index].inert = false;
+      }
       window.scrollTo({
         top: segment.start + (segment.end - segment.start) * 0.48,
         behavior: reducedMotion ? "auto" : "smooth"
       });
+      if (moveFocus) requestAnimationFrame(read);
     }
 
     function loadClip(segment) {
@@ -194,6 +200,7 @@
           video.addEventListener("loadedmetadata", () => {
             segment.ready = true;
             read();
+            startVideoLoop();
           });
           video.addEventListener("seeked", () => sceneHasVideo(segment), { once: true });
           video.addEventListener("loadeddata", () => {
@@ -215,7 +222,11 @@
     function read() {
       const y = window.scrollY || window.pageYOffset;
       const fade = Math.max(crossfade * viewportHeight, 80);
+      const storyEnd = container.offsetTop + container.offsetHeight;
+      const pastStory = y >= storyEnd - 1;
       let currentSegment = 0;
+
+      container.classList.toggle("is-past", pastStory);
 
       for (let index = 0; index < segments.length; index += 1) {
         if (y >= segments[index].start) currentSegment = index;
@@ -243,6 +254,7 @@
         }
       });
 
+      const copyOpacities = [];
       sections.forEach((section, index) => {
         const segment = section._segment;
         const position = clamp((y - segment.start) / (segment.end - segment.start));
@@ -255,9 +267,9 @@
         else opacity = before || after ? 0 : smooth(1 - Math.abs(position - 0.5) / 0.5);
 
         copies[index].style.opacity = opacity;
+        copyOpacities[index] = opacity;
         copies[index].style.transform = reducedMotion ? "none" : `translateY(${(0.5 - position) * 3.2}vh)`;
         copies[index].style.pointerEvents = opacity > 0.55 ? "auto" : "none";
-        copies[index].inert = opacity <= 0.55;
         copies[index].setAttribute("aria-hidden", opacity > 0.05 ? "false" : "true");
       });
 
@@ -266,6 +278,44 @@
         ? segment.sectionIndex
         : ((y - segment.start) / (segment.end - segment.start) > 0.5 ? segment.sectionIndex + 1 : segment.sectionIndex);
       const nearest = clamp(nextIndex, 0, sections.length - 1);
+
+      if (pendingFocusIndex === nearest && copyOpacities[nearest] > 0.55) {
+        const heading = copies[nearest]?.querySelector("h1, h2");
+        if (heading) {
+          copies[nearest].inert = false;
+          heading.tabIndex = -1;
+          heading.focus({ preventScroll: true });
+        }
+        pendingFocusIndex = null;
+      }
+
+      const activeElement = document.activeElement;
+      const focusedCopy = copies.find((copy) => copy.contains(activeElement));
+      if (pastStory && container.contains(activeElement)) {
+        const shopHeading = document.getElementById("shop-title");
+        if (shopHeading) {
+          shopHeading.tabIndex = -1;
+          shopHeading.focus({ preventScroll: true });
+        }
+      } else if (focusedCopy && copyOpacities[copies.indexOf(focusedCopy)] <= 0.55) {
+        const visibleIndex = copyOpacities.reduce(
+          (best, opacity, index) => opacity > copyOpacities[best] ? index : best,
+          0
+        );
+        const heading = copyOpacities[visibleIndex] > 0.55
+          ? copies[visibleIndex]?.querySelector("h1, h2")
+          : null;
+        if (heading) {
+          copies[visibleIndex].inert = false;
+          heading.tabIndex = -1;
+          heading.focus({ preventScroll: true });
+        } else {
+          dots[nearest]?.focus({ preventScroll: true });
+        }
+      }
+      copies.forEach((copy, index) => { copy.inert = copyOpacities[index] <= 0.55; });
+      container.inert = pastStory;
+      container.setAttribute("aria-hidden", pastStory ? "true" : "false");
 
       if (nearest !== activeIndex) {
         activeIndex = nearest;
@@ -286,21 +336,38 @@
 
       progressFill.style.transform = `scaleX(${clamp(y / (totalWeight * viewportHeight))})`;
       hint.style.opacity = String(clamp(1 - y / (0.52 * viewportHeight)));
+      startVideoLoop();
       ticking = false;
     }
 
+    let videoLoopRunning = false;
+
+    function startVideoLoop() {
+      if (videoLoopRunning || reducedMotion || document.hidden) return;
+      if (!segments.some((segment) => segment.ready && segment.video && Math.abs(segment.current - segment.target) >= 0.002)) return;
+      videoLoopRunning = true;
+      requestAnimationFrame(animateVideos);
+    }
+
     function animateVideos() {
+      if (document.hidden) {
+        videoLoopRunning = false;
+        return;
+      }
       const threshold = isMobile() ? 0.025 : 0.009;
+      let needsAnotherFrame = false;
       segments.forEach((segment) => {
         if (!segment.ready || !segment.video || segment.video.seeking) return;
         if (!segment.visible && Math.abs(segment.current - segment.target) < 0.002) return;
         segment.current += (segment.target - segment.current) * (reducedMotion ? 1 : 0.18);
+        if (Math.abs(segment.current - segment.target) >= 0.002) needsAnotherFrame = true;
         const targetTime = clamp(segment.current, 0, 0.999) * (segment.video.duration || 1);
         if (Math.abs(segment.video.currentTime - targetTime) > threshold) {
           try { segment.video.currentTime = targetTime; } catch (_) { /* no-op */ }
         }
       });
-      requestAnimationFrame(animateVideos);
+      videoLoopRunning = needsAnotherFrame;
+      if (needsAnotherFrame) requestAnimationFrame(animateVideos);
     }
 
     function primeVideo(video) {
@@ -335,7 +402,6 @@
     window.addEventListener("load", layout);
 
     layout();
-    requestAnimationFrame(animateVideos);
 
     return { jumpTo, sections };
   }

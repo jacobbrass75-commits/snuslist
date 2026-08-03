@@ -4,6 +4,7 @@ export const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 export const WAITLIST_LANES = new Set(["mint", "citrus", "botanical", "coffee"]);
 export const WAITLIST_CADENCES = new Set(["drops", "monthly"]);
 export const REQUIRED_COMMERCE_CONTROLS = [
+  "final_policies",
   "processor_approval",
   "state_retail_license",
   "delivery_permit",
@@ -13,6 +14,22 @@ export const REQUIRED_COMMERCE_CONTROLS = [
   "service_zone"
 ];
 export const SUBSCRIPTION_CONTROL = "subscription_approval";
+
+export function hasConfiguredBusinessContact(env) {
+  const businessName = String(env.BUSINESS_NAME || "").trim();
+  const postalAddress = String(env.BUSINESS_POSTAL_ADDRESS || "").trim();
+  const supportEmail = String(env.SUPPORT_EMAIL || "").trim();
+  const placeholderText = /(?:placeholder|replace[- _]?me|legal entity|licensed street address|your business|example\.(?:com|net|org|test))/i;
+  return businessName.length >= 2 && businessName.length <= 100 &&
+    postalAddress.length >= 10 && postalAddress.length <= 300 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail) &&
+    !placeholderText.test(`${businessName} ${postalAddress} ${supportEmail}`);
+}
+
+export function configuredPolicyEvidenceRef(env) {
+  const digest = String(env.POLICY_DOCUMENT_DIGEST || "").trim().toLowerCase();
+  return /^[a-f0-9]{64}$/.test(digest) ? `policy-sha256:${digest}` : null;
+}
 
 export function jsonResponse(payload, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {

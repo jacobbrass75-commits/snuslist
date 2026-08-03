@@ -11,7 +11,11 @@ function configuredEnv(overrides = {}) {
     terms_version: "terms-2026-08-02",
     subscription_terms_version: "subscription-2026-08-03"
   };
-  const controls = overrides.controls || REQUIRED_COMMERCE_CONTROLS.map((control) => ({ control }));
+  const policyDigest = "a".repeat(64);
+  const controls = overrides.controls || REQUIRED_COMMERCE_CONTROLS.map((control) => ({
+    control,
+    evidence_ref: control === "final_policies" ? `policy-sha256:${policyDigest}` : `evidence_${control}`
+  }));
   const location = overrides.location === undefined ? { id: "loc_1", display_name: "Snooze Supply" } : overrides.location;
   const route = overrides.route === undefined ? { id: "zone_1" } : overrides.route;
   const saleable = overrides.saleable === undefined ? { sku: "SKU-1" } : overrides.saleable;
@@ -42,6 +46,10 @@ function configuredEnv(overrides = {}) {
     EMAIL_PROVIDER_TOKEN: "email-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: "https://preview.example.com",
+    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
+    SUPPORT_EMAIL: "support@snoozesupply.co",
+    POLICY_DOCUMENT_DIGEST: policyDigest,
     SOURCE_RETAIL_LOCATION_ID: "loc_1",
     DELIVERY_EMPLOYEE_REFS: "employee_7",
     DB: {
@@ -96,8 +104,11 @@ test("commerce requires final policies, every control, an active route, and sale
   const previewEnv = configuredEnv({ settings: { privacy_policy_version: "preview-2026-08-02", terms_version: "terms-2026-08-02" } });
   assert.equal((await getCommerceState(previewEnv, previewEnv.now)).reason, "policy_versions");
 
-  const missingControlEnv = configuredEnv({ controls: REQUIRED_COMMERCE_CONTROLS.slice(1).map((control) => ({ control })) });
+  const missingControlEnv = configuredEnv({ controls: REQUIRED_COMMERCE_CONTROLS.slice(1).map((control) => ({ control, evidence_ref: `evidence_${control}` })) });
   assert.equal((await getCommerceState(missingControlEnv, missingControlEnv.now)).reason, "controls");
+
+  const missingBusinessContact = configuredEnv({ SUPPORT_EMAIL: "" });
+  assert.equal((await getCommerceState(missingBusinessContact, missingBusinessContact.now)).reason, "adapter_configuration");
 
   const noLocationEnv = configuredEnv({ location: null });
   assert.equal((await getCommerceState(noLocationEnv, noLocationEnv.now)).reason, "retail_location");
@@ -110,7 +121,10 @@ test("commerce requires final policies, every control, an active route, and sale
 });
 
 test("monthly checkout has an independent kill switch, terms, portal, and approval gate", async () => {
-  const controls = [...REQUIRED_COMMERCE_CONTROLS, "subscription_approval"].map((control) => ({ control }));
+  const controls = [...REQUIRED_COMMERCE_CONTROLS, "subscription_approval"].map((control) => ({
+    control,
+    evidence_ref: control === "final_policies" ? `policy-sha256:${"a".repeat(64)}` : `evidence_${control}`
+  }));
   const env = configuredEnv({
     controls,
     SUBSCRIPTIONS_ENABLED: "true",

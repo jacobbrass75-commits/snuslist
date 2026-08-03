@@ -1,5 +1,6 @@
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
 const SESSION_STORAGE_KEY = "snooze-order-session-id";
+const SUPPORT_STORAGE_KEY = "snooze-support-email";
 const pageUrl = new URL(window.location.href);
 const querySessionId = pageUrl.searchParams.get("session_id");
 const sessionId = resolveSessionId(querySessionId);
@@ -15,7 +16,12 @@ const message = document.getElementById("order-status-message");
 const receipt = document.getElementById("order-receipt");
 const actions = document.getElementById("order-status-actions");
 const retryButton = document.getElementById("order-status-retry");
+const support = document.getElementById("order-support");
+const supportLink = document.getElementById("order-support-link");
 let polling = false;
+
+restoreSupportContact();
+hydrateSupportContact();
 
 retryButton.addEventListener("click", checkUntilSettled);
 
@@ -85,6 +91,8 @@ function renderStatus(status) {
   const deliveryStage = document.querySelector('[data-status-stage="delivery"]');
   const deliveryStatus = String(status.deliveryStatus || status.orderStatus || "");
   const scheduledAt = formatScheduledAt(status.scheduledAt);
+  const supportEmail = String(status.supportEmail || "").trim();
+  showSupportContact(supportEmail);
 
   reviewStage.querySelector("span").textContent = scheduledAt
     ? `Scheduled for ${scheduledAt}.`
@@ -118,9 +126,11 @@ function renderStatus(status) {
     paymentStage.querySelector("span").textContent = "Confirmed by the payment webhook and order record.";
     if (["scheduled", "out_for_delivery", "delivered"].includes(deliveryStatus)) reviewStage.classList.add("is-complete");
     if (deliveryStatus === "delivered") deliveryStage.classList.add("is-complete");
-    sessionStorage.removeItem("snooze-cart");
-    sessionStorage.removeItem("snooze-checkout-key");
-    sessionStorage.removeItem("snooze-checkout-return");
+    try {
+      sessionStorage.removeItem("snooze-cart");
+      sessionStorage.removeItem("snooze-checkout-key");
+      sessionStorage.removeItem("snooze-checkout-return");
+    } catch { /* Payment status remains usable when browser storage is unavailable. */ }
   } else if (status.paymentStatus === "paid_exception") {
     title.textContent = "Payment received; manual review required.";
     message.textContent = "Do not submit another payment. The charge is recorded for operator reconciliation, but no delivery is scheduled.";
@@ -159,6 +169,32 @@ function renderError(heading, body, allowRetry = false) {
   title.textContent = heading;
   message.textContent = body;
   actions.hidden = !allowRetry;
+}
+
+async function hydrateSupportContact() {
+  try {
+    const response = await fetch(`${config.apiBase}/storefront`, {
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { Accept: "application/json" }
+    });
+    if (!response.ok) return;
+    const payload = await response.json();
+    showSupportContact(payload.support?.email);
+  } catch { /* The checkout session can still restore the previously cached support contact. */ }
+}
+
+function restoreSupportContact() {
+  try { showSupportContact(sessionStorage.getItem(SUPPORT_STORAGE_KEY)); } catch { /* Status lookup may still supply it. */ }
+}
+
+function showSupportContact(value) {
+  const supportEmail = String(value || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) return;
+  supportLink.textContent = supportEmail;
+  supportLink.href = `mailto:${supportEmail}`;
+  support.hidden = false;
+  try { sessionStorage.setItem(SUPPORT_STORAGE_KEY, supportEmail); } catch { /* The visible contact remains usable. */ }
 }
 
 function resolveSessionId(queryValue) {

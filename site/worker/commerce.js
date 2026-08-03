@@ -1,6 +1,8 @@
 import {
   API_PREFIX,
   REQUIRED_COMMERCE_CONTROLS,
+  configuredPolicyEvidenceRef,
+  hasConfiguredBusinessContact,
   SUBSCRIPTION_CONTROL,
   decryptText,
   encryptText,
@@ -47,7 +49,8 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     "DELIVERY_VERIFICATION_PROVIDER", "DELIVERY_VERIFICATION_PROVIDER_ENDPOINT", "DELIVERY_VERIFICATION_PROVIDER_SECRET",
     "PII_ENCRYPTION_KEY", "PII_KEY_VERSION", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "OPS_API_TOKEN",
     "EMAIL_PROVIDER_ENDPOINT", "EMAIL_PROVIDER_TOKEN", "OPERATIONS_EMAIL", "PUBLIC_ORIGIN", "SOURCE_RETAIL_LOCATION_ID",
-    "DELIVERY_EMPLOYEE_REFS", "WORKERS_PAID_PLAN_CONFIRMED"
+    "DELIVERY_EMPLOYEE_REFS", "WORKERS_PAID_PLAN_CONFIRMED", "BUSINESS_NAME", "BUSINESS_POSTAL_ADDRESS", "SUPPORT_EMAIL",
+    "POLICY_DOCUMENT_DIGEST"
   ];
   if (env.LIVE_CHECKOUT_ENABLED !== "true") return { available: false, reason: "kill_switch" };
   if (requiredEnv.some((key) => !env[key])) return { available: false, reason: "adapter_configuration" };
@@ -63,6 +66,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     !isHttpsUrl(env.DELIVERY_VERIFICATION_PROVIDER_ENDPOINT) ||
     !isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) ||
     !isEmail(env.OPERATIONS_EMAIL) ||
+    !hasConfiguredBusinessContact(env) ||
     String(env.AGE_VERIFICATION_WEBHOOK_SECRET).length < 32 ||
     String(env.MAINTENANCE_TOKEN).length < 32 ||
     String(env.OPS_API_TOKEN).length < 32 ||
@@ -118,14 +122,20 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
 
   const placeholders = REQUIRED_COMMERCE_CONTROLS.map(() => "?").join(",");
   const controls = await env.DB.prepare(`
-    SELECT control FROM compliance_controls
+    SELECT control, evidence_ref FROM compliance_controls
     WHERE control IN (${placeholders})
       AND approved = 1
+      AND length(trim(evidence_ref)) >= 8
       AND approved_at <= ?
       AND (expires_at IS NULL OR expires_at > ?)
   `).bind(...REQUIRED_COMMERCE_CONTROLS, now, operationalThrough).all();
-  const approved = new Set((controls.results || []).map((row) => row.control));
-  if (!REQUIRED_COMMERCE_CONTROLS.every((control) => approved.has(control))) return { available: false, reason: "controls" };
+  const approved = new Map((controls.results || []).map((row) => [row.control, row]));
+  if (!REQUIRED_COMMERCE_CONTROLS.every((control) => {
+    const evidence = String(approved.get(control)?.evidence_ref || "").trim();
+    return control === "final_policies" ? evidence === configuredPolicyEvidenceRef(env) : evidence.length >= 8;
+  })) {
+    return { available: false, reason: "controls" };
+  }
 
   const location = await env.DB.prepare(`
     SELECT id, display_name FROM retail_locations
@@ -1064,6 +1074,7 @@ export async function orderStatus(request, env, url) {
     deliveryStatus: order.delivery_status,
     scheduledAt: order.scheduled_at,
     deliveryDay: order.delivery_day,
+    supportEmail: env.SUPPORT_EMAIL,
     totals: {
       subtotalAmount: order.subtotal_amount,
       discountAmount: order.discount_amount,

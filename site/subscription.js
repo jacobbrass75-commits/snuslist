@@ -120,12 +120,13 @@ function readAndRemoveManageToken() {
   const supplied = fragment.get("token") || query.get("token") || "";
   window.history.replaceState({}, document.title, window.location.pathname);
   if (/^[A-Za-z0-9_-]{40,100}$/.test(supplied)) {
-    sessionStorage.setItem(storageKey, supplied);
+    try { sessionStorage.setItem(storageKey, supplied); } catch { /* The current secure link remains usable. */ }
     return supplied;
   }
-  const stored = sessionStorage.getItem(storageKey) || "";
+  let stored = "";
+  try { stored = sessionStorage.getItem(storageKey) || ""; } catch { /* Require a fresh secure link. */ }
   if (/^[A-Za-z0-9_-]{40,100}$/.test(stored)) return stored;
-  sessionStorage.removeItem(storageKey);
+  try { sessionStorage.removeItem(storageKey); } catch { /* Nothing usable was retained. */ }
   return "";
 }
 

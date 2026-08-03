@@ -1,9 +1,10 @@
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
+const sessionStore = createSessionStore();
 
 const story = {
   brand: { name: "Snooze Supply", href: "#world" },
   cta: { label: "Join the List" },
-  sceneScroll: 1.42,
+  sceneScroll: 1.1,
   crossfade: 0.22,
   sections: [
     {
@@ -12,7 +13,7 @@ const story = {
       navLabel: "Supply",
       accent: "#c8d58a",
       art: { type: "origin" },
-      scroll: 1.72,
+      scroll: 1.35,
       linger: 0.2,
       eyebrow: "A Colorado availability list",
       title: "Sweden-picked. Colorado-dropped.",
@@ -65,7 +66,7 @@ const story = {
       navLabel: "Updates",
       accent: "#c8d58a",
       art: { type: "monthly" },
-      scroll: 1.65,
+      scroll: 1.3,
       linger: 0.25,
       eyebrow: "Availability, not pressure",
       title: "Hear about the drop. Choose for yourself.",
@@ -77,13 +78,16 @@ const story = {
   connectors: []
 };
 
-window.mountScrollWorld(document.getElementById("world"), story);
+const world = document.getElementById("world");
+window.mountScrollWorld(world, story);
+world.querySelector(".sw-static-fallback")?.remove();
 
 const state = {
   products: [],
   cart: restoreCart(),
   commerceAvailable: false,
   waitlistOpen: false,
+  waitlistStatus: "loading",
   consentVersion: "waitlist-2026-08-02",
   storefrontLoaded: false,
   privacyPolicyVersion: null,
@@ -135,6 +139,8 @@ if (waitlistMessage) {
 async function loadStorefront() {
   try {
     const payload = await apiFetch("/storefront", { method: "GET" });
+    const supportEmail = String(payload.support?.email || "").trim();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) sessionStore.setItem("snooze-support-email", supportEmail);
     state.products = Array.isArray(payload.products) ? payload.products : [];
     for (const [sku, quantity] of state.cart) {
       const product = state.products.find((item) => item.sku === sku);
@@ -143,6 +149,7 @@ async function loadStorefront() {
     persistCart();
     state.commerceAvailable = payload.commerce?.available === true;
     state.waitlistOpen = payload.waitlist?.open === true;
+    state.waitlistStatus = state.waitlistOpen ? "open" : "closed";
     state.consentVersion = payload.waitlist?.consentVersion || state.consentVersion;
     state.privacyPolicyVersion = payload.commerce?.privacyPolicyVersion || null;
     state.termsVersion = payload.commerce?.termsVersion || null;
@@ -158,6 +165,7 @@ async function loadStorefront() {
     renderCatalog(payload.commerce?.message);
   } catch (error) {
     state.storefrontLoaded = false;
+    state.waitlistStatus = "error";
     renderCatalog("Private preview is online. Verified inventory is not connected yet.");
   }
   renderSiteStatus();
@@ -175,7 +183,14 @@ function renderSiteStatus() {
     ? `Yes, for products showing a monthly price. Renewal is every ${state.subscriptions.cadenceDays} days, requires separate consent, and can be managed from the secure link sent after purchase.`
     : "Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.";
   document.querySelectorAll("[data-open-list]").forEach((button) => {
-    if (button instanceof HTMLButtonElement) button.disabled = !state.waitlistOpen;
+    if (!(button instanceof HTMLButtonElement)) return;
+    button.disabled = false;
+    const unavailable = state.waitlistStatus !== "open";
+    button.setAttribute("aria-disabled", String(unavailable));
+    if (state.waitlistStatus === "loading") button.title = "Checking Snooze List availability.";
+    else if (state.waitlistStatus === "error") button.title = "Snooze List availability could not be checked.";
+    else if (state.waitlistStatus === "closed") button.title = "The Snooze List is not accepting signups in this private preview.";
+    else button.removeAttribute("title");
   });
 }
 
@@ -227,7 +242,12 @@ function setupDialogs() {
     if (listTrigger) {
       event.preventDefault();
       if (!state.waitlistOpen) {
-        showToast("The Snooze List is temporarily closed.");
+        const message = state.waitlistStatus === "loading"
+          ? "Still checking Snooze List availability. Try again in a moment."
+          : state.waitlistStatus === "error"
+            ? "Snooze List availability could not be checked. No information was submitted."
+            : "The Snooze List is not accepting signups in this private preview. No information was submitted.";
+        showToast(message);
         return;
       }
       openDialog(listModal);
@@ -246,7 +266,7 @@ function setupAgeGate() {
   const error = document.getElementById("age-error");
 
   ageGate.addEventListener("cancel", (event) => {
-    if (sessionStorage.getItem("snooze-age-gate") !== "passed") event.preventDefault();
+    if (sessionStore.getItem("snooze-age-gate") !== "passed") event.preventDefault();
   });
 
   form.addEventListener("submit", (event) => {
@@ -256,11 +276,16 @@ function setupAgeGate() {
       confirmation.focus();
       return;
     }
-    sessionStorage.setItem("snooze-age-gate", "passed");
+    sessionStore.setItem("snooze-age-gate", "passed");
     ageGate.close();
   });
 
-  if (sessionStorage.getItem("snooze-age-gate") !== "passed") openDialog(ageGate);
+  if (sessionStore.getItem("snooze-age-gate") === "passed") {
+    if (ageGate.open) ageGate.close();
+    return;
+  }
+  if (ageGate.open) ageGate.close();
+  openDialog(ageGate);
 }
 
 function setupWaitlist() {
@@ -415,7 +440,7 @@ function setupCart() {
   const monthlyMode = document.getElementById("monthly-mode");
   const recurringConsent = document.getElementById("recurring-consent");
   monthlyMode.addEventListener("change", () => {
-    sessionStorage.removeItem("snooze-checkout-key");
+    sessionStore.removeItem("snooze-checkout-key");
     if (monthlyMode.checked) {
       if (!subscriptionCartDetails([...state.cart.entries()]).eligible) {
         monthlyMode.checked = false;
@@ -435,9 +460,9 @@ function setupCart() {
   });
   recurringConsent.addEventListener("change", () => {
     state.purchase.recurringConsent = state.purchase.mode === "subscription" && recurringConsent.checked;
-    sessionStorage.removeItem("snooze-checkout-key");
+    sessionStore.removeItem("snooze-checkout-key");
     if (state.purchase.recurringConsent) persistPurchaseChoiceForReturn();
-    else sessionStorage.removeItem("snooze-purchase-choice");
+    else sessionStore.removeItem("snooze-purchase-choice");
     document.getElementById("checkout-note").textContent = state.purchase.recurringConsent
       ? "Monthly renewal authorized. Verify the delivery address to continue."
       : "Review and accept the monthly renewal authorization to continue.";
@@ -632,7 +657,7 @@ async function handleCheckout() {
       if (!age.url) throw userError("Identity verification could not be opened.");
       state.checkout.ageStatus = "pending";
       persistPurchaseChoiceForReturn();
-      sessionStorage.setItem("snooze-checkout-return", "pending");
+      sessionStore.setItem("snooze-checkout-return", "pending");
       window.location.assign(age.url);
       return;
     }
@@ -780,11 +805,11 @@ function checkoutIdempotencyKey(items) {
     subscriptionTermsVersion: mode === "subscription" ? state.purchase.termsVersion : null
   });
   try {
-    const stored = JSON.parse(sessionStorage.getItem("snooze-checkout-key") || "null");
+    const stored = JSON.parse(sessionStore.getItem("snooze-checkout-key") || "null");
     if (stored?.signature === signature && /^[A-Za-z0-9._:-]{16,200}$/.test(stored.key || "")) return stored.key;
   } catch { /* Replace invalid browser state. */ }
   const key = crypto.randomUUID();
-  sessionStorage.setItem("snooze-checkout-key", JSON.stringify({ signature, key }));
+  sessionStore.setItem("snooze-checkout-key", JSON.stringify({ signature, key }));
   return key;
 }
 
@@ -814,10 +839,10 @@ function subscriptionCartDetails(entries) {
 
 function persistPurchaseChoiceForReturn() {
   if (state.purchase.mode !== "subscription" || !state.purchase.recurringConsent || !state.purchase.termsVersion) {
-    sessionStorage.removeItem("snooze-purchase-choice");
+    sessionStore.removeItem("snooze-purchase-choice");
     return;
   }
-  sessionStorage.setItem("snooze-purchase-choice", JSON.stringify({
+  sessionStore.setItem("snooze-purchase-choice", JSON.stringify({
     mode: "subscription",
     recurringConsent: true,
     termsVersion: state.purchase.termsVersion
@@ -827,12 +852,12 @@ function persistPurchaseChoiceForReturn() {
 function restorePurchaseChoiceForReturn() {
   const params = new URLSearchParams(window.location.search);
   const returning = params.has("verification") || params.has("checkout");
-  if (!returning || sessionStorage.getItem("snooze-checkout-return") !== "pending") {
-    sessionStorage.removeItem("snooze-purchase-choice");
+  if (!returning || sessionStore.getItem("snooze-checkout-return") !== "pending") {
+    sessionStore.removeItem("snooze-purchase-choice");
     return { mode: "one_time", recurringConsent: false, termsVersion: null };
   }
   try {
-    const stored = JSON.parse(sessionStorage.getItem("snooze-purchase-choice") || "null");
+    const stored = JSON.parse(sessionStore.getItem("snooze-purchase-choice") || "null");
     if (
       stored?.mode === "subscription" && stored.recurringConsent === true &&
       /^[A-Za-z0-9._:-]{8,100}$/.test(String(stored.termsVersion || ""))
@@ -845,13 +870,13 @@ function clearPurchaseChoice() {
   state.purchase.mode = "one_time";
   state.purchase.recurringConsent = false;
   state.purchase.termsVersion = null;
-  sessionStorage.removeItem("snooze-purchase-choice");
-  sessionStorage.removeItem("snooze-checkout-key");
+  sessionStore.removeItem("snooze-purchase-choice");
+  sessionStore.removeItem("snooze-checkout-key");
 }
 
 function restoreCart() {
   try {
-    const parsed = JSON.parse(sessionStorage.getItem("snooze-cart") || "[]");
+    const parsed = JSON.parse(sessionStore.getItem("snooze-cart") || "[]");
     if (!Array.isArray(parsed)) return new Map();
     return new Map(parsed.filter(([sku, quantity]) =>
       /^[A-Za-z0-9._-]{1,80}$/.test(String(sku)) && Number.isInteger(quantity) && quantity >= 1 && quantity <= 24
@@ -862,7 +887,7 @@ function restoreCart() {
 }
 
 function persistCart() {
-  sessionStorage.setItem("snooze-cart", JSON.stringify([...state.cart.entries()]));
+  sessionStore.setItem("snooze-cart", JSON.stringify([...state.cart.entries()]));
 }
 
 function resetCheckoutState({ preservePurchase = false } = {}) {
@@ -873,10 +898,10 @@ function resetCheckoutState({ preservePurchase = false } = {}) {
   state.checkout.ageVerified = false;
   state.checkout.ageStatus = null;
   state.checkout.route = null;
-  sessionStorage.removeItem("snooze-checkout-key");
+  sessionStore.removeItem("snooze-checkout-key");
   if (!preservePurchase) {
     clearPurchaseChoice();
-    sessionStorage.removeItem("snooze-checkout-return");
+    sessionStore.removeItem("snooze-checkout-return");
   }
 }
 
@@ -898,12 +923,21 @@ function delay(milliseconds) {
 }
 
 async function apiFetch(path, options = {}) {
-  const response = await fetch(`${config.apiBase}${path}`, {
-    credentials: "same-origin",
-    cache: "no-store",
-    ...options,
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) }
-  });
+  const { timeoutMs = 12000, ...requestOptions } = options;
+  const controller = requestOptions.signal ? null : new AbortController();
+  const timeout = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+  let response;
+  try {
+    response = await fetch(`${config.apiBase}${path}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+      ...requestOptions,
+      signal: requestOptions.signal || controller?.signal,
+      headers: { "Content-Type": "application/json", ...(requestOptions.headers || {}) }
+    });
+  } finally {
+    if (timeout !== null) window.clearTimeout(timeout);
+  }
   let payload = {};
   try { payload = await response.json(); } catch { payload = {}; }
   if (!response.ok) {
@@ -914,6 +948,30 @@ async function apiFetch(path, options = {}) {
     throw error;
   }
   return payload;
+}
+
+function createSessionStore() {
+  const memory = new Map();
+  return {
+    getItem(key) {
+      try {
+        const value = window.sessionStorage.getItem(key);
+        if (value !== null) memory.set(key, value);
+        return value ?? memory.get(key) ?? null;
+      } catch {
+        return memory.get(key) ?? null;
+      }
+    },
+    setItem(key, value) {
+      const normalized = String(value);
+      memory.set(key, normalized);
+      try { window.sessionStorage.setItem(key, normalized); } catch { /* In-memory state keeps this session usable. */ }
+    },
+    removeItem(key) {
+      memory.delete(key);
+      try { window.sessionStorage.removeItem(key); } catch { /* The in-memory copy is already cleared. */ }
+    }
+  };
 }
 
 function openDialog(dialog) {

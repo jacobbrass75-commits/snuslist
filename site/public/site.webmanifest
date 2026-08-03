@@ -1,0 +1,18 @@
+{
+  "name": "Snooze Supply",
+  "short_name": "Snooze Supply",
+  "description": "A Colorado availability list and local-delivery concept for verified adults 21+.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b1714",
+  "theme_color": "#0b1714",
+  "icons": [
+    {
+      "src": "/ss-app-icon-v1.png",
+      "sizes": "1254x1254",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
