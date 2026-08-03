@@ -505,6 +505,19 @@ async function deliveryEligibility(request, env) {
   assertSameOrigin(request);
   const input = await readJson(request);
   const postalCode = validatePostalCode(input?.postalCode);
+  const previewClosed = env.WAITLIST_ENABLED !== "true" && env.LIVE_CHECKOUT_ENABLED !== "true";
+  if (!env.RATE_LIMIT_HMAC_KEY && previewClosed) {
+    return jsonResponse({
+      eligible: false,
+      postalCode,
+      locality: null,
+      deliveryDay: null,
+      orderCutoff: null,
+      deliveryFeeAmount: null,
+      currency: null,
+      previewClosed: true
+    });
+  }
   await enforceRateLimit(request, env, "delivery", 30, 15 * 60 * 1000);
   const now = Date.now();
   const zone = await env.DB.prepare(`
@@ -523,7 +536,8 @@ async function deliveryEligibility(request, env) {
     deliveryDay: zone?.delivery_day || null,
     orderCutoff: zone?.order_cutoff || null,
     deliveryFeeAmount: zone?.delivery_fee_amount ?? null,
-    currency: zone ? "usd" : null
+    currency: zone ? "usd" : null,
+    previewClosed: false
   });
 }
 

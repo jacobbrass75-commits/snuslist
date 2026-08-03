@@ -16,6 +16,35 @@ POLICY_RELEASE.evidenceRef = `policy-sha256:${POLICY_RELEASE.sha256}`;
 POLICY_RELEASE.documents.find((document) => document.kind === "privacy").version = "privacy-2026-08-02";
 POLICY_RELEASE.documents.find((document) => document.kind === "terms").version = "terms-2026-08-02";
 
+test("closed preview returns a stable route result without a rate-limit secret", async (context) => {
+  const { db, native } = createMigratedD1();
+  context.after(() => native.close());
+  const response = await worker.fetch(new Request(`${ORIGIN}/api/v1/delivery/eligibility`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin"
+    },
+    body: JSON.stringify({ postalCode: "80202" })
+  }), {
+    DB: db,
+    WAITLIST_ENABLED: "false",
+    LIVE_CHECKOUT_ENABLED: "false"
+  }, testContext());
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(await response.json(), {
+    eligible: false,
+    postalCode: "80202",
+    locality: null,
+    deliveryDay: null,
+    orderCutoff: null,
+    deliveryFeeAmount: null,
+    currency: null,
+    previewClosed: true
+  });
+});
+
 test("waitlist signup encrypts and sends the confirmation with the current PII key", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();

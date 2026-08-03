@@ -381,7 +381,9 @@ function setupDeliveryCheck() {
       });
       result.textContent = payload.eligible
         ? `Delivery is currently available in ${payload.postalCode}. ${payload.deliveryDay ? `Typical route: ${payload.deliveryDay}.` : ""} ${payload.orderCutoff ? `Order cutoff: ${payload.orderCutoff}.` : ""}`
-        : `That ZIP is not in an active route yet. Join the list and we will let you know if it opens.`;
+        : payload.previewClosed || !state.waitlistOpen
+          ? `That ZIP is not in an active route yet. Availability updates are currently closed in this private preview.`
+          : `That ZIP is not in an active route yet. Join the list and we will let you know if it opens.`;
       result.classList.add(payload.eligible ? "is-success" : "is-neutral");
       const postalCode = String(payload.postalCode || "");
       const signupPostal = document.querySelector('#signup-form input[name="postalCode"]');

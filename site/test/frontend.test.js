@@ -71,6 +71,7 @@ test("story exits before the shop and closed list actions remain explainable", (
   assert.doesNotMatch(app, /button\.disabled\s*=\s*!state\.waitlistOpen/);
   assert.match(app, /button\.setAttribute\("aria-disabled", String\(unavailable\)\)/);
   assert.match(app, /No information was submitted\./);
+  assert.match(app, /Availability updates are currently closed in this private preview\./);
 });
 
 test("required nicotine warning and policy approval gate are present", () => {
