@@ -175,6 +175,11 @@ export async function retrieveStripeSession(sessionId, env, fetchImpl = fetch) {
   return stripeRequest(`/checkout/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, env, fetchImpl);
 }
 
+export async function retrieveStripeCharge(chargeId, env, fetchImpl = fetch) {
+  if (!/^ch_[A-Za-z0-9]+$/.test(chargeId || "")) throw providerError("stripe_invalid_charge", "Invalid charge reference.");
+  return stripeRequest(`/charges/${encodeURIComponent(chargeId)}`, { method: "GET" }, env, fetchImpl);
+}
+
 export async function retrieveStripeInvoice(invoiceId, env, fetchImpl = fetch) {
   if (!/^in_[A-Za-z0-9]+$/.test(invoiceId || "")) throw providerError("stripe_invalid_invoice", "Invalid invoice reference.");
   const invoice = await stripeRequest(`/invoices/${encodeURIComponent(invoiceId)}?expand%5B%5D=lines.data.price`, { method: "GET" }, env, fetchImpl);
@@ -305,6 +310,7 @@ async function stripeRequest(path, options, env, fetchImpl) {
         ...(options.form ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
         ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {})
       },
+      signal: AbortSignal.timeout(15_000),
       body: options.form?.toString()
     });
   } catch {

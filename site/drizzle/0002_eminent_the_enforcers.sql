@@ -1,4 +1,4 @@
-PRAGMA foreign_keys=OFF;--> statement-breakpoint
+PRAGMA defer_foreign_keys=ON;--> statement-breakpoint
 CREATE TABLE `__new_checkout_attempts` (
 	`id` text PRIMARY KEY NOT NULL,
 	`flow_id` text NOT NULL,
@@ -36,7 +36,7 @@ CREATE TABLE `__new_checkout_attempts` (
 INSERT INTO `__new_checkout_attempts`("id", "flow_id", "age_grant_id", "delivery_grant_id", "delivery_zone_id", "idempotency_hash", "request_fingerprint", "payment_provider", "provider_session_id", "provider_session_url", "status", "mode", "subtotal_amount", "discount_amount", "delivery_amount", "tax_amount", "total_amount", "currency", "privacy_policy_version", "terms_version", "created_at", "updated_at", "expires_at") SELECT "id", "flow_id", "age_grant_id", "delivery_grant_id", "delivery_zone_id", "idempotency_hash", "request_fingerprint", "payment_provider", "provider_session_id", "provider_session_url", "status", "mode", "subtotal_amount", "discount_amount", "delivery_amount", "tax_amount", "total_amount", "currency", "privacy_policy_version", "terms_version", "created_at", "updated_at", "expires_at" FROM `checkout_attempts`;--> statement-breakpoint
 DROP TABLE `checkout_attempts`;--> statement-breakpoint
 ALTER TABLE `__new_checkout_attempts` RENAME TO `checkout_attempts`;--> statement-breakpoint
-PRAGMA foreign_keys=ON;--> statement-breakpoint
+PRAGMA defer_foreign_keys=OFF;--> statement-breakpoint
 CREATE UNIQUE INDEX `uq_checkout_idempotency_hash` ON `checkout_attempts` (`idempotency_hash`);--> statement-breakpoint
 CREATE UNIQUE INDEX `uq_checkout_provider_session` ON `checkout_attempts` (`payment_provider`,`provider_session_id`);--> statement-breakpoint
 CREATE INDEX `idx_checkout_status_expiry` ON `checkout_attempts` (`status`,`expires_at`);--> statement-breakpoint

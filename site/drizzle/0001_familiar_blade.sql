@@ -1,4 +1,4 @@
-PRAGMA foreign_keys=OFF;
+PRAGMA defer_foreign_keys=ON;
 --> statement-breakpoint
 CREATE TABLE `__migration_guard_0001` (
 	`checkout_attempt_count` integer NOT NULL,
@@ -153,6 +153,6 @@ END;
 --> statement-breakpoint
 UPDATE `site_settings` SET `waitlist_open` = false, `updated_at` = unixepoch() * 1000 WHERE `id` = 1;
 --> statement-breakpoint
-PRAGMA foreign_keys=ON;
+PRAGMA defer_foreign_keys=OFF;
 --> statement-breakpoint
 PRAGMA optimize;

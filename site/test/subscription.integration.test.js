@@ -34,12 +34,14 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     CHECKOUT_HMAC_KEY: encodedKey,
     RATE_LIMIT_HMAC_KEY: encodedKey,
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
+    WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: ORIGIN,
-    SOURCE_RETAIL_LOCATION_ID: "location_1"
+    SOURCE_RETAIL_LOCATION_ID: "location_1",
+    DELIVERY_EMPLOYEE_REFS: "driver-monthly-1"
   };
   const providerState = { emails: [], invoiceReads: 0, failedInvoiceReads: 0, pauseCalls: [], pauseShouldFail: false };
   const originalFetch = globalThis.fetch;
@@ -371,6 +373,42 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(providerState.pauseCalls[0], "renewal-paid-exception:in_exception123");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 2);
 
+  const exceptionRefundEvent = JSON.stringify({
+    id: "evt_exceptionrefund123",
+    type: "charge.refunded",
+    livemode: false,
+    data: { object: {
+      id: "ch_exceptionrefund123",
+      payment_intent: "pi_exception123",
+      amount: 2484,
+      amount_refunded: 2484,
+      refunded: true,
+      currency: "usd"
+    } }
+  });
+  const exceptionRefund = await signedStripeWebhook(worker, env, exceptionRefundEvent, []);
+  assert.equal(exceptionRefund.status, 200, await exceptionRefund.clone().text());
+  assert.deepEqual({ ...native.prepare(`
+    SELECT financial_status, refunded_amount FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_exception123'
+  `).get() }, { financial_status: "refunded", refunded_amount: 2484 });
+
+  const exceptionDisputeClosedEvent = JSON.stringify({
+    id: "evt_exceptiondisputeclosed123",
+    type: "charge.dispute.closed",
+    livemode: false,
+    data: { object: {
+      id: "du_exceptionclosed123",
+      charge: "ch_exceptionclosed123",
+      payment_intent: "pi_exception123",
+      status: "won"
+    } }
+  });
+  const exceptionDisputeClosed = await signedStripeWebhook(worker, env, exceptionDisputeClosedEvent, []);
+  assert.equal(exceptionDisputeClosed.status, 200, await exceptionDisputeClosed.clone().text());
+  assert.equal(native.prepare(`
+    SELECT financial_status FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_exception123'
+  `).get().financial_status, "resolved");
+
   const pauseRetryEvent = JSON.stringify({
     id: "evt_pauseretry123",
     type: "invoice.paid",
@@ -392,10 +430,38 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT status FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_pauseretry123'").get().status, "paid_exception");
   assert.equal(providerState.pauseCalls.at(-2), "renewal-paid-exception:in_pauseretry123");
   assert.equal(providerState.pauseCalls.at(-1), "renewal-paid-exception:in_pauseretry123");
+
+  const renewalFullRefundEvent = JSON.stringify({
+    id: "evt_renewalfullrefund123",
+    type: "charge.refunded",
+    livemode: false,
+    data: { object: {
+      id: "ch_renewalfullrefund123",
+      payment_intent: "pi_renewal123",
+      amount: 2484,
+      amount_refunded: 2484,
+      refunded: true,
+      currency: "usd"
+    } }
+  });
+  const renewalFullRefund = await signedStripeWebhook(worker, env, renewalFullRefundEvent, []);
+  assert.equal(renewalFullRefund.status, 200, await renewalFullRefund.clone().text());
+  assert.deepEqual({ ...native.prepare("SELECT status, refunded_amount FROM orders WHERE id = ?").get(renewalOrder.id) }, {
+    status: "refunded",
+    refunded_amount: 2484
+  });
+  const subscription = native.prepare("SELECT id, status, next_charge_at FROM subscriptions").get();
+  assert.equal(subscription.status, "paused");
+  assert.equal(subscription.next_charge_at, null);
+  assert.equal(providerState.pauseCalls.at(-1), `financial-hold:full-refund:${subscription.id}`);
 });
 
 function seedSubscriptionCommerce(database, now) {
   const through = now + 45 * 24 * 60 * 60 * 1000;
+  database.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
   database.prepare(`
     UPDATE site_settings
     SET privacy_policy_version = 'privacy-2026-08-02', terms_version = 'terms-2026-08-02',
@@ -560,6 +626,7 @@ function subscriptionProviderFetch(state, now) {
         paid: true,
         currency: "usd",
         livemode: false,
+        automatic_tax: { enabled: true, status: "complete" },
         subscription: "sub_monthly123",
         customer: "cus_monthly123",
         payment_intent: "pi_renewal123",
@@ -584,6 +651,7 @@ function subscriptionProviderFetch(state, now) {
         paid: true,
         currency: "usd",
         livemode: false,
+        automatic_tax: { enabled: true, status: "complete" },
         subscription: "sub_monthly123",
         customer: "cus_monthly123",
         payment_intent: "pi_initial123",
@@ -600,6 +668,7 @@ function subscriptionProviderFetch(state, now) {
         paid: true,
         currency: "usd",
         livemode: false,
+        automatic_tax: { enabled: true, status: "complete" },
         subscription: "sub_monthly123",
         customer: "cus_monthly123",
         payment_intent: "pi_manual123",
@@ -618,6 +687,7 @@ function subscriptionProviderFetch(state, now) {
         paid: false,
         currency: "usd",
         livemode: false,
+        automatic_tax: { enabled: true, status: "complete" },
         subscription: "sub_monthly123",
         customer: "cus_monthly123",
         payment_intent: null,
@@ -654,6 +724,7 @@ function subscriptionProviderFetch(state, now) {
         paid: true,
         currency: "usd",
         livemode: false,
+        automatic_tax: { enabled: true, status: "complete" },
         subscription: "sub_monthly123",
         customer: "cus_monthly123",
         payment_intent: invoiceId === "in_exception123" ? "pi_exception123" : "pi_pauseretry123",
@@ -694,6 +765,13 @@ function subscriptionProviderFetch(state, now) {
         cancel_at: null,
         cancel_at_period_end: false,
         pause_collection: null
+      });
+    }
+    if (target.endsWith("/v1/charges/ch_exceptionclosed123") && options.method === "GET") {
+      return Response.json({
+        id: "ch_exceptionclosed123",
+        payment_intent: "pi_exception123",
+        livemode: false
       });
     }
     throw new Error(`Unexpected provider request: ${options.method || "GET"} ${target}`);

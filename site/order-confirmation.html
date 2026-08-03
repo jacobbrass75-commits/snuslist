@@ -14,8 +14,8 @@
       <p class="kicker">Secure order status</p>
       <h1>Payment status, verified by the server.</h1>
       <p class="legal-lede">A processor redirect is never treated as proof of payment. This page checks the signed payment event and Snooze Supply order record before showing a result.</p>
-      <section class="order-status-card" id="order-status-card" aria-live="polite" aria-busy="true">
-        <div>
+      <section class="order-status-card" id="order-status-card" aria-busy="true">
+        <div role="status" aria-live="polite" aria-atomic="true">
           <p class="kicker" id="order-reference">Checking order</p>
           <h2 id="order-status-title">Confirming payment...</h2>
           <p id="order-status-message">This usually takes a few seconds. Do not close the page or submit another payment.</p>
@@ -30,7 +30,7 @@
           <button class="button button--cream" id="order-status-retry" type="button">Check again</button>
         </div>
       </section>
-      <p class="legal-foot">Keep this page for your reference. Payment confirmation is not a delivery appointment. The verified recipient must still be present with government ID and satisfy every handoff requirement.</p>
+      <p class="legal-foot">Keep your confirmation email for durable reference; this private status page is intentionally short-lived. Payment confirmation is not a delivery appointment. The verified recipient must still be present with government ID and satisfy every handoff requirement.</p>
     </main>
     <script type="module" src="./config.js"></script>
     <script type="module" src="./order-confirmation.js"></script>

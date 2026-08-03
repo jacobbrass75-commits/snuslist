@@ -380,6 +380,7 @@
             <span data-checkout-step="payment">3 Payment</span>
           </div>
           <div class="checkout-route" id="checkout-route" role="status">Delivery fee and route are confirmed after address verification.</div>
+          <div class="checkout-address-review" id="checkout-address-review" role="status" hidden></div>
           <form class="checkout-form" id="checkout-details-form" novalidate>
             <h3 id="delivery-details-title">Delivery details</h3>
             <p>Physical Colorado address only. The verified recipient must be present with government ID.</p>
@@ -401,7 +402,7 @@
             </label>
           </form>
         </section>
-        <button class="button button--cream button--wide" id="checkout-button" type="button" disabled>Checkout unavailable</button>
+        <button class="button button--cream button--wide" id="checkout-button" type="submit" form="checkout-details-form" disabled>Checkout unavailable</button>
         <p class="checkout-note" id="checkout-note" aria-live="polite">Checkout remains off until every launch control is active.</p>
       </aside>
     </dialog>

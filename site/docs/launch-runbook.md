@@ -44,9 +44,9 @@ Evidence maps to `exact_sku_catalog`; catalog rows and inventory lots remain ina
 - Obtain written approval from the selected processor for the fully disclosed nicotine business and delivery model.
 - Keep the adapter provider-neutral. Do not assume a standard Stripe account permits tobacco or nicotine sales.
 - Use hosted checkout, server-owned prices, idempotency keys, signed raw-body webhooks, and idempotent fulfillment.
-- Test success, decline, delayed payment, duplicate and out-of-order webhook, expired session, partial refund, full refund, dispute, and processor outage cases. Confirm a partial refund records the cumulative amount without changing fulfillment state, while a full refund cancels only pending or scheduled delivery work.
+- Test success, decline, delayed payment, duplicate and out-of-order webhook, expired session, partial refund, full refund, dispute, and processor outage cases. Confirm a partial refund records the cumulative amount without changing fulfillment state, while a full refund or dispute cancels every non-delivered route state and cannot be overwritten by a later delivery transition.
 - Configure fixed Stripe Price IDs for each exact SKU, automatic-tax product codes, the delivery tax code, expected live/test mode, and a raw-body webhook secret.
-- Subscribe the webhook to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, and `charge.dispute.created`.
+- Subscribe the webhook to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.created`, and `charge.dispute.closed`.
 - Verify that paid-exception records quarantine inventory and trigger an operator alert and reconciliation procedure; never ask the customer to pay again while status is uncertain.
 
 Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emergency kill switch, not approval evidence.
@@ -61,7 +61,7 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 - Keep controls, retail and delivery permits, catalog authority reviews, delivery zones, and lot expiry valid through the server's 14-day operating horizon; never schedule a delivery beyond that checked horizon.
 - The hosted age adapter must accept the server flow reference, opaque state, return/cancel URLs, and webhook URL. Its webhook must use `t=<unix>,v1=<hex HMAC-SHA256>` over `timestamp.raw_body`, echo the state, and return a non-PII provider reference, `over21`, verification time, and expiry.
 - The address adapter must authenticate server-to-server and return a non-PII reference, `verified`, normalized U.S. address fields, and expiry. Its normalization and deliverability behavior must be documented and tested against apartment, typo, P.O. box, boundary, and unsupported-address cases.
-- Issue a unique internal employee reference to every eligible driver. Test the route desk's pending → scheduled → out-for-delivery → delivered/failed transitions, mismatch rejection, rescheduling, and audit trail. Put the route desk behind an additional identity-aware access layer before public launch; its bearer credential is a second control, not a substitute for workforce authentication.
+- Issue a unique internal employee reference to every eligible driver and load only active references into `DELIVERY_EMPLOYEE_REFS`. Test the route desk's pending → scheduled → out-for-delivery → delivered/failed transitions, ineligible/mismatch rejection, rescheduling, and audit trail. Put the route desk behind an additional identity-aware access layer before public launch; its bearer credential and roster are controls, not substitutes for workforce authentication.
 
 Evidence maps to `age_verification` and `service_zone`.
 
@@ -69,7 +69,8 @@ Evidence maps to `age_verification` and `service_zone`.
 
 - Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs.
 - Verify double opt-in, generic duplicate/full responses, one-click unsubscribe, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
-- During PII-key rotation, retain each prior `PII_ENCRYPTION_KEY_V<n>` until its versioned waitlist, checkout, order, and outbox rows have been re-encrypted or deleted under the retention schedule.
+- During PII-key rotation, retain each prior `PII_ENCRYPTION_KEY_V<n>` and `PII_LOOKUP_HMAC_KEY_V<n>` until its versioned waitlist, checkout, order, and outbox rows have been re-encrypted or deleted under the retention schedule. Re-consent any pre-AAD waitlist row before making it campaign-eligible.
+- Define and test a Stripe Customer retention/deletion procedure. Local D1 redaction does not erase provider-held names, email addresses, phone numbers, or delivery addresses, and interrupted Session creation can leave a Customer without a local order.
 - Replace the draft Privacy Notice with the operator identity, contact channel, vendors, purposes, retention periods, rights, and jurisdiction-specific disclosures.
 - Keep both the database switch and `WAITLIST_ENABLED` off during migration. Exercise encrypted-outbox retry, stuck-send recovery, duplicate active signup, expired pending signup, and unsubscribe-token preservation before opening either switch.
 
@@ -84,6 +85,7 @@ Promotions and recurring orders are implemented behind separate launch controls.
 - Configure a Stripe customer portal that allows only counsel-approved payment-method, invoice-history, pause, and cancellation actions. Do not enable shipping-address changes, item or quantity changes, plan switching, or price changes: the encrypted local delivery manifest and verified route do not synchronize from portal edits. Set `STRIPE_BILLING_PORTAL_CONFIGURATION_ID`, then verify that the emailed management link opens the local plan summary and creates a fresh short-lived hosted portal session.
 - Test initial fulfillment, the initial `invoice.paid` race, renewal success, duplicate invoice events, payment failure, catalog or route changes, insufficient inventory after payment, cancellation, pause, and resumption. A paid renewal exception must remain quarantined for operator reconciliation; never silently substitute a SKU or recharge the customer.
 - Monitor active/past-due/cancelled counts, next-charge timestamps, renewal paid exceptions, outbox failures, and Stripe/D1 reconciliation. Define who can disable `SUBSCRIPTIONS_ENABLED` and `PROMOTIONS_ENABLED` immediately; the master `LIVE_CHECKOUT_ENABLED` switch still stops new checkouts.
+- Treat `SUBSCRIPTIONS_ENABLED` as a new-sales switch only. Document and rehearse the Stripe-side bulk pause/cancel action required to stop charges on subscriptions that already exist.
 
 ## 7. Release procedure
 
@@ -93,7 +95,8 @@ Promotions and recurring orders are implemented behind separate launch controls.
 4. Run the migrated-database integration tests through address and age grants, one-time and explicitly consented monthly Stripe sessions, signed initial and renewal fulfillment, duplicate webhook handling, billing-portal creation, route-desk scheduling, attended handoff, and public order status.
 5. Complete sandbox end-to-end tests for the selected email, anti-bot, identity, delivery, tax, and payment providers.
 6. Review all policy pages and remove `noindex` only when the public operation is authorized.
-7. Configure the platform scheduled handler or an authenticated maintenance call at least every five minutes; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed.
+7. Configure the platform scheduled handler every minute or use an authenticated maintenance call; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed. Bounded batches intentionally spread a 100-member private drop over several invocations.
+8. Confirm the production Worker is on Workers Paid before setting `WORKERS_PAID_PLAN_CONFIRMED=true`; the application stays fail-closed on the 50-query D1 Free limit.
 8. Document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED` immediately.
 9. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, and invoice-backed lots. Never seed fictional production inventory.
 10. Enable required D1 compliance controls with evidence and expiry dates.

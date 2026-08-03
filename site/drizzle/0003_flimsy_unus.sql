@@ -1,4 +1,4 @@
-PRAGMA foreign_keys=OFF;
+PRAGMA defer_foreign_keys=ON;
 --> statement-breakpoint
 CREATE TABLE `__migration_guard_0003` (
 	`checkout_attempt_count` integer NOT NULL CHECK (`checkout_attempt_count` = 0),
@@ -302,6 +302,6 @@ BEGIN
 	SELECT RAISE(ABORT, 'inventory_reservation_transition_invalid');
 END;
 --> statement-breakpoint
-PRAGMA foreign_keys=ON;
+PRAGMA defer_foreign_keys=OFF;
 --> statement-breakpoint
 PRAGMA optimize;

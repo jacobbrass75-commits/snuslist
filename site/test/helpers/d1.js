@@ -16,7 +16,14 @@ export function applyD1Migrations(native, { after = "", through = "\uffff" } = {
     .sort();
   for (const migration of migrations) {
     const sql = readFileSync(join(directory, migration), "utf8").replaceAll("--> statement-breakpoint", "");
-    native.exec(sql);
+    native.exec("BEGIN IMMEDIATE");
+    try {
+      native.exec(sql);
+      native.exec("COMMIT");
+    } catch (error) {
+      native.exec("ROLLBACK");
+      throw error;
+    }
   }
   return migrations;
 }

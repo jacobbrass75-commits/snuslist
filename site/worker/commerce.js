@@ -33,6 +33,8 @@ const FLOW_TTL_MS = 90 * 60 * 1000;
 const SESSION_TTL_MS = 45 * 60 * 1000;
 const RESERVATION_GRACE_MS = 15 * 60 * 1000;
 const DELIVERY_OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
+const MAINTENANCE_HEARTBEAT_MAX_AGE_MS = 15 * 60 * 1000;
+const FULFILLMENT_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
 
 export async function getCommerceState(env, now = Date.now(), requiredThrough = now) {
@@ -42,8 +44,9 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     "STRIPE_DELIVERY_TAX_CODE",
     "AGE_VERIFICATION_PROVIDER", "AGE_VERIFICATION_PROVIDER_ENDPOINT", "AGE_VERIFICATION_PROVIDER_SECRET", "AGE_VERIFICATION_WEBHOOK_SECRET",
     "DELIVERY_VERIFICATION_PROVIDER", "DELIVERY_VERIFICATION_PROVIDER_ENDPOINT", "DELIVERY_VERIFICATION_PROVIDER_SECRET",
-    "PII_ENCRYPTION_KEY", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "OPS_API_TOKEN",
-    "EMAIL_PROVIDER_ENDPOINT", "EMAIL_PROVIDER_TOKEN", "OPERATIONS_EMAIL", "PUBLIC_ORIGIN", "SOURCE_RETAIL_LOCATION_ID"
+    "PII_ENCRYPTION_KEY", "PII_KEY_VERSION", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "OPS_API_TOKEN",
+    "EMAIL_PROVIDER_ENDPOINT", "EMAIL_PROVIDER_TOKEN", "OPERATIONS_EMAIL", "PUBLIC_ORIGIN", "SOURCE_RETAIL_LOCATION_ID",
+    "DELIVERY_EMPLOYEE_REFS", "WORKERS_PAID_PLAN_CONFIRMED"
   ];
   if (env.LIVE_CHECKOUT_ENABLED !== "true") return { available: false, reason: "kill_switch" };
   if (requiredEnv.some((key) => !env[key])) return { available: false, reason: "adapter_configuration" };
@@ -61,7 +64,9 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     !isEmail(env.OPERATIONS_EMAIL) ||
     String(env.AGE_VERIFICATION_WEBHOOK_SECRET).length < 32 ||
     String(env.MAINTENANCE_TOKEN).length < 32 ||
-    String(env.OPS_API_TOKEN).length < 32
+    String(env.OPS_API_TOKEN).length < 32 ||
+    !Number.isInteger(Number(env.PII_KEY_VERSION)) || Number(env.PII_KEY_VERSION) < 1 ||
+    !deliveryEmployeeRefs(env).length || env.WORKERS_PAID_PLAN_CONFIRMED !== "true"
   ) return { available: false, reason: "adapter_configuration" };
   try {
     await Promise.all([
@@ -71,6 +76,35 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     ]);
   } catch {
     return { available: false, reason: "crypto_configuration" };
+  }
+
+  const [maintenance, keyVersions] = await Promise.all([
+    env.DB.prepare("SELECT status, started_at, last_success_at FROM maintenance_state WHERE id = 1").first(),
+    env.DB.prepare(`
+      SELECT pii_key_version FROM (
+        SELECT pii_key_version FROM waitlist_members WHERE email_cipher IS NOT NULL OR first_name_cipher IS NOT NULL
+        UNION SELECT pii_key_version FROM waitlist_outbox WHERE payload_cipher IS NOT NULL
+        UNION SELECT pii_key_version FROM commerce_outbox WHERE payload_cipher IS NOT NULL
+        UNION SELECT pii_key_version FROM orders
+          WHERE delivery_address_cipher IS NOT NULL OR customer_email_cipher IS NOT NULL OR recipient_name_cipher IS NOT NULL OR customer_phone_cipher IS NOT NULL
+        UNION SELECT pii_key_version FROM deliveries WHERE delivery_address_cipher IS NOT NULL
+        UNION SELECT pii_key_version FROM subscriptions
+          WHERE delivery_address_cipher IS NOT NULL OR customer_email_cipher IS NOT NULL OR recipient_name_cipher IS NOT NULL OR customer_phone_cipher IS NOT NULL
+        UNION SELECT payload_key_version AS pii_key_version FROM verification_grants WHERE payload_cipher IS NOT NULL
+      ) ORDER BY pii_key_version
+    `).all()
+  ]);
+  if (
+    !["succeeded", "running"].includes(maintenance?.status) ||
+    Number(maintenance.last_success_at || 0) < now - MAINTENANCE_HEARTBEAT_MAX_AGE_MS ||
+    (maintenance.status === "running" && Number(maintenance.started_at || 0) < now - MAINTENANCE_HEARTBEAT_MAX_AGE_MS)
+  ) {
+    return { available: false, reason: "maintenance_heartbeat" };
+  }
+  try {
+    for (const row of keyVersions.results || []) piiKeyForVersion(env, row.pii_key_version);
+  } catch {
+    return { available: false, reason: "crypto_key_history" };
   }
 
   const settings = await env.DB.prepare(`
@@ -134,6 +168,11 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     termsVersion: settings.terms_version,
     subscriptionTermsVersion: settings.subscription_terms_version
   };
+}
+
+function deliveryEmployeeRefs(env) {
+  const refs = String(env.DELIVERY_EMPLOYEE_REFS || "").split(",").map((value) => value.trim()).filter(Boolean);
+  return refs.length && refs.every((ref) => /^[A-Za-z0-9._:-]{2,80}$/.test(ref)) ? refs : [];
 }
 
 export async function getSubscriptionState(env, commerce, now = Date.now(), validThrough = now) {
@@ -244,6 +283,7 @@ export async function createDeliveryGrant(request, env) {
 
   return jsonResponse({
     verified: true,
+    normalizedAddress: normalized,
     route: {
       locality: zone.locality,
       deliveryDay: zone.delivery_day,
@@ -259,12 +299,21 @@ export async function createAgeGrant(request, env) {
   const now = Date.now();
   await requireCommerce(env, now, now + SESSION_TTL_MS);
   const flow = await requireFlow(request, env, now);
+  const pending = await env.DB.prepare(`
+    SELECT provider_ref, expires_at FROM verification_grants
+    WHERE flow_id = ? AND kind = 'age' AND status = 'pending' AND expires_at > ?
+    ORDER BY expires_at DESC LIMIT 1
+  `).bind(flow.id, now).first();
+  if (pending) {
+    throw httpError(409, "age_verification_pending", "Your current identity verification is still processing. Check its status instead of starting another one.");
+  }
   const stateToken = randomToken();
   const stateHash = await sha256(stateToken);
   const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
   const response = await fetch(env.AGE_VERIFICATION_PROVIDER_ENDPOINT, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.AGE_VERIFICATION_PROVIDER_SECRET}`, "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({
       flowReference: flow.id,
       state: stateToken,
@@ -330,7 +379,8 @@ export async function checkoutFlowStatus(request, env) {
   const now = Date.now();
   const flow = await requireFlow(request, env, now);
   const grants = await env.DB.prepare(`
-    SELECT grant.kind, grant.status, grant.expires_at,
+    SELECT grant.id, grant.kind, grant.status, grant.expires_at,
+      grant.payload_cipher, grant.payload_iv, grant.payload_key_version,
       zone.locality, zone.delivery_day, zone.order_cutoff, zone.delivery_fee_amount
     FROM verification_grants grant
     LEFT JOIN delivery_zones zone ON zone.id = grant.zone_id
@@ -339,9 +389,19 @@ export async function checkoutFlowStatus(request, env) {
   `).bind(flow.id).all();
   const latest = {};
   for (const grant of grants.results || []) if (!latest[grant.kind]) latest[grant.kind] = grant;
+  const delivery = publicGrantStatus(latest.delivery, now);
+  if (latest.delivery?.status === "verified" && latest.delivery.payload_cipher && latest.delivery.payload_iv) {
+    const payload = JSON.parse(await decryptText(
+      latest.delivery.payload_cipher,
+      latest.delivery.payload_iv,
+      piiKeyForVersion(env, latest.delivery.payload_key_version),
+      grantAad(flow.id, latest.delivery.id, "delivery")
+    ));
+    delivery.normalizedAddress = normalizeProviderAddress(payload.address);
+  }
   return jsonResponse({
     flowStatus: flow.status,
-    delivery: publicGrantStatus(latest.delivery, now),
+    delivery,
     age: publicGrantStatus(latest.age, now)
   });
 }
@@ -502,16 +562,20 @@ export async function createPaymentSession(request, env) {
     throw httpError(error?.retryable ? 503 : 502, error?.code || "payment_session_failed", "The payment session could not be created. No payment was made.");
   }
   try {
-    await env.DB.batch([
+    const persisted = await env.DB.batch([
       env.DB.prepare(`
         UPDATE checkout_attempts
         SET provider_session_id = ?, provider_session_url = ?, provider_customer_ref = ?, provider_payment_ref = ?,
           status = 'created', updated_at = ?, expires_at = ?
         WHERE id = ? AND status = 'creating'
       `).bind(session.sessionId, session.url, session.customerRef, session.paymentRef, Date.now(), session.expiresAt, attempt.id),
-      env.DB.prepare("UPDATE checkout_flows SET status = 'checkout_created', last_seen_at = ? WHERE id = ?")
-        .bind(Date.now(), flow.id)
+      env.DB.prepare(`
+        UPDATE checkout_flows SET status = 'checkout_created', last_seen_at = ?
+        WHERE id = ? AND status = 'active'
+          AND EXISTS (SELECT 1 FROM checkout_attempts WHERE id = ? AND status = 'created')
+      `).bind(Date.now(), flow.id, attempt.id)
     ]);
+    if (Number(persisted[0]?.meta?.changes || 0) !== 1) throw codedError("checkout_persistence_raced");
   } catch {
     // The hosted session may already exist. Preserve the reservation and retry the
     // same provider idempotency key until local persistence catches up.
@@ -573,6 +637,8 @@ export async function handleStripeWebhook(request, env, ctx) {
       await updateOrderFromCharge(event, env, "refunded");
     } else if (event.type === "charge.dispute.created") {
       await updateOrderFromCharge(event, env, "disputed");
+    } else if (event.type === "charge.dispute.closed") {
+      await closeStripeDispute(event, env);
     } else {
       await env.DB.prepare("UPDATE payment_events SET status = 'ignored', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
         .bind(Date.now(), event.id).run();
@@ -718,7 +784,8 @@ async function fulfillStripeCheckout(event, env) {
       FROM checkout_attempts checkout
       JOIN verification_grants age ON age.id = checkout.age_grant_id
       JOIN verification_grants delivery ON delivery.id = checkout.delivery_grant_id
-      WHERE checkout.payment_provider = 'stripe' AND checkout.id = ? AND checkout.status IN ('creating', 'created')
+      WHERE checkout.payment_provider = 'stripe' AND checkout.id = ?
+        AND checkout.status IN ('creating', 'created', 'expired', 'failed')
     `).bind(checkoutId).first();
     const sessionCustomer = providerString(session.customer);
     if (
@@ -730,11 +797,14 @@ async function fulfillStripeCheckout(event, env) {
     ) {
       const now = Date.now();
       const paymentRef = providerString(session.payment_intent);
+      const recoverable = ["creating", "created"].includes(candidate.status);
       const recovered = await env.DB.prepare(`
         UPDATE checkout_attempts
         SET provider_session_id = ?, provider_customer_ref = ?, provider_payment_ref = COALESCE(?, provider_payment_ref),
-          provider_session_url = COALESCE(?, provider_session_url), status = 'created', updated_at = ?
-        WHERE id = ? AND status IN ('creating', 'created')
+          provider_session_url = COALESCE(?, provider_session_url),
+          status = CASE WHEN status IN ('creating', 'created') THEN 'created' ELSE status END,
+          updated_at = ?
+        WHERE id = ? AND status IN ('creating', 'created', 'expired', 'failed')
           AND (provider_session_id IS NULL OR provider_session_id = ?)
           AND (provider_customer_ref IS NULL OR provider_customer_ref = ?)
       `).bind(
@@ -743,20 +813,33 @@ async function fulfillStripeCheckout(event, env) {
         now, candidate.id, session.id, sessionCustomer
       ).run();
       if (Number(recovered.meta?.changes || 0) === 1) {
-        await env.DB.prepare("UPDATE checkout_flows SET status = 'checkout_created', last_seen_at = ? WHERE id = ? AND status = 'active'")
-          .bind(now, candidate.flow_id).run();
+        if (recoverable) {
+          await env.DB.prepare("UPDATE checkout_flows SET status = 'checkout_created', last_seen_at = ? WHERE id = ? AND status = 'active'")
+            .bind(now, candidate.flow_id).run();
+        }
         attempt = {
           ...candidate,
           provider_session_id: session.id,
           provider_customer_ref: sessionCustomer,
           provider_payment_ref: paymentRef,
-          status: "created",
+          status: recoverable ? "created" : candidate.status,
           updated_at: now
         };
       }
     }
   }
   if (!attempt) throw codedError("checkout_not_found");
+  if (attempt.status !== "created") {
+    const materialized = await env.DB.prepare("SELECT id, status FROM orders WHERE checkout_id = ?").bind(attempt.id).first();
+    if (materialized) {
+      await env.DB.prepare(`
+        UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = 'already_materialized'
+        WHERE provider = 'stripe' AND event_id = ?
+      `).bind(attempt.id, Date.now(), event.id).run();
+      return [];
+    }
+    return markPaidException(attempt.id, event.id, "payment_after_local_checkout_expiry", env, session);
+  }
   const isSubscription = attempt.mode === "subscription";
   const subscriptionRef = typeof session.subscription === "string" ? session.subscription : "";
   const invoiceRef = typeof session.invoice === "string" ? session.invoice : "";
@@ -808,6 +891,46 @@ async function fulfillStripeCheckout(event, env) {
       WHERE provider = 'stripe' AND event_id = ?
     `).bind(attempt.id, Date.now(), event.id).run();
     return [];
+  }
+
+  const paymentIdentityClaim = await env.DB.prepare(`
+    UPDATE checkout_attempts SET provider_payment_ref = ?, updated_at = ?
+    WHERE id = ? AND status = 'created'
+      AND (provider_payment_ref IS NULL OR provider_payment_ref = ?)
+    RETURNING id
+  `).bind(paymentRef, Date.now(), attempt.id, paymentRef).first();
+  if (!paymentIdentityClaim) {
+    return markPaidException(attempt.id, event.id, "payment_identity_raced", env, session);
+  }
+  attempt.provider_payment_ref = paymentRef;
+
+  if (!await checkoutFulfillmentStillAllowed(attempt, env, Date.now())) {
+    return markPaidException(attempt.id, event.id, "fulfillment_compliance_changed", env, session);
+  }
+
+  const claimNow = Date.now();
+  const fulfillmentClaim = await env.DB.prepare(`
+    INSERT INTO fulfillment_claims (checkout_id, event_id, provider_payment_ref, claimed_at)
+    SELECT id, ?, ?, ? FROM checkout_attempts
+    WHERE id = ? AND status = 'created'
+    ON CONFLICT(checkout_id) DO UPDATE SET
+      event_id = excluded.event_id,
+      provider_payment_ref = excluded.provider_payment_ref,
+      claimed_at = excluded.claimed_at
+    WHERE fulfillment_claims.claimed_at < ?
+      AND fulfillment_claims.provider_payment_ref = excluded.provider_payment_ref
+    RETURNING checkout_id
+  `).bind(event.id, paymentRef, claimNow, attempt.id, claimNow - FULFILLMENT_CLAIM_LEASE_MS).first();
+  if (!fulfillmentClaim) {
+    const materialized = await env.DB.prepare("SELECT id FROM orders WHERE checkout_id = ?").bind(attempt.id).first();
+    if (materialized) {
+      await env.DB.prepare(`
+        UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = 'already_materialized'
+        WHERE provider = 'stripe' AND event_id = ?
+      `).bind(attempt.id, Date.now(), event.id).run();
+      return [];
+    }
+    throw httpError(503, "checkout_fulfillment_in_progress", "Payment fulfillment is already being reconciled.");
   }
 
   const delivery = JSON.parse(await decryptText(
@@ -893,8 +1016,6 @@ async function fulfillStripeCheckout(event, env) {
     const statements = [
       env.DB.prepare("UPDATE checkout_attempts SET provider_payment_ref = ?, tax_amount = ?, total_amount = ?, updated_at = ? WHERE id = ? AND status = 'created'")
         .bind(paymentRef, taxAmount, totalAmount, now, attempt.id),
-      env.DB.prepare("INSERT INTO fulfillment_claims (checkout_id, event_id, provider_payment_ref, claimed_at) VALUES (?, ?, ?, ?)")
-        .bind(attempt.id, event.id, paymentRef, now),
       env.DB.prepare(`
         INSERT INTO orders (
           id, checkout_id, subscription_id, payment_provider, provider_payment_ref, provider_invoice_ref,
@@ -1000,6 +1121,10 @@ async function fulfillStripeCheckout(event, env) {
         .bind(attempt.id, Date.now(), event.id).run();
       return [];
     }
+    await env.DB.prepare(`
+      DELETE FROM fulfillment_claims
+      WHERE checkout_id = ? AND event_id = ? AND provider_payment_ref = ?
+    `).bind(attempt.id, event.id, paymentRef).run();
     return markPaidException(attempt.id, event.id, boundedCode(error?.message || "fulfillment_failed"), env, session);
   }
 }
@@ -1020,19 +1145,64 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
   `).bind(checkoutId).first();
   if (!attempt) throw codedError("checkout_not_found");
 
-  const existingOrder = await env.DB.prepare("SELECT id FROM orders WHERE checkout_id = ?").bind(checkoutId).first();
+  const existingOrder = await env.DB.prepare("SELECT id, status FROM orders WHERE checkout_id = ?").bind(checkoutId).first();
   if (existingOrder) {
-    await env.DB.batch([
-      env.DB.prepare("UPDATE checkout_attempts SET status = 'paid_exception', updated_at = ? WHERE id = ? AND status IN ('creating', 'created', 'expired', 'failed')")
-        .bind(now, checkoutId),
-      env.DB.prepare("UPDATE inventory_reservations SET status = 'consumed', consumed_at = ? WHERE checkout_id = ? AND status = 'reserved'")
-        .bind(now, checkoutId),
-      env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = ? WHERE provider = 'stripe' AND event_id = ?")
-        .bind(checkoutId, now, normalizedCode, eventId)
-    ]);
+    await env.DB.prepare(`
+      UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = ?
+      WHERE provider = 'stripe' AND event_id = ?
+    `).bind(checkoutId, now, existingOrder.status === "paid_exception" ? normalizedCode : "already_materialized", eventId).run();
+    if (existingOrder.status !== "paid_exception") return [];
     const existingOutbox = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
       .bind(checkoutId).first();
     return existingOutbox ? [existingOutbox.id] : [];
+  }
+
+  await env.DB.prepare("DELETE FROM fulfillment_claims WHERE checkout_id = ? AND claimed_at < ?")
+    .bind(checkoutId, now - FULFILLMENT_CLAIM_LEASE_MS).run();
+  const inFlightFulfillment = await env.DB.prepare("SELECT event_id FROM fulfillment_claims WHERE checkout_id = ?")
+    .bind(checkoutId).first();
+  if (inFlightFulfillment) {
+    throw httpError(503, "checkout_fulfillment_in_progress", "Payment fulfillment is already being reconciled.");
+  }
+
+  if (attempt.status !== "paid_exception") {
+    const claimed = await env.DB.prepare(`
+      UPDATE checkout_attempts SET status = 'paid_exception', updated_at = ?
+      WHERE id = ? AND status IN ('creating', 'created', 'expired', 'failed')
+        AND NOT EXISTS (SELECT 1 FROM orders WHERE checkout_id = ?)
+        AND NOT EXISTS (SELECT 1 FROM fulfillment_claims WHERE checkout_id = ?)
+      RETURNING id
+    `).bind(now, checkoutId, checkoutId, checkoutId).first();
+    if (!claimed) {
+      const racedOrder = await env.DB.prepare("SELECT id, status FROM orders WHERE checkout_id = ?").bind(checkoutId).first();
+      if (racedOrder) {
+        await env.DB.prepare(`
+          UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = 'already_materialized'
+          WHERE provider = 'stripe' AND event_id = ?
+        `).bind(checkoutId, now, eventId).run();
+        return [];
+      }
+      throw httpError(503, "paid_exception_claim_pending", "The paid exception is already being reconciled.");
+    }
+  }
+
+  let pausedSubscriptionRef = null;
+  if (attempt.mode === "subscription") {
+    const subscriptionRef = providerString(session?.subscription);
+    const customerRef = providerString(session?.customer);
+    if (!/^sub_[A-Za-z0-9]+$/.test(String(subscriptionRef || "")) || !/^cus_[A-Za-z0-9]+$/.test(String(customerRef || ""))) {
+      throw codedError("paid_exception_subscription_reference_missing");
+    }
+    const paused = await paymentAdapter(env).pauseSubscriptionCollection({
+      subscriptionRef,
+      idempotencyKey: `paid-exception:${attempt.id}`
+    });
+    if (
+      paused.id !== subscriptionRef || providerString(paused.customer) !== customerRef ||
+      paused.pause_collection?.behavior !== "void" ||
+      Boolean(paused.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true")
+    ) throw codedError("paid_exception_subscription_pause_unconfirmed");
+    pausedSubscriptionRef = subscriptionRef;
   }
 
   let delivery = null;
@@ -1049,13 +1219,22 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
     }
   }
 
-  const providerPaymentRef = providerString(session?.payment_intent)
-    || providerString(session?.invoice)
-    || providerString(session?.id)
-    || providerString(attempt.provider_payment_ref)
-    || providerString(attempt.provider_session_id);
-  if (!providerPaymentRef) throw codedError("paid_exception_provider_reference_missing");
   const providerInvoiceRef = providerString(session?.invoice);
+  let providerPaymentRef = providerString(session?.payment_intent) || providerString(attempt.provider_payment_ref);
+  if (!/^pi_[A-Za-z0-9]+$/.test(String(providerPaymentRef || "")) && attempt.mode === "subscription" && /^in_[A-Za-z0-9]+$/.test(String(providerInvoiceRef || ""))) {
+    const invoice = await paymentAdapter(env).retrieveInvoice(providerInvoiceRef);
+    const invoicePaymentRef = providerString(invoice?.payment_intent);
+    if (
+      invoice?.id !== providerInvoiceRef || providerString(invoice?.subscription) !== providerString(session?.subscription) ||
+      providerString(invoice?.customer) !== providerString(session?.customer) ||
+      Boolean(invoice?.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true") ||
+      !/^pi_[A-Za-z0-9]+$/.test(String(invoicePaymentRef || ""))
+    ) throw codedError("paid_exception_invoice_identity_invalid");
+    providerPaymentRef = invoicePaymentRef;
+  }
+  if (!/^pi_[A-Za-z0-9]+$/.test(String(providerPaymentRef || ""))) {
+    throw codedError("paid_exception_payment_reference_missing");
+  }
   const amounts = paidExceptionAmounts(session, attempt);
   const providerCurrency = String(session?.currency || attempt.currency || "usd").toLowerCase();
   if (providerCurrency !== "usd") {
@@ -1093,6 +1272,8 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
     providerSessionRef: providerString(session?.id) || providerString(attempt.provider_session_id),
     providerPaymentRef,
     providerInvoiceRef,
+    providerSubscriptionRef: pausedSubscriptionRef,
+    providerSubscriptionPaused: Boolean(pausedSubscriptionRef),
     providerAmounts: amounts.raw,
     providerCurrency,
     operationsUrl: `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`
@@ -1168,6 +1349,8 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
         providerSessionRef: providerString(session?.id) || providerString(attempt.provider_session_id),
         providerPaymentRef,
         providerInvoiceRef,
+        providerSubscriptionRef: pausedSubscriptionRef,
+        providerSubscriptionPaused: Boolean(pausedSubscriptionRef),
         providerCurrency,
         providerAmounts: amounts.raw,
         deliveryStatus: "cancelled"
@@ -1295,6 +1478,7 @@ function nonnegativeInteger(value) {
 }
 
 export async function reconcileExpiredStripeCheckouts(env, now = Date.now()) {
+  let failures = 0;
   const due = await env.DB.prepare(`
     SELECT checkout.id, checkout.flow_id, checkout.provider_session_id
     FROM checkout_attempts checkout
@@ -1365,9 +1549,49 @@ export async function reconcileExpiredStripeCheckouts(env, now = Date.now()) {
         )
       ]);
     } catch (error) {
+      failures += 1;
       console.error("checkout_expiry_reconciliation_failed", attempt.id, boundedCode(error?.code || error?.message || "unknown"));
     }
   }
+  return { attempted: (due.results || []).length, failures };
+}
+
+export async function expireAbandonedCreatingCheckouts(env, now = Date.now()) {
+  const due = await env.DB.prepare(`
+    SELECT checkout.id, checkout.flow_id
+    FROM checkout_attempts checkout
+    WHERE checkout.payment_provider = 'stripe' AND checkout.status = 'creating'
+      AND checkout.provider_session_id IS NULL
+      AND EXISTS (
+        SELECT 1 FROM inventory_reservations reservation
+        WHERE reservation.checkout_id = checkout.id
+          AND reservation.status = 'reserved' AND reservation.expires_at <= ?
+      )
+    ORDER BY checkout.expires_at LIMIT 25
+  `).bind(now).all();
+  for (const attempt of due.results || []) {
+    const claimed = await env.DB.prepare(`
+      UPDATE checkout_attempts SET status = 'expired', updated_at = ?
+      WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+        AND EXISTS (
+          SELECT 1 FROM inventory_reservations reservation
+          WHERE reservation.checkout_id = checkout_attempts.id
+            AND reservation.status = 'reserved' AND reservation.expires_at <= ?
+        )
+    `).bind(now, attempt.id, now).run();
+    if (Number(claimed.meta?.changes || 0) !== 1) continue;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE inventory_reservations SET status = 'expired', released_at = ? WHERE checkout_id = ? AND status = 'reserved' AND expires_at <= ?")
+        .bind(now, attempt.id, now),
+      env.DB.prepare("UPDATE checkout_flows SET status = 'expired', last_seen_at = ? WHERE id = ? AND status IN ('active', 'checkout_created')")
+        .bind(now, attempt.flow_id),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'system:maintenance', 'checkout.local_creation_abandoned', 'checkout', ?, '{}', ?)
+      `).bind(crypto.randomUUID(), attempt.id, now)
+    ]);
+  }
+  return { expired: (due.results || []).length };
 }
 
 function checkoutSessionIdentityMatches(session, checkoutId, env) {
@@ -1423,18 +1647,39 @@ async function closeFailedCheckout(event, env) {
 }
 
 async function updateOrderFromCharge(event, env, status) {
-  const charge = event.data.object;
+  const object = event.data.object;
+  let charge = object;
+  if (status === "disputed") {
+    const chargeRef = providerString(object.charge);
+    if (!chargeRef || !/^ch_[A-Za-z0-9]+$/.test(chargeRef)) throw codedError("stripe_dispute_charge_reference_invalid");
+    charge = await paymentAdapter(env).retrieveCharge(chargeRef);
+    if (
+      charge?.id !== chargeRef ||
+      Boolean(charge?.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true") ||
+      (providerString(object.payment_intent) && providerString(object.payment_intent) !== providerString(charge.payment_intent))
+    ) throw codedError("stripe_dispute_charge_identity_invalid");
+  }
   const paymentRef = providerString(charge.payment_intent);
   if (!paymentRef || !/^pi_[A-Za-z0-9]+$/.test(paymentRef)) {
     throw codedError("stripe_charge_payment_reference_invalid");
   }
   const order = await env.DB.prepare(`
-    SELECT id, checkout_id, subscription_id, status, total_amount, refunded_amount
-    FROM orders WHERE payment_provider = 'stripe' AND provider_payment_ref = ?
+    SELECT orders.id, orders.checkout_id, orders.subscription_id, orders.status,
+      orders.total_amount, orders.refunded_amount,
+      subscription.provider_subscription_ref, subscription.provider_customer_ref
+    FROM orders
+    LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
+    WHERE orders.payment_provider = 'stripe' AND orders.provider_payment_ref = ?
   `)
     .bind(paymentRef).first();
   if (!order) {
-    throw httpError(503, "payment_order_not_materialized", "The order is not ready for this payment event yet.");
+    const exception = await env.DB.prepare(`
+      SELECT provider_invoice_ref, subscription_id, financial_status, amount_total, refunded_amount
+      FROM subscription_renewal_claims WHERE provider_payment_ref = ? AND status = 'paid_exception'
+    `).bind(paymentRef).first();
+    if (!exception) throw httpError(503, "payment_order_not_materialized", "The order is not ready for this payment event yet.");
+    await updateRenewalExceptionFromCharge(event, env, status, paymentRef, exception);
+    return;
   }
   const now = Date.now();
   if (status === "refunded") {
@@ -1449,6 +1694,9 @@ async function updateOrderFromCharge(event, env, status) {
 
     const previousRefunded = Number(order.refunded_amount || 0);
     const isStale = amountRefunded < previousRefunded;
+    const subscriptionTargetStatus = !isStale && isFullRefund
+      ? await pauseFinanciallyAffectedSubscription(order, env, "full-refund")
+      : null;
     const statements = [
       env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
         .bind(order.checkout_id || null, now, event.id),
@@ -1473,25 +1721,33 @@ async function updateOrderFromCharge(event, env, status) {
     ];
     if (!isStale) {
       statements.unshift(
-        env.DB.prepare("UPDATE orders SET status = CASE WHEN ? = 1 THEN 'refunded' ELSE status END, refunded_amount = ?, updated_at = ? WHERE id = ?")
-          .bind(isFullRefund ? 1 : 0, amountRefunded, now, order.id)
+        env.DB.prepare(`
+          UPDATE orders
+          SET status = CASE WHEN ? = 1 THEN 'refunded' ELSE status END, refunded_amount = ?, updated_at = ?
+          WHERE id = ? AND refunded_amount <= ?
+        `).bind(isFullRefund ? 1 : 0, amountRefunded, now, order.id, amountRefunded)
       );
       if (isFullRefund) {
         if (order.checkout_id) {
           statements.push(env.DB.prepare("UPDATE checkout_attempts SET status = 'refunded', updated_at = ? WHERE id = ?")
             .bind(now, order.checkout_id));
         }
-        statements.push(env.DB.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status IN ('pending', 'scheduled')")
+        statements.push(env.DB.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status IN ('pending', 'scheduled', 'out_for_delivery', 'failed')")
           .bind(now, order.id));
+        if (subscriptionTargetStatus) {
+          statements.push(env.DB.prepare("UPDATE subscriptions SET status = ?, next_charge_at = NULL, updated_at = ? WHERE id = ?")
+            .bind(subscriptionTargetStatus, now, order.subscription_id));
+        }
       }
     }
     await env.DB.batch(statements);
     return;
   }
 
+  const subscriptionTargetStatus = await pauseFinanciallyAffectedSubscription(order, env, "dispute");
   const statements = [
     env.DB.prepare("UPDATE orders SET status = 'disputed', updated_at = ? WHERE id = ?").bind(now, order.id),
-    env.DB.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status IN ('pending', 'scheduled')")
+    env.DB.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status IN ('pending', 'scheduled', 'out_for_delivery', 'failed')")
       .bind(now, order.id),
     env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(order.checkout_id || null, now, event.id),
@@ -1501,7 +1757,154 @@ async function updateOrderFromCharge(event, env, status) {
   if (order.checkout_id) {
     statements.push(env.DB.prepare("UPDATE checkout_attempts SET status = 'disputed', updated_at = ? WHERE id = ?").bind(now, order.checkout_id));
   }
+  if (subscriptionTargetStatus) {
+    statements.push(env.DB.prepare("UPDATE subscriptions SET status = ?, next_charge_at = NULL, updated_at = ? WHERE id = ?")
+      .bind(subscriptionTargetStatus, now, order.subscription_id));
+  }
   await env.DB.batch(statements);
+}
+
+async function pauseFinanciallyAffectedSubscription(order, env, reason) {
+  if (!order.subscription_id) return null;
+  const subscriptionRef = providerString(order.provider_subscription_ref);
+  const customerRef = providerString(order.provider_customer_ref);
+  if (!/^sub_[A-Za-z0-9]+$/.test(String(subscriptionRef || "")) || !/^cus_[A-Za-z0-9]+$/.test(String(customerRef || ""))) {
+    throw codedError("financial_hold_subscription_reference_invalid");
+  }
+  const adapter = paymentAdapter(env);
+  const current = await adapter.retrieveSubscription(subscriptionRef);
+  if (
+    current.id !== subscriptionRef || providerString(current.customer) !== customerRef ||
+    Boolean(current.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true")
+  ) throw codedError("financial_hold_subscription_identity_invalid");
+  if (["canceled", "incomplete_expired"].includes(current.status)) return "cancelled";
+  if (current.pause_collection?.behavior === "void") return "paused";
+  const paused = await adapter.pauseSubscriptionCollection({
+    subscriptionRef,
+    idempotencyKey: `financial-hold:${reason}:${order.subscription_id}`
+  });
+  if (
+    paused.id !== subscriptionRef || providerString(paused.customer) !== customerRef ||
+    paused.pause_collection?.behavior !== "void" ||
+    Boolean(paused.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true")
+  ) throw codedError("financial_hold_subscription_pause_unconfirmed");
+  return "paused";
+}
+
+async function closeStripeDispute(event, env) {
+  const dispute = event.data.object;
+  if (!new Set(["won", "lost", "warning_closed"]).has(dispute.status)) {
+    throw codedError("stripe_dispute_closed_status_invalid");
+  }
+  const chargeRef = providerString(dispute.charge);
+  if (!/^ch_[A-Za-z0-9]+$/.test(String(chargeRef || ""))) throw codedError("stripe_dispute_charge_reference_invalid");
+  const charge = await paymentAdapter(env).retrieveCharge(chargeRef);
+  const paymentRef = providerString(charge?.payment_intent);
+  if (
+    charge?.id !== chargeRef || !/^pi_[A-Za-z0-9]+$/.test(String(paymentRef || "")) ||
+    Boolean(charge?.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true") ||
+    (providerString(dispute.payment_intent) && providerString(dispute.payment_intent) !== paymentRef)
+  ) throw codedError("stripe_dispute_charge_identity_invalid");
+
+  const now = Date.now();
+  const order = await env.DB.prepare(`
+    SELECT id, checkout_id, subscription_id, status
+    FROM orders WHERE payment_provider = 'stripe' AND provider_payment_ref = ?
+  `).bind(paymentRef).first();
+  if (order) {
+    const nextStatus = dispute.status === "lost" ? "disputed" : "paid_exception";
+    await env.DB.batch([
+      env.DB.prepare(`
+        UPDATE orders SET status = CASE WHEN status = 'refunded' THEN status ELSE ? END, updated_at = ?
+        WHERE id = ?
+      `).bind(nextStatus, now, order.id),
+      env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = NULL WHERE provider = 'stripe' AND event_id = ?")
+        .bind(order.checkout_id || null, now, event.id),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'payment:webhook', ?, 'order', ?, ?, ?)
+      `).bind(
+        crypto.randomUUID(),
+        dispute.status === "lost" ? "order.dispute_lost" : "order.dispute_financially_reinstated",
+        order.id,
+        JSON.stringify({ eventId: event.id, disputeId: dispute.id, disputeStatus: dispute.status, paymentRef }),
+        now
+      )
+    ]);
+    return;
+  }
+
+  const exception = await env.DB.prepare(`
+    SELECT provider_invoice_ref, subscription_id
+    FROM subscription_renewal_claims
+    WHERE provider_payment_ref = ? AND status = 'paid_exception'
+  `).bind(paymentRef).first();
+  if (!exception) throw httpError(503, "payment_order_not_materialized", "The order is not ready for this dispute event yet.");
+  await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE subscription_renewal_claims
+      SET financial_status = 'resolved', resolved_at = ?
+      WHERE provider_invoice_ref = ? AND provider_payment_ref = ? AND status = 'paid_exception'
+    `).bind(now, exception.provider_invoice_ref, paymentRef),
+    env.DB.prepare("UPDATE payment_events SET status = 'processed', processed_at = ?, error_code = NULL WHERE provider = 'stripe' AND event_id = ?")
+      .bind(now, event.id),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      VALUES (?, 'payment:webhook', ?, 'subscription', ?, ?, ?)
+    `).bind(
+      crypto.randomUUID(),
+      dispute.status === "lost" ? "subscription.renewal_dispute_lost" : "subscription.renewal_dispute_financially_reinstated",
+      exception.subscription_id,
+      JSON.stringify({ eventId: event.id, disputeId: dispute.id, disputeStatus: dispute.status, invoiceRef: exception.provider_invoice_ref, paymentRef }),
+      now
+    )
+  ]);
+}
+
+async function updateRenewalExceptionFromCharge(event, env, status, paymentRef, exception) {
+  const charge = event.data.object;
+  const now = Date.now();
+  if (status === "refunded") {
+    const amount = Number(charge.amount);
+    const amountRefunded = Number(charge.amount_refunded);
+    if (
+      charge.currency !== "usd" || !Number.isSafeInteger(amount) || !Number.isSafeInteger(amountRefunded) ||
+      amount !== Number(exception.amount_total) || amountRefunded < 0 || amountRefunded > amount ||
+      (charge.refunded === true) !== (amountRefunded === amount)
+    ) throw codedError("stripe_charge_refund_amount_invalid");
+    const previousRefunded = Number(exception.refunded_amount || 0);
+    const stale = amountRefunded < previousRefunded;
+    await env.DB.batch([
+      ...(stale ? [] : [env.DB.prepare(`
+        UPDATE subscription_renewal_claims
+        SET refunded_amount = ?, financial_status = ?, resolved_at = CASE WHEN ? = 1 THEN ? ELSE resolved_at END
+        WHERE provider_invoice_ref = ? AND provider_payment_ref = ? AND status = 'paid_exception'
+          AND refunded_amount <= ?
+      `).bind(
+        amountRefunded, amountRefunded === amount ? "refunded" : "partially_refunded",
+        amountRefunded === amount ? 1 : 0, now, exception.provider_invoice_ref, paymentRef, amountRefunded
+      )]),
+      env.DB.prepare("UPDATE payment_events SET status = 'processed', processed_at = ?, error_code = NULL WHERE provider = 'stripe' AND event_id = ?")
+        .bind(now, event.id),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'payment:webhook', ?, 'subscription', ?, ?, ?)
+      `).bind(crypto.randomUUID(), stale ? "subscription.renewal_refund_snapshot_ignored" : amountRefunded === amount ? "subscription.renewal_refunded" : "subscription.renewal_partial_refund", exception.subscription_id, JSON.stringify({ eventId: event.id, invoiceRef: exception.provider_invoice_ref, paymentRef, amount, amountRefunded, previousRefunded }), now)
+    ]);
+    return;
+  }
+  await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE subscription_renewal_claims SET financial_status = 'disputed', resolved_at = ?
+      WHERE provider_invoice_ref = ? AND provider_payment_ref = ? AND status = 'paid_exception'
+    `).bind(now, exception.provider_invoice_ref, paymentRef),
+    env.DB.prepare("UPDATE payment_events SET status = 'processed', processed_at = ?, error_code = NULL WHERE provider = 'stripe' AND event_id = ?")
+      .bind(now, event.id),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      VALUES (?, 'payment:webhook', 'subscription.renewal_disputed', 'subscription', ?, ?, ?)
+    `).bind(crypto.randomUUID(), exception.subscription_id, JSON.stringify({ eventId: event.id, invoiceRef: exception.provider_invoice_ref, paymentRef }), now)
+  ]);
 }
 
 async function requireVerifiedGrants(flowId, env, grantValidThrough, operationalThrough) {
@@ -1598,10 +2001,76 @@ async function loadServerCart(items, mode, env, validThrough) {
   return result;
 }
 
+async function checkoutFulfillmentStillAllowed(attempt, env, now) {
+  const operationalThrough = now + DELIVERY_OPERATING_HORIZON_MS;
+  const placeholders = REQUIRED_COMMERCE_CONTROLS.map(() => "?").join(",");
+  const [controls, checkout] = await Promise.all([
+    env.DB.prepare(`
+      SELECT COUNT(DISTINCT control) AS count
+      FROM compliance_controls
+      WHERE control IN (${placeholders}) AND approved = 1 AND approved_at <= ?
+        AND length(trim(evidence_ref)) > 0
+        AND (expires_at IS NULL OR expires_at > ?)
+    `).bind(...REQUIRED_COMMERCE_CONTROLS, now, operationalThrough).first(),
+    env.DB.prepare(`
+      SELECT checkout.id
+      FROM checkout_attempts checkout
+      JOIN retail_locations location ON location.id = checkout.retail_location_id
+      JOIN delivery_zones zone ON zone.id = checkout.delivery_zone_id
+      WHERE checkout.id = ? AND checkout.status = 'created'
+        AND location.status = 'active'
+        AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
+        AND zone.retail_location_id = location.id AND zone.status = 'active'
+        AND zone.effective_at <= ? AND (zone.expires_at IS NULL OR zone.expires_at > ?)
+        AND EXISTS (SELECT 1 FROM checkout_lines WHERE checkout_id = checkout.id)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM checkout_lines line
+          LEFT JOIN catalog_skus sku ON sku.sku = line.sku
+          WHERE line.checkout_id = checkout.id AND (
+            sku.sku IS NULL OR sku.active != 1 OR sku.authority_review_expires_at <= ?
+            OR length(trim(sku.marketing_authority_ref)) = 0
+            OR length(trim(sku.distributor_sku)) = 0
+            OR NOT EXISTS (
+              SELECT 1 FROM catalog_prices price
+              WHERE price.sku = line.sku AND price.provider = checkout.payment_provider
+                AND price.mode = checkout.mode AND price.price_ref = line.price_ref
+                AND price.unit_amount = line.unit_amount AND price.currency = 'usd' AND price.active = 1
+            )
+            OR line.quantity != COALESCE((
+              SELECT SUM(reservation.quantity)
+              FROM inventory_reservations reservation
+              JOIN inventory_lots lot ON lot.id = reservation.lot_id AND lot.sku = line.sku
+              WHERE reservation.checkout_id = checkout.id AND reservation.status = 'reserved'
+                AND length(trim(lot.supplier_invoice_ref)) > 0
+                AND length(trim(lot.lot_code)) > 0
+                AND (lot.expires_at IS NULL OR lot.expires_at > ?)
+            ), 0)
+          )
+        )
+    `).bind(
+      attempt.id,
+      operationalThrough, operationalThrough,
+      now, operationalThrough,
+      operationalThrough, operationalThrough
+    ).first()
+  ]);
+  if (Number(controls?.count || 0) !== REQUIRED_COMMERCE_CONTROLS.length || !checkout) return false;
+  if (attempt.mode !== "subscription") return true;
+  const subscriptionControl = await env.DB.prepare(`
+    SELECT control FROM compliance_controls
+    WHERE control = ? AND approved = 1 AND approved_at <= ?
+      AND length(trim(evidence_ref)) > 0
+      AND (expires_at IS NULL OR expires_at > ?)
+  `).bind(SUBSCRIPTION_CONTROL, now, operationalThrough).first();
+  return Boolean(subscriptionControl);
+}
+
 async function callDeliveryAdapter(details, flow, env) {
   const response = await fetch(env.DELIVERY_VERIFICATION_PROVIDER_ENDPOINT, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.DELIVERY_VERIFICATION_PROVIDER_SECRET}`, "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({ flowReference: flow.id, recipientName: details.recipientName, address: details.address })
   });
   let payload;

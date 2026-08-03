@@ -232,6 +232,14 @@ export function piiKeyForVersion(env, version) {
   return encodedKey;
 }
 
+export function lookupHmacKeyForVersion(env, version) {
+  const requested = Number(version);
+  const current = Number(env.PII_KEY_VERSION || 1);
+  const encodedKey = requested === current ? env.PII_LOOKUP_HMAC_KEY : env[`PII_LOOKUP_HMAC_KEY_V${requested}`];
+  if (!Number.isInteger(requested) || requested < 1 || !encodedKey) throw new Error(`PII lookup key version ${requested || "unknown"} is unavailable`);
+  return encodedKey;
+}
+
 export function toBase64Url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);

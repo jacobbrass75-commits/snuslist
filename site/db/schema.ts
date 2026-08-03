@@ -29,6 +29,8 @@ export const waitlistMembers = sqliteTable(
   {
     id: text("id").primaryKey(),
     emailLookupHmac: text("email_lookup_hmac").notNull(),
+    lookupKeyVersion: integer("lookup_key_version").notNull().default(1),
+    piiAadVersion: integer("pii_aad_version").notNull().default(0),
     piiKeyVersion: integer("pii_key_version").notNull(),
     emailCipher: text("email_cipher").notNull(),
     emailIv: text("email_iv").notNull(),
@@ -44,6 +46,8 @@ export const waitlistMembers = sqliteTable(
     confirmationTokenHash: text("confirmation_token_hash"),
     confirmationExpiresAt: integer("confirmation_expires_at", { mode: "timestamp_ms" }),
     unsubscribeTokenHash: text("unsubscribe_token_hash").notNull(),
+    unsubscribeTokenCipher: text("unsubscribe_token_cipher"),
+    unsubscribeTokenIv: text("unsubscribe_token_iv"),
     confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
     status: text("status").notNull().default("pending"),
     ...timestamps,
@@ -83,6 +87,7 @@ export const waitlistOutbox = sqliteTable(
     id: text("id").primaryKey(),
     memberId: text("member_id").notNull().references(() => waitlistMembers.id, { onDelete: "cascade" }),
     kind: text("kind").notNull(),
+    campaignId: text("campaign_id"),
     payloadCipher: text("payload_cipher").notNull(),
     payloadIv: text("payload_iv").notNull(),
     piiKeyVersion: integer("pii_key_version").notNull(),
@@ -95,7 +100,8 @@ export const waitlistOutbox = sqliteTable(
   },
   (table) => [
     index("idx_waitlist_outbox_status_attempt").on(table.status, table.nextAttemptAt),
-    check("ck_waitlist_outbox_kind", sql`${table.kind} IN ('confirmation')`),
+    uniqueIndex("uq_waitlist_outbox_campaign_member").on(table.campaignId, table.memberId),
+    check("ck_waitlist_outbox_kind", sql`${table.kind} IN ('confirmation', 'drop_invite')`),
     check("ck_waitlist_outbox_status", sql`${table.status} IN ('pending', 'sending', 'sent', 'failed')`),
     check("ck_waitlist_outbox_attempts", sql`${table.attempts} BETWEEN 0 AND 12`)
   ]
@@ -426,7 +432,7 @@ export const commerceOutbox = sqliteTable(
   (table) => [
     uniqueIndex("uq_commerce_outbox_subject_kind").on(table.subjectRef, table.kind),
     index("idx_commerce_outbox_status_attempt").on(table.status, table.nextAttemptAt),
-    check("ck_commerce_outbox_kind", sql`${table.kind} IN ('order_confirmation', 'operator_new_order', 'operator_paid_exception')`),
+    check("ck_commerce_outbox_kind", sql`${table.kind} IN ('order_confirmation', 'operator_new_order', 'operator_paid_exception', 'delivery_update')`),
     check("ck_commerce_outbox_status", sql`${table.status} IN ('pending', 'sending', 'sent', 'failed')`),
     check("ck_commerce_outbox_attempts", sql`${table.attempts} BETWEEN 0 AND 12`)
   ]
@@ -614,14 +620,23 @@ export const subscriptionRenewalClaims = sqliteTable(
     providerInvoiceRef: text("provider_invoice_ref").primaryKey(),
     subscriptionId: text("subscription_id").notNull().references(() => subscriptions.id),
     eventId: text("event_id").notNull(),
+    providerPaymentRef: text("provider_payment_ref"),
+    amountTotal: integer("amount_total"),
+    currency: text("currency"),
+    refundedAmount: integer("refunded_amount").notNull().default(0),
+    financialStatus: text("financial_status").notNull().default("paid"),
     status: text("status").notNull(),
     errorCode: text("error_code"),
     claimedAt: integer("claimed_at", { mode: "timestamp_ms" }).notNull(),
-    processedAt: integer("processed_at", { mode: "timestamp_ms" })
+    processedAt: integer("processed_at", { mode: "timestamp_ms" }),
+    resolvedAt: integer("resolved_at", { mode: "timestamp_ms" })
   },
   (table) => [
     uniqueIndex("uq_subscription_renewal_event").on(table.eventId),
-    check("ck_subscription_renewal_status", sql`${table.status} IN ('processing', 'fulfilled', 'paid_exception')`)
+    uniqueIndex("uq_subscription_renewal_payment").on(table.providerPaymentRef),
+    check("ck_subscription_renewal_status", sql`${table.status} IN ('processing', 'fulfilled', 'paid_exception')`),
+    check("ck_subscription_renewal_financial_status", sql`${table.financialStatus} IN ('paid', 'partially_refunded', 'refunded', 'disputed', 'resolved')`),
+    check("ck_subscription_renewal_amounts", sql`${table.refundedAmount} >= 0 AND (${table.amountTotal} IS NULL OR ${table.refundedAmount} <= ${table.amountTotal})`)
   ]
 );
 
@@ -678,6 +693,23 @@ export const auditEvents = sqliteTable(
   (table) => [
     index("idx_audit_object_occurred").on(table.objectType, table.objectRef, table.occurredAt),
     check("ck_audit_metadata_json", sql`json_valid(${table.metadataJson})`)
+  ]
+);
+
+export const maintenanceState = sqliteTable(
+  "maintenance_state",
+  {
+    id: integer("id").primaryKey(),
+    status: text("status").notNull(),
+    startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
+    completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+    lastSuccessAt: integer("last_success_at", { mode: "timestamp_ms" }),
+    lastErrorCode: text("last_error_code"),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    check("ck_maintenance_state_singleton", sql`${table.id} = 1`),
+    check("ck_maintenance_state_status", sql`${table.status} IN ('running', 'succeeded', 'failed')`)
   ]
 );
 

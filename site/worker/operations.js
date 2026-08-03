@@ -1,5 +1,6 @@
 import { getCommerceState, getSubscriptionState } from "./commerce.js";
-import { REQUIRED_COMMERCE_CONTROLS, decryptText, httpError, jsonResponse, piiKeyForVersion, readJson, sha256 } from "./lib.js";
+import { REQUIRED_COMMERCE_CONTROLS, decryptText, encryptText, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, readJson, sha256 } from "./lib.js";
+import { processCommerceOutbox } from "./notifications.js";
 
 const ACTIVE_ORDER_STATUSES = ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "failed_delivery"];
 const ALL_ORDER_STATUSES = new Set([
@@ -9,16 +10,171 @@ const ID_TYPES = new Set(["driver_license", "state_id", "passport", "military_id
 const FAILURE_REASONS = new Set(["recipient_unavailable", "id_failed", "address_mismatch", "safety_refusal", "other"]);
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 
+export async function createWaitlistCampaign(request, env) {
+  await requireOperator(request, env);
+  const input = await readJson(request);
+  const campaignId = String(input?.campaignId || "").trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._:-]{7,79}$/.test(campaignId)) {
+    throw httpError(400, "invalid_campaign_id", "Use an 8–80 character campaign reference with letters, numbers, dots, dashes, colons, or underscores.");
+  }
+  const title = campaignText(input?.title, 4, 80, "campaign title");
+  const message = campaignText(input?.message, 10, 500, "campaign message");
+  const cadence = String(input?.cadence || "").trim();
+  const lane = String(input?.lane || "").trim();
+  if (!new Set(["drops", "monthly"]).has(cadence)) throw httpError(400, "invalid_campaign_cadence", "Choose the member update preference for this campaign.");
+  if (!new Set(["all", "mint", "citrus", "botanical", "coffee"]).has(lane)) throw httpError(400, "invalid_campaign_lane", "Choose a valid flavor audience.");
+  const publicOrigin = validatedPublicOrigin(env.PUBLIC_ORIGIN);
+  const launchUrl = validatedCampaignLaunchUrl(input?.launchPath, publicOrigin);
+  const currentKeyVersion = Number(env.PII_KEY_VERSION);
+  if (!env.PII_ENCRYPTION_KEY || !Number.isInteger(currentKeyVersion) || currentKeyVersion < 1 || !env.EMAIL_PROVIDER_TOKEN || !isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) || env.WORKERS_PAID_PLAN_CONFIRMED !== "true") {
+    throw httpError(503, "campaign_unconfigured", "Drop campaigns are not fully configured.");
+  }
+  const now = Date.now();
+  const [maintenance, existing, audience, keyVersions] = await Promise.all([
+    env.DB.prepare("SELECT status, started_at, last_success_at FROM maintenance_state WHERE id = 1").first(),
+    env.DB.prepare(`
+      SELECT CASE WHEN
+        EXISTS (SELECT 1 FROM waitlist_outbox WHERE campaign_id = ?)
+        OR EXISTS (SELECT 1 FROM audit_events WHERE action = 'waitlist.campaign_queued' AND object_type = 'waitlist_campaign' AND object_ref = ?)
+      THEN 1 ELSE 0 END AS count
+    `).bind(campaignId, campaignId).first(),
+    env.DB.prepare(`
+      SELECT COUNT(*) AS active_count,
+        COALESCE(SUM(CASE WHEN unsubscribe_token_cipher IS NULL OR unsubscribe_token_iv IS NULL OR pii_aad_version != 1 THEN 1 ELSE 0 END), 0) AS legacy_count,
+        COALESCE(SUM(CASE WHEN consent_version != settings.marketing_consent_version THEN 1 ELSE 0 END), 0) AS stale_consent_count,
+        COALESCE(SUM(CASE WHEN unsubscribe_token_cipher IS NULL OR unsubscribe_token_iv IS NULL OR pii_aad_version != 1
+          OR consent_version != settings.marketing_consent_version THEN 1 ELSE 0 END), 0) AS ineligible_count
+      FROM waitlist_members, site_settings settings
+      WHERE settings.id = 1 AND status = 'active' AND cadence = ?
+        AND (? = 'all' OR EXISTS (SELECT 1 FROM json_each(waitlist_members.lanes_json) WHERE value = ?))
+    `).bind(cadence, lane, lane).first(),
+    env.DB.prepare(`
+      SELECT DISTINCT pii_key_version
+      FROM waitlist_members
+      WHERE status = 'active' AND cadence = ?
+        AND unsubscribe_token_cipher IS NOT NULL AND unsubscribe_token_iv IS NOT NULL AND pii_aad_version = 1
+        AND consent_version = (SELECT marketing_consent_version FROM site_settings WHERE id = 1)
+        AND (? = 'all' OR EXISTS (SELECT 1 FROM json_each(waitlist_members.lanes_json) WHERE value = ?))
+      ORDER BY pii_key_version
+    `).bind(cadence, lane, lane).all()
+  ]);
+  try {
+    for (const row of keyVersions.results || []) piiKeyForVersion(env, row.pii_key_version);
+  } catch {
+    throw httpError(503, "campaign_key_unavailable", "Restore every active member encryption key before sending a drop.");
+  }
+  if (Number(existing?.count || 0) > 0) {
+    return jsonResponse({ campaignId, duplicate: true, queued: 0, existing: Number(existing.count) });
+  }
+  const maintenanceHealthy = ["succeeded", "running"].includes(maintenance?.status)
+    && Number(maintenance.last_success_at || 0) >= now - 15 * 60 * 1000
+    && (maintenance.status !== "running" || Number(maintenance.started_at || 0) >= now - 15 * 60 * 1000);
+  if (!maintenanceHealthy) throw httpError(503, "campaign_maintenance_unavailable", "Restore the maintenance heartbeat before sending a drop.");
+  const activeAudience = Number(audience?.active_count || 0);
+  const legacyIneligible = Number(audience?.legacy_count || 0);
+  const staleConsent = Number(audience?.stale_consent_count || 0);
+  const ineligibleAudience = Number(audience?.ineligible_count || 0);
+  const eligibleAudience = activeAudience - ineligibleAudience;
+  if (eligibleAudience < 1) throw httpError(409, "campaign_audience_empty", "No confirmed campaign recipients match those preferences.");
+  if (input?.dryRun === true) {
+    return jsonResponse({
+      campaignId,
+      preview: true,
+      eligibleAudience: Math.min(eligibleAudience, 100),
+      activeAudience,
+      legacyIneligible,
+      staleConsent,
+      cadence,
+      lane,
+      capped: eligibleAudience > 100
+    });
+  }
+
+  const encryptedCampaign = await encryptText(JSON.stringify({
+    template: "snooze-drop-invite",
+    campaignId,
+    title,
+    message,
+    launchUrl,
+    cadence,
+    lane
+  }), piiKeyForVersion(env, currentKeyVersion), `waitlist-campaign:${campaignId}`);
+  const statements = [env.DB.prepare(`
+    INSERT INTO waitlist_outbox (
+      id, member_id, kind, campaign_id, payload_cipher, payload_iv, pii_key_version,
+      status, attempts, next_attempt_at, created_at
+    )
+    SELECT
+      lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(2))) || '-' ||
+        lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(6))),
+      id, 'drop_invite', ?, ?, ?, ?, 'pending', 0, ?, ?
+    FROM waitlist_members
+    WHERE status = 'active' AND cadence = ?
+      AND unsubscribe_token_cipher IS NOT NULL AND unsubscribe_token_iv IS NOT NULL AND pii_aad_version = 1
+      AND consent_version = (SELECT marketing_consent_version FROM site_settings WHERE id = 1)
+      AND (? = 'all' OR EXISTS (SELECT 1 FROM json_each(waitlist_members.lanes_json) WHERE value = ?))
+    ORDER BY created_at, id LIMIT 100
+  `).bind(
+    campaignId, encryptedCampaign.cipher, encryptedCampaign.iv, currentKeyVersion, now, now,
+    cadence, lane, lane
+  ), env.DB.prepare(`
+    INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+    SELECT ?, 'operator:route-desk', 'waitlist.campaign_queued', 'waitlist_campaign', ?, ?, ?
+    WHERE EXISTS (SELECT 1 FROM waitlist_outbox WHERE campaign_id = ?)
+  `).bind(crypto.randomUUID(), campaignId, JSON.stringify({
+    requested: Math.min(eligibleAudience, 100),
+    activeAudience,
+    legacyIneligible,
+    staleConsent,
+    cadence,
+    lane,
+    launchUrl
+  }), now, campaignId)];
+  let results;
+  try {
+    results = await env.DB.batch(statements);
+  } catch (error) {
+    const concurrent = await env.DB.prepare(`
+      SELECT CASE WHEN
+        EXISTS (SELECT 1 FROM waitlist_outbox WHERE campaign_id = ?)
+        OR EXISTS (SELECT 1 FROM audit_events WHERE action = 'waitlist.campaign_queued' AND object_type = 'waitlist_campaign' AND object_ref = ?)
+      THEN 1 ELSE 0 END AS count
+    `).bind(campaignId, campaignId).first();
+    if (Number(concurrent?.count || 0) > 0) {
+      return jsonResponse({ campaignId, duplicate: true, queued: 0, existing: Number(concurrent.count) });
+    }
+    throw error;
+  }
+  const queued = Number(results[0]?.meta?.changes || 0);
+  if (queued < 1) throw httpError(409, "campaign_audience_changed", "The campaign audience changed. Preview it again before queueing.");
+  return jsonResponse({
+    campaignId,
+    duplicate: false,
+    queued,
+    activeAudience,
+    legacyIneligible,
+    staleConsent,
+    cadence,
+    lane,
+    capped: eligibleAudience > 100
+  }, 201);
+}
+
 export async function getOperationsReadiness(request, env) {
   await requireOperator(request, env);
   const now = Date.now();
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
-  const [commerce, commercePreflight, settings, controls, stock, queues, orders, subscriptions] = await Promise.all([
+  const [commerce, commercePreflight, settings, controls, stock, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions] = await Promise.all([
     getCommerceState(env, now),
     getCommerceState(previewEnv, now),
     env.DB.prepare(`
       SELECT waitlist_open, waitlist_capacity, privacy_policy_version, terms_version, subscription_terms_version,
-        (SELECT COUNT(*) FROM waitlist_members WHERE status IN ('pending', 'active')) AS waitlist_members
+        (SELECT COUNT(*) FROM waitlist_members WHERE status = 'pending') AS waitlist_pending,
+        (SELECT COUNT(*) FROM waitlist_members WHERE status = 'active') AS waitlist_active,
+        (SELECT COUNT(*) FROM waitlist_members WHERE status = 'active'
+          AND (unsubscribe_token_cipher IS NULL OR unsubscribe_token_iv IS NULL OR pii_aad_version != 1)) AS waitlist_legacy,
+        (SELECT COUNT(*) FROM waitlist_members WHERE status = 'active'
+          AND consent_version != site_settings.marketing_consent_version) AS waitlist_stale_consent
       FROM site_settings WHERE id = 1
     `).first(),
     env.DB.prepare(`
@@ -53,7 +209,41 @@ export async function getOperationsReadiness(request, env) {
       SELECT COUNT(*) AS total,
         COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active
       FROM subscriptions
-    `).first()
+    `).first(),
+    env.DB.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM subscription_renewal_claims
+          WHERE status = 'paid_exception' AND financial_status NOT IN ('refunded', 'resolved')) AS renewal_paid_exceptions,
+        (SELECT COUNT(*) FROM checkout_attempts checkout
+          WHERE checkout.status = 'paid_exception'
+            AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.checkout_id = checkout.id)) AS unmaterialized_paid_exceptions,
+        (SELECT COUNT(*) FROM payment_events
+          WHERE (status = 'failed' AND (attempts >= 24 OR error_code = 'webhook_attempts_exhausted' OR COALESCE(last_attempt_at, received_at) < ?))
+            OR (status = 'processing' AND COALESCE(last_attempt_at, received_at) < ?)
+            OR (status = 'received' AND received_at < ?)) AS stale_payment_events,
+        (SELECT COUNT(*) FROM payment_events
+          WHERE status = 'failed' AND attempts < 24 AND COALESCE(error_code, '') != 'webhook_attempts_exhausted'
+            AND COALESCE(last_attempt_at, received_at) >= ?) AS retrying_payment_events
+    `).bind(now - 15 * 60 * 1000, now - 5 * 60 * 1000, now - 5 * 60 * 1000, now - 15 * 60 * 1000).first(),
+    env.DB.prepare("SELECT status, started_at, completed_at, last_success_at, last_error_code FROM maintenance_state WHERE id = 1").first(),
+    env.DB.prepare(`
+      SELECT 'commerce' AS queue, id, kind, attempts, last_error_code, created_at
+      FROM commerce_outbox WHERE status = 'failed'
+      UNION ALL
+      SELECT 'waitlist' AS queue, id, kind, attempts, last_error_code, created_at
+      FROM waitlist_outbox WHERE status = 'failed'
+      ORDER BY created_at DESC LIMIT 20
+    `).all(),
+    env.DB.prepare(`
+      SELECT 'pii' AS kind, pii_key_version AS version FROM (
+        SELECT pii_key_version FROM waitlist_members WHERE status IN ('pending', 'active')
+        UNION SELECT pii_key_version FROM waitlist_outbox WHERE status IN ('pending', 'sending', 'failed')
+      )
+      UNION
+      SELECT 'lookup' AS kind, lookup_key_version AS version FROM waitlist_members
+      WHERE status IN ('pending', 'active', 'unsubscribed')
+      ORDER BY kind, version
+    `).all()
   ]);
   const subscription = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
   const paymentMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : "unconfigured";
@@ -64,15 +254,52 @@ export async function getOperationsReadiness(request, env) {
   });
   const failedNotifications = Number(queues?.waitlist_failed || 0) + Number(queues?.commerce_failed || 0);
   const pendingNotifications = Number(queues?.waitlist_pending || 0) + Number(queues?.commerce_pending || 0);
-  const paidExceptions = Number(orders?.paid_exceptions || 0);
+  const paidExceptions = Number(orders?.paid_exceptions || 0)
+    + Number(exceptions?.renewal_paid_exceptions || 0)
+    + Number(exceptions?.unmaterialized_paid_exceptions || 0);
+  const stalePaymentEvents = Number(exceptions?.stale_payment_events || 0);
+  const retryingPaymentEvents = Number(exceptions?.retrying_payment_events || 0);
+  const maintenanceHealthy = ["succeeded", "running"].includes(maintenance?.status)
+    && Number(maintenance.last_success_at || 0) >= now - 15 * 60 * 1000
+    && (maintenance.status !== "running" || Number(maintenance.started_at || 0) >= now - 15 * 60 * 1000);
+  let waitlistKeysAvailable = true;
+  try {
+    for (const row of waitlistKeyVersions.results || []) {
+      if (row.kind === "lookup") lookupHmacKeyForVersion(env, row.version);
+      else piiKeyForVersion(env, row.version);
+    }
+    piiKeyForVersion(env, Number(env.PII_KEY_VERSION));
+    lookupHmacKeyForVersion(env, Number(env.PII_KEY_VERSION));
+  } catch {
+    waitlistKeysAvailable = false;
+  }
+  const waitlistRuntimeConfigured = env.WAITLIST_ENABLED === "true"
+    && Boolean(env.PII_ENCRYPTION_KEY && env.PII_LOOKUP_HMAC_KEY && env.RATE_LIMIT_HMAC_KEY && env.EMAIL_PROVIDER_TOKEN)
+    && Number.isInteger(Number(env.PII_KEY_VERSION)) && Number(env.PII_KEY_VERSION) > 0
+    && isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) && isHttpsUrl(env.PUBLIC_ORIGIN)
+    && String(env.MAINTENANCE_TOKEN || "").length >= 32
+    && env.WORKERS_PAID_PLAN_CONFIRMED === "true"
+    && waitlistKeysAvailable
+    && (env.REQUIRE_TURNSTILE !== "true" || Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY));
+  const waitlistEffectiveOpen = settings?.waitlist_open === 1 && waitlistRuntimeConfigured && maintenanceHealthy
+    && Number(settings?.waitlist_legacy || 0) === 0 && Number(settings?.waitlist_stale_consent || 0) === 0
+    && Number(queues?.waitlist_failed || 0) === 0;
   const checks = [
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
     readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
     readinessCheck("controls", "Compliance evidence", missingControls.length ? "blocked" : "ready", missingControls.length ? `${missingControls.length} required control${missingControls.length === 1 ? "" : "s"} need current evidence.` : "All required controls have current evidence through the operating horizon.", missingControls.length ? `Review: ${missingControls.map(reasonLabel).join(", ")}.` : "Re-review before any evidence expires."),
     readinessCheck("inventory", "Verified inventory", Number(stock?.sku_count || 0) > 0 && Number(stock?.units || 0) > 0 ? "ready" : "blocked", `${Number(stock?.sku_count || 0)} saleable SKU${Number(stock?.sku_count || 0) === 1 ? "" : "s"}; ${Number(stock?.units || 0)} verified unit${Number(stock?.units || 0) === 1 ? "" : "s"}.`, "Keep supplier invoice, lot, authority, price, and expiry records current."),
     readinessCheck("notifications", "Notification delivery", failedNotifications ? "blocked" : pendingNotifications ? "warning" : "ready", failedNotifications ? `${failedNotifications} notification${failedNotifications === 1 ? "" : "s"} exhausted delivery attempts.` : pendingNotifications ? `${pendingNotifications} notification${pendingNotifications === 1 ? "" : "s"} waiting to send.` : "No delayed or terminal notifications.", failedNotifications ? "Resolve terminal email failures before accepting more orders." : "Monitor during every live drop."),
-    readinessCheck("paid_exceptions", "Paid exceptions", paidExceptions ? "blocked" : "ready", paidExceptions ? `${paidExceptions} paid order${paidExceptions === 1 ? "" : "s"} require immediate reconciliation.` : "No paid orders are stranded outside fulfillment.", paidExceptions ? "Reconcile payment, inventory, and customer contact before launch." : "Treat any future paid exception as launch-stopping."),
-    readinessCheck("waitlist", "Snooze List", settings?.waitlist_open === 1 ? "ready" : "waiting", `${Number(settings?.waitlist_members || 0)} of ${Number(settings?.waitlist_capacity || 0)} places claimed; list is ${settings?.waitlist_open === 1 ? "open" : "closed"}.`, "Keep the list open only while confirmation email delivery is healthy."),
+    readinessCheck("paid_exceptions", "Payment exceptions", paidExceptions ? "blocked" : "ready", paidExceptions
+      ? `${paidExceptions} unresolved payment exception${paidExceptions === 1 ? "" : "s"}: ${Number(orders?.paid_exceptions || 0)} orders, ${Number(exceptions?.renewal_paid_exceptions || 0)} renewals, ${Number(exceptions?.unmaterialized_paid_exceptions || 0)} unmaterialized checkouts.`
+      : "No payments are stranded outside fulfillment.", paidExceptions ? "Reconcile every exception before launch." : "Treat any future payment exception as launch-stopping."),
+    readinessCheck("payment_events", "Payment event recovery", stalePaymentEvents ? "blocked" : retryingPaymentEvents ? "warning" : "ready",
+      stalePaymentEvents ? `${stalePaymentEvents} failed payment event${stalePaymentEvents === 1 ? " is" : "s are"} stale or exhausted.` : retryingPaymentEvents ? `${retryingPaymentEvents} payment event${retryingPaymentEvents === 1 ? " is" : "s are"} waiting for provider retry.` : "No failed payment events are awaiting recovery.",
+      stalePaymentEvents ? "Restore provider redelivery or perform the audited recovery procedure before launch." : "Monitor retries until every event is processed or ignored."),
+    readinessCheck("maintenance", "Maintenance heartbeat", maintenanceHealthy ? "ready" : "blocked", maintenanceHealthy ? `Last succeeded ${relativeMinutes(now, maintenance.last_success_at)}.` : maintenance?.status === "failed" ? `The last maintenance run failed (${reasonLabel(maintenance.last_error_code)}).` : "No successful maintenance run was recorded in the last 15 minutes.", maintenanceHealthy ? "Keep the one-minute schedule and alert if this check ages out." : "Restore the scheduled worker before opening the list or checkout."),
+    readinessCheck("waitlist", "Snooze List", waitlistEffectiveOpen ? "ready" : settings?.waitlist_open === 1 ? "blocked" : "waiting",
+      `${Number(settings?.waitlist_active || 0)} confirmed, ${Number(settings?.waitlist_pending || 0)} pending, ${Math.max(0, Number(settings?.waitlist_capacity || 0) - Number(settings?.waitlist_active || 0) - Number(settings?.waitlist_pending || 0))} places remaining; ${Number(settings?.waitlist_legacy || 0)} legacy token and ${Number(settings?.waitlist_stale_consent || 0)} stale-consent record${Number(settings?.waitlist_legacy || 0) + Number(settings?.waitlist_stale_consent || 0) === 1 ? "" : "s"}; public signup is ${waitlistEffectiveOpen ? "open" : "closed"}.`,
+      waitlistEffectiveOpen ? "Monitor confirmation delivery while the list is open." : settings?.waitlist_open === 1 ? "Restore the runtime, maintenance, and email prerequisites or close the database switch." : "Open only after the effective runtime check passes."),
     readinessCheck("subscriptions", "Monthly renewal", subscription.available ? "ready" : "waiting", subscription.available ? `${Number(subscriptions?.active || 0)} active renewal${Number(subscriptions?.active || 0) === 1 ? "" : "s"}.` : `Unavailable: ${reasonLabel(subscription.reason)}.`, "Launch one-time checkout first; enable renewal after a complete portal and renewal test.")
   ];
   const blockerCount = checks.filter((check) => check.status === "blocked").length;
@@ -87,9 +314,19 @@ export async function getOperationsReadiness(request, env) {
       warningCount: checks.filter((check) => check.status === "warning").length,
       activeOrders: Number(orders?.active || 0),
       paidExceptions,
+      stalePaymentEvents,
+      retryingPaymentEvents,
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
-    checks
+    checks,
+    notificationFailures: (notificationFailures.results || []).map((row) => ({
+      queue: row.queue,
+      id: row.id,
+      kind: row.kind,
+      attempts: Number(row.attempts || 0),
+      errorCode: row.last_error_code || "unknown",
+      createdAt: row.created_at
+    }))
   });
 }
 
@@ -101,6 +338,75 @@ function reasonLabel(value) {
   return String(value || "configuration").replaceAll("_", " ");
 }
 
+function relativeMinutes(now, value) {
+  const minutes = Math.max(0, Math.floor((now - Number(value || 0)) / 60000));
+  return minutes === 0 ? "less than a minute ago" : `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+}
+
+function isHttpsUrl(value) {
+  try { return new URL(value).protocol === "https:"; } catch { return false; }
+}
+
+function validatedPublicOrigin(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:") throw new Error("not_https");
+    return url.origin;
+  } catch {
+    throw httpError(503, "campaign_origin_unconfigured", "The public campaign origin is not configured.");
+  }
+}
+
+function validatedCampaignLaunchUrl(value, publicOrigin) {
+  const path = String(value || "").trim();
+  if (!path.startsWith("/") || path.startsWith("//") || /[\\\u0000-\u001F\u007F]/.test(path) || path.length > 300) {
+    throw httpError(400, "invalid_campaign_path", "Use a same-site path for the drop link.");
+  }
+  const url = new URL(path, publicOrigin);
+  if (url.origin !== publicOrigin) throw httpError(400, "invalid_campaign_path", "Use a same-site path for the drop link.");
+  return url.href;
+}
+
+function campaignText(value, minimum, maximum, label) {
+  const text = String(value || "").trim();
+  if (text.length < minimum || text.length > maximum || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(text)) {
+    throw httpError(400, "invalid_campaign_copy", `Enter a ${label} between ${minimum} and ${maximum} characters.`);
+  }
+  return text;
+}
+
+async function runWithConcurrency(rows, limit, task) {
+  let index = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, rows.length) }, async () => {
+    while (index < rows.length) {
+      const row = rows[index];
+      index += 1;
+      await task(row);
+    }
+  }));
+}
+
+export async function retryOperationsNotification(request, env, queue, outboxId) {
+  await requireOperator(request, env);
+  validateId(outboxId, "notification");
+  if (!new Set(["commerce", "waitlist"]).has(queue)) throw httpError(400, "invalid_notification_queue", "Invalid notification queue.");
+  const table = queue === "commerce" ? "commerce_outbox" : "waitlist_outbox";
+  const row = await env.DB.prepare(`SELECT id, kind, attempts, last_error_code FROM ${table} WHERE id = ? AND status = 'failed'`)
+    .bind(outboxId).first();
+  if (!row) throw httpError(404, "notification_not_found", "That failed notification is no longer available.");
+  const now = Date.now();
+  const result = await env.DB.prepare(`
+    UPDATE ${table} SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error_code = NULL
+    WHERE id = ? AND status = 'failed'
+  `).bind(now, outboxId).run();
+  if (Number(result.meta?.changes || 0) !== 1) throw httpError(409, "notification_changed", "That notification changed. Refresh the desk.");
+  await env.DB.prepare(`
+    INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+    VALUES (?, 'operator:route-desk', 'notification.retry_queued', 'notification', ?, ?, ?)
+  `).bind(crypto.randomUUID(), outboxId, JSON.stringify({ queue, kind: row.kind, previousAttempts: Number(row.attempts || 0), previousErrorCode: row.last_error_code || null }), now).run();
+  return jsonResponse({ queued: true, queue, id: outboxId });
+}
+
 export async function listOperationsOrders(request, env, url) {
   await requireOperator(request, env);
   const requested = url.searchParams.getAll("status").filter((status) => ALL_ORDER_STATUSES.has(status));
@@ -108,6 +414,9 @@ export async function listOperationsOrders(request, env, url) {
   const includePartialRefunds = url.searchParams.get("refunded") === "partial";
   const limit = clampInteger(url.searchParams.get("limit"), 1, 100, 50);
   const before = clampInteger(url.searchParams.get("before"), 1, Number.MAX_SAFE_INTEGER, Date.now() + 1);
+  const beforeId = /^[0-9a-f-]{36}$/i.test(String(url.searchParams.get("before_id") || ""))
+    ? String(url.searchParams.get("before_id")).toLowerCase()
+    : "~";
   const placeholders = statuses.map(() => "?").join(",");
   const rows = await env.DB.prepare(`
     SELECT orders.id AS order_id, orders.status AS order_status, orders.created_at, orders.total_amount, orders.refunded_amount, orders.currency,
@@ -122,11 +431,11 @@ export async function listOperationsOrders(request, env, url) {
     JOIN retail_locations location ON location.id = orders.source_retail_location_id
     LEFT JOIN order_items item ON item.order_id = orders.id
     WHERE (orders.status IN (${placeholders}) OR (? = 1 AND orders.refunded_amount > 0 AND orders.refunded_amount < orders.total_amount))
-      AND orders.created_at < ?
+      AND (orders.created_at < ? OR (orders.created_at = ? AND orders.id < ?))
     GROUP BY orders.id, delivery.id
     ORDER BY orders.created_at DESC
     LIMIT ?
-  `).bind(...statuses, includePartialRefunds ? 1 : 0, before, limit).all();
+  `).bind(...statuses, includePartialRefunds ? 1 : 0, before, before, beforeId, limit).all();
   const orders = (rows.results || []).map((row) => ({
     id: row.order_id,
     reference: publicOrderReference(row.order_id),
@@ -145,7 +454,10 @@ export async function listOperationsOrders(request, env, url) {
     itemCount: row.item_count,
     orderSource: row.subscription_id ? (row.checkout_id ? "subscription_initial" : "subscription_renewal") : "one_time"
   }));
-  return jsonResponse({ orders, nextBefore: orders.length === limit ? orders.at(-1).createdAt : null });
+  return jsonResponse({
+    orders,
+    nextCursor: orders.length === limit ? { before: orders.at(-1).createdAt, beforeId: orders.at(-1).id } : null
+  });
 }
 
 export async function getOperationsOrder(request, env, orderId) {
@@ -229,7 +541,7 @@ export async function getOperationsOrder(request, env, orderId) {
   });
 }
 
-export async function transitionDelivery(request, env, deliveryId) {
+export async function transitionDelivery(request, env, deliveryId, ctx) {
   await requireOperator(request, env);
   validateId(deliveryId, "delivery");
   const input = await readJson(request);
@@ -237,7 +549,10 @@ export async function transitionDelivery(request, env, deliveryId) {
   const now = Date.now();
   const delivery = await env.DB.prepare(`
     SELECT delivery.*, orders.id AS order_id, orders.status AS order_status,
+      orders.recipient_name_cipher, orders.recipient_name_iv, orders.customer_email_cipher, orders.customer_email_iv,
+      orders.pii_key_version AS order_pii_key_version,
       zone.status AS zone_status, zone.effective_at AS zone_effective_at, zone.expires_at AS zone_expires_at,
+      zone.delivery_day,
       location.status AS location_status, location.license_expires_at, location.delivery_permit_expires_at
     FROM deliveries delivery
     JOIN orders ON orders.id = delivery.order_id
@@ -248,11 +563,14 @@ export async function transitionDelivery(request, env, deliveryId) {
     WHERE delivery.id = ?
   `).bind(deliveryId).first();
   if (!delivery) throw httpError(404, "delivery_not_found", "Delivery not found.");
+  if (!["paid_pending_review", "scheduled", "out_for_delivery", "failed_delivery"].includes(delivery.order_status)) {
+    throw httpError(409, "order_not_delivery_eligible", "This order is no longer eligible for delivery. Reconcile its payment state first.");
+  }
 
   let statement;
   if (action === "schedule") {
     if (!["pending", "failed"].includes(delivery.status)) throw invalidTransition();
-    const employeeRef = validateEmployeeRef(input.employeeRef);
+    const employeeRef = validateEmployeeRef(input.employeeRef, env);
     const scheduledAt = parseTimestamp(input.scheduledAt);
     if (scheduledAt < now + 15 * 60 * 1000 || scheduledAt > now + OPERATING_HORIZON_MS) {
       throw httpError(409, "schedule_outside_operating_window", "Choose a time inside the active 14-day operating window.");
@@ -264,15 +582,20 @@ export async function transitionDelivery(request, env, deliveryId) {
         id_type_checked = NULL, recipient_age_checked_at = NULL, address_verified_at = NULL,
         failed_reason = NULL, updated_at = ?
       WHERE id = ? AND status IN ('pending', 'failed')
+        AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status IN ('paid_pending_review', 'failed_delivery'))
     `).bind(employeeRef, scheduledAt, now, deliveryId);
   } else if (action === "start") {
-    assertAssignedEmployee(delivery, input.employeeRef);
+    assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "scheduled") throw invalidTransition();
     await requireDeliveryAuthorization(delivery, env, now);
-    statement = env.DB.prepare("UPDATE deliveries SET status = 'out_for_delivery', updated_at = ? WHERE id = ? AND status = 'scheduled'")
+    statement = env.DB.prepare(`
+      UPDATE deliveries SET status = 'out_for_delivery', updated_at = ?
+      WHERE id = ? AND status = 'scheduled'
+        AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'scheduled')
+    `)
       .bind(now, deliveryId);
   } else if (action === "delivered") {
-    assertAssignedEmployee(delivery, input.employeeRef);
+    assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
     await requireDeliveryAuthorization(delivery, env, now);
     const idType = String(input.idTypeChecked || "");
@@ -284,23 +607,68 @@ export async function transitionDelivery(request, env, deliveryId) {
       SET status = 'delivered', delivered_at = ?, id_type_checked = ?, recipient_age_checked_at = ?,
         address_verified_at = ?, failed_reason = NULL, updated_at = ?
       WHERE id = ? AND status = 'out_for_delivery'
+        AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'out_for_delivery')
     `).bind(now, idType, now, now, now, deliveryId);
   } else if (action === "failed") {
-    assertAssignedEmployee(delivery, input.employeeRef);
+    assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
     const reason = String(input.failureReason || "");
     if (!FAILURE_REASONS.has(reason)) throw httpError(400, "failure_reason_required", "Choose a valid failed-delivery reason.");
     statement = env.DB.prepare(`
       UPDATE deliveries SET status = 'failed', failed_reason = ?, updated_at = ?
       WHERE id = ? AND status = 'out_for_delivery'
+        AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'out_for_delivery')
     `).bind(reason, now, deliveryId);
   } else {
     throw httpError(400, "invalid_delivery_action", "Choose a valid delivery action.");
   }
 
-  const result = await statement.run();
-  if (Number(result.meta?.changes || 0) !== 1) throw httpError(409, "delivery_changed", "The delivery changed. Refresh before trying again.");
-  return jsonResponse({ updated: true, deliveryId, action });
+  const nextStatus = { schedule: "scheduled", start: "out_for_delivery", delivered: "delivered", failed: "failed" }[action];
+  const key = piiKeyForVersion(env, delivery.order_pii_key_version);
+  const currentKeyVersion = Number(env.PII_KEY_VERSION);
+  const currentKey = piiKeyForVersion(env, currentKeyVersion);
+  const [recipientName, email] = await Promise.all([
+    decryptOptional(delivery.recipient_name_cipher, delivery.recipient_name_iv, key, `order:${delivery.order_id}:recipient-name`),
+    decryptOptional(delivery.customer_email_cipher, delivery.customer_email_iv, key, `order:${delivery.order_id}:email`)
+  ]);
+  if (!recipientName || !email) throw httpError(409, "delivery_contact_unavailable", "Customer contact details are unavailable. Reconcile this order before changing its route status.");
+  const outboxId = crypto.randomUUID();
+  const subjectRef = `${delivery.id}:${nextStatus}:${now}`;
+  const scheduledAt = action === "schedule" ? parseTimestamp(input.scheduledAt) : delivery.scheduled_at;
+  const encrypted = await encryptText(JSON.stringify({
+    template: "snooze-delivery-update",
+    email,
+    recipientName,
+    orderReference: publicOrderReference(delivery.order_id),
+    deliveryStatus: nextStatus,
+    scheduledAt: scheduledAt || null,
+    deliveryDay: delivery.delivery_day || null,
+    message: deliveryUpdateMessage(nextStatus, scheduledAt)
+  }), currentKey, `commerce-outbox:${outboxId}`);
+  const results = await env.DB.batch([
+    statement,
+    env.DB.prepare(`
+      INSERT INTO commerce_outbox (
+        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+        status, attempts, next_attempt_at, created_at
+      )
+      SELECT ?, ?, 'delivery_update', ?, ?, ?, 'pending', 0, ?, ?
+      FROM deliveries WHERE id = ? AND status = ? AND updated_at = ?
+      ON CONFLICT(subject_ref, kind) DO NOTHING
+    `).bind(outboxId, subjectRef, encrypted.cipher, encrypted.iv, currentKeyVersion, now, now, deliveryId, nextStatus, now)
+  ]);
+  if (Number(results[0]?.meta?.changes || 0) !== 1) throw httpError(409, "delivery_changed", "The delivery changed. Refresh before trying again.");
+  const stored = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'delivery_update'")
+    .bind(subjectRef).first();
+  if (stored?.id) ctx?.waitUntil(processCommerceOutbox(env, stored.id));
+  return jsonResponse({ updated: true, deliveryId, action, customerNotificationQueued: Boolean(stored?.id) });
+}
+
+function deliveryUpdateMessage(status, scheduledAt) {
+  if (status === "scheduled") return `Your attended delivery is scheduled for ${new Intl.DateTimeFormat("en-US", { timeZone: "America/Denver", dateStyle: "full", timeStyle: "short" }).format(new Date(scheduledAt))} Mountain Time. The verified recipient must be present with government ID.`;
+  if (status === "out_for_delivery") return "Your order is out for attended delivery. The verified recipient must be present with government ID; no unattended handoff is permitted.";
+  if (status === "delivered") return "Your attended delivery was recorded as complete.";
+  return "The delivery attempt could not be completed. The route team will review the order before another attempt is scheduled.";
 }
 
 async function requireOperator(request, env) {
@@ -320,14 +688,16 @@ function validateId(value, kind) {
   if (!/^[0-9a-f-]{36}$/i.test(String(value || ""))) throw httpError(400, `invalid_${kind}_id`, `Invalid ${kind} reference.`);
 }
 
-function validateEmployeeRef(value) {
+function validateEmployeeRef(value, env) {
   const ref = String(value || "").trim();
   if (!/^[A-Za-z0-9._:-]{2,80}$/.test(ref)) throw httpError(400, "employee_required", "Enter a valid employee reference.");
+  const eligible = new Set(String(env.DELIVERY_EMPLOYEE_REFS || "").split(",").map((item) => item.trim()).filter(Boolean));
+  if (!eligible.has(ref)) throw httpError(403, "employee_ineligible", "That employee is not on the active delivery roster.");
   return ref;
 }
 
-function assertAssignedEmployee(delivery, value) {
-  const ref = validateEmployeeRef(value);
+function assertAssignedEmployee(delivery, value, env) {
+  const ref = validateEmployeeRef(value, env);
   if (ref !== delivery.assigned_employee_ref) throw httpError(403, "employee_mismatch", "The assigned employee reference does not match.");
 }
 

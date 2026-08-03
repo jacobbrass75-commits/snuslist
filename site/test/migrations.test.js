@@ -15,14 +15,24 @@ test("trigger migration chunks have one unambiguous terminator for hosted D1", (
   }
 });
 
+test("table rebuild migrations use D1-supported deferred foreign keys", () => {
+  const directory = join(import.meta.dirname, "..", "drizzle");
+  const migrations = readdirSync(directory).filter((name) => /^\d{4}_.+\.sql$/.test(name));
+  for (const migration of migrations) {
+    const sql = readFileSync(join(directory, migration), "utf8");
+    assert.doesNotMatch(sql, /PRAGMA\s+foreign_keys\s*=/i, `${migration} attempts to change D1's enforced foreign_keys setting`);
+  }
+});
+
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 12);
+  assert.equal(migrations.length, 17);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 29);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 30);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   database.close();
 });
 
@@ -77,7 +87,8 @@ test("subscription migration preserves a historical order, item, and delivery wi
 
   assert.deepEqual(applyD1Migrations(database, { after: "0007_sharp_post.sql" }), [
     "0008_glossy_electro.sql", "0009_uneven_grandmaster.sql", "0010_checkout_attempt_invariants.sql",
-    "0011_brainy_madame_hydra.sql"
+    "0011_brainy_madame_hydra.sql", "0012_conscious_mandroid.sql", "0013_worried_strong_guy.sql",
+    "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT checkout_id, subscription_id, provider_invoice_ref, status, total_amount FROM orders WHERE id = 'order_history'
@@ -94,6 +105,13 @@ test("subscription migration preserves a historical order, item, and delivery wi
     WHERE id = 'delivery_record_history'
   `);
   assert.equal(database.prepare("SELECT status FROM orders WHERE id = 'order_history'").get().status, "scheduled");
+  database.exec(`
+    UPDATE deliveries SET status = 'out_for_delivery', updated_at = 4 WHERE id = 'delivery_record_history';
+    UPDATE orders SET status = 'refunded', refunded_amount = total_amount, updated_at = 5 WHERE id = 'order_history';
+    UPDATE deliveries SET status = 'cancelled', updated_at = 6 WHERE id = 'delivery_record_history';
+  `);
+  assert.equal(database.prepare("SELECT status FROM orders WHERE id = 'order_history'").get().status, "refunded");
+  assert.equal(database.prepare("SELECT status FROM deliveries WHERE id = 'delivery_record_history'").get().status, "cancelled");
   database.close();
 });
 
@@ -269,6 +287,13 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
       'authority_ref', 1, 9999999999999, 'distributor_sku', 'txcd_123', 1, 1
     );
     INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'one_time', 'price_123ABC', 1000, 'usd', NULL, 1, 1, 1);
+    INSERT INTO compliance_controls VALUES ('processor_approval', 1, 'CO', 'evidence_processor', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('state_retail_license', 1, 'CO', 'evidence_license', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('delivery_permit', 1, 'CO', 'evidence_delivery', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('exact_sku_catalog', 1, 'CO', 'evidence_catalog', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('tax_configuration', 1, 'CO', 'evidence_tax', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('age_verification', 1, 'CO', 'evidence_age', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('service_zone', 1, 'CO', 'evidence_zone', 1, 9999999999999, 1, 1);
     INSERT INTO checkout_flows VALUES ('11111111-1111-4111-8111-111111111111', 'cookie_hash_1', 'active', 1, 1, 9999999999999);
     INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, verified_at, expires_at)
       VALUES ('age_1', '11111111-1111-4111-8111-111111111111', 'age', 'age-provider', 'age_ref_1', 'verified', 1, 9999999999999);

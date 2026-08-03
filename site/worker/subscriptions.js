@@ -73,6 +73,7 @@ export async function fulfillSubscriptionRenewal(event, env) {
   const customerRef = stripeRef(invoice.customer, "cus");
   if (
     invoice.id !== invoiceRef || invoice.status !== "paid" || invoice.paid !== true || invoice.currency !== "usd" ||
+    invoice.automatic_tax?.enabled !== true || invoice.automatic_tax?.status !== "complete" ||
     !subscriptionRef || !customerRef || Boolean(invoice.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true")
   ) throw codedError("subscription_invoice_identity_mismatch");
   if (!["subscription_create", "subscription_cycle"].includes(billingReason)) {
@@ -126,7 +127,7 @@ export async function fulfillSubscriptionRenewal(event, env) {
       await markPaymentEventProcessed(event.id, env);
       return [];
     }
-    return markRenewalPaidException(subscription, invoiceRef, event.id, error?.code || error?.message || "renewal_failed", env);
+    return markRenewalPaidException(subscription, invoice, event.id, error?.code || error?.message || "renewal_failed", env);
   }
 }
 
@@ -153,10 +154,11 @@ export async function recordSubscriptionPaymentFailure(event, env) {
     WHERE payment_provider = 'stripe' AND provider_subscription_ref = ? AND provider_customer_ref = ?
   `).bind(providerState.status, providerState.nextChargeAt, providerState.cancelAt, now, subscriptionRef, customerRef).run();
   const found = Number(result.meta?.changes || 0) === 1;
+  if (!found) throw httpError(503, "subscription_not_materialized", "The subscription is not ready for this payment event yet.");
   const outcome = providerState.status === "past_due" ? "invoice_payment_failed" : `invoice_failure_reconciled_${providerState.status}`;
   await env.DB.batch([
     env.DB.prepare("UPDATE payment_events SET status = ?, processed_at = ?, error_code = ? WHERE provider = 'stripe' AND event_id = ?")
-      .bind(found ? "processed" : "ignored", now, found ? outcome : "subscription_not_found", event.id),
+      .bind("processed", now, outcome, event.id),
     env.DB.prepare(`
       INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
       VALUES (?, 'payment:webhook', 'subscription.payment_failure_reconciled', 'subscription', ?, ?, ?)
@@ -177,9 +179,12 @@ export async function updateSubscriptionFromWebhook(event, env) {
     UPDATE subscriptions SET status = ?, next_charge_at = ?, cancel_at = ?, updated_at = ?
     WHERE payment_provider = 'stripe' AND provider_subscription_ref = ? AND provider_customer_ref = ?
   `).bind(providerState.status, providerState.nextChargeAt, providerState.cancelAt, now, subscriptionRef, customerRef).run();
+  if (Number(result.meta?.changes || 0) !== 1) {
+    throw httpError(503, "subscription_not_materialized", "The subscription is not ready for this lifecycle event yet.");
+  }
   await env.DB.batch([
     env.DB.prepare("UPDATE payment_events SET status = ?, processed_at = ?, error_code = ? WHERE provider = 'stripe' AND event_id = ?")
-      .bind(Number(result.meta?.changes || 0) === 1 ? "processed" : "ignored", now, Number(result.meta?.changes || 0) === 1 ? null : "subscription_not_found", event.id),
+      .bind("processed", now, null, event.id),
     env.DB.prepare(`
       INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
       VALUES (?, 'payment:webhook', ?, 'subscription', ?, ?, ?)
@@ -206,7 +211,8 @@ async function loadRenewalPlan(subscription, invoice, providerState, env) {
         AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
     `).bind(subscription.delivery_zone_id, subscription.source_retail_location_id, now, validThrough, validThrough, validThrough).first(),
     env.DB.prepare(`
-      SELECT item.*, sku.authority_review_expires_at, price.unit_amount AS current_unit_amount, price.price_ref AS current_price_ref
+      SELECT item.*, sku.authority_review_expires_at, sku.marketing_authority_ref, sku.distributor_sku,
+        price.unit_amount AS current_unit_amount, price.price_ref AS current_price_ref
       FROM subscription_items item
       JOIN catalog_skus sku ON sku.sku = item.sku AND sku.active = 1
       JOIN catalog_prices price ON price.sku = item.sku AND price.provider = 'stripe' AND price.mode = 'subscription' AND price.active = 1
@@ -220,14 +226,16 @@ async function loadRenewalPlan(subscription, invoice, providerState, env) {
   for (const item of items.results || []) {
     if (
       Number(item.authority_review_expires_at) <= validThrough || item.current_price_ref !== item.price_ref ||
-      Number(item.current_unit_amount) !== Number(item.unit_amount)
+      Number(item.current_unit_amount) !== Number(item.unit_amount) ||
+      !String(item.marketing_authority_ref || "").trim() || !String(item.distributor_sku || "").trim()
     ) throw codedError("subscription_catalog_changed");
   }
   validateInvoiceLines(invoice, items.results, zone);
   const allocations = [];
   for (const item of items.results) {
     const lots = await env.DB.prepare(`
-      SELECT id, quantity_available FROM inventory_lots WHERE sku = ? AND quantity_available > 0
+      SELECT id, quantity_available, supplier_invoice_ref, lot_code FROM inventory_lots WHERE sku = ? AND quantity_available > 0
+        AND length(trim(supplier_invoice_ref)) > 0 AND length(trim(lot_code)) > 0
         AND (expires_at IS NULL OR expires_at > ?)
       ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END, expires_at, received_at, id
     `).bind(item.sku, validThrough).all();
@@ -293,9 +301,11 @@ async function createRenewalOrder(subscription, renewal, invoice, event, env) {
   const nextChargeAt = renewal.providerState.nextChargeAt;
   const statements = [
     env.DB.prepare(`
-      INSERT INTO subscription_renewal_claims (provider_invoice_ref, subscription_id, event_id, status, claimed_at)
-      VALUES (?, ?, ?, 'processing', ?)
-    `).bind(invoiceRef, subscription.id, event.id, now),
+      INSERT INTO subscription_renewal_claims (
+        provider_invoice_ref, subscription_id, event_id, provider_payment_ref, amount_total, currency,
+        refunded_amount, financial_status, status, claimed_at
+      ) VALUES (?, ?, ?, ?, ?, 'usd', 0, 'paid', 'processing', ?)
+    `).bind(invoiceRef, subscription.id, event.id, paymentRef, renewal.totalAmount, now),
     env.DB.prepare(`
       INSERT INTO orders (
         id, checkout_id, subscription_id, payment_provider, provider_payment_ref, provider_invoice_ref,
@@ -348,9 +358,15 @@ async function createRenewalOrder(subscription, renewal, invoice, event, env) {
   return [confirmationId, operatorId];
 }
 
-async function markRenewalPaidException(subscription, invoiceRef, eventId, value, env) {
+async function markRenewalPaidException(subscription, invoice, eventId, value, env) {
   const now = Date.now();
   const code = boundedCode(value);
+  const invoiceRef = String(invoice.id || "");
+  const paymentRef = stripeRef(invoice.payment_intent, "pi");
+  const amountTotal = Number(invoice.total);
+  if (!paymentRef || invoice.currency !== "usd" || !Number.isSafeInteger(amountTotal) || amountTotal < 0) {
+    throw codedError("renewal_exception_payment_identity_missing");
+  }
   const pausedSubscription = await paymentAdapter(env).pauseSubscriptionCollection({
     subscriptionRef: subscription.provider_subscription_ref,
     idempotencyKey: `renewal-paid-exception:${invoiceRef}`
@@ -370,10 +386,12 @@ async function markRenewalPaidException(subscription, invoiceRef, eventId, value
   }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
   await env.DB.batch([
     env.DB.prepare(`
-      INSERT INTO subscription_renewal_claims (provider_invoice_ref, subscription_id, event_id, status, error_code, claimed_at, processed_at)
-      VALUES (?, ?, ?, 'paid_exception', ?, ?, ?)
+      INSERT INTO subscription_renewal_claims (
+        provider_invoice_ref, subscription_id, event_id, provider_payment_ref, amount_total, currency,
+        refunded_amount, financial_status, status, error_code, claimed_at, processed_at
+      ) VALUES (?, ?, ?, ?, ?, 'usd', 0, 'paid', 'paid_exception', ?, ?, ?)
       ON CONFLICT(provider_invoice_ref) DO NOTHING
-    `).bind(invoiceRef, subscription.id, eventId, code, now, now),
+    `).bind(invoiceRef, subscription.id, eventId, paymentRef, amountTotal, code, now, now),
     env.DB.prepare("UPDATE subscriptions SET status = 'paused', next_charge_at = NULL, updated_at = ? WHERE id = ?")
       .bind(now, subscription.id),
     env.DB.prepare("UPDATE payment_events SET status = 'processed', processed_at = ?, error_code = ? WHERE provider = 'stripe' AND event_id = ?")

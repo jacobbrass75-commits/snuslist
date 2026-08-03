@@ -114,11 +114,19 @@ function renderSubscription(subscription) {
 }
 
 function readAndRemoveManageToken() {
+  const storageKey = "snooze-subscription-manage-token";
   const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const query = new URLSearchParams(window.location.search);
-  const value = fragment.get("token") || query.get("token") || "";
+  const supplied = fragment.get("token") || query.get("token") || "";
   window.history.replaceState({}, document.title, window.location.pathname);
-  return /^[A-Za-z0-9_-]{40,100}$/.test(value) ? value : "";
+  if (/^[A-Za-z0-9_-]{40,100}$/.test(supplied)) {
+    sessionStorage.setItem(storageKey, supplied);
+    return supplied;
+  }
+  const stored = sessionStorage.getItem(storageKey) || "";
+  if (/^[A-Za-z0-9_-]{40,100}$/.test(stored)) return stored;
+  sessionStorage.removeItem(storageKey);
+  return "";
 }
 
 function setLoading(isLoading) {

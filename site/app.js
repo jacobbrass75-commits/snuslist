@@ -98,7 +98,10 @@ const state = {
     busy: false,
     flowReady: false,
     deliveryVerified: false,
+    addressConfirmed: false,
+    normalizedAddress: null,
     ageVerified: false,
+    ageStatus: null,
     route: null
   }
 };
@@ -403,6 +406,8 @@ function setupCart() {
   checkoutForm.addEventListener("input", () => {
     if (state.checkout.deliveryVerified) {
       state.checkout.deliveryVerified = false;
+      state.checkout.addressConfirmed = false;
+      state.checkout.normalizedAddress = null;
       state.checkout.route = null;
       renderCart();
     }
@@ -438,14 +443,13 @@ function setupCart() {
       : "Review and accept the monthly renewal authorization to continue.";
     renderCart();
   });
-  document.getElementById("checkout-button").addEventListener("click", handleCheckout);
 }
 
 function changeQuantity(sku, delta) {
   const product = state.products.find((item) => item.sku === sku);
-  if (!product) return;
   const current = state.cart.get(sku) || 0;
-  const next = Math.max(0, Math.min(product.maxQuantity || 12, current + delta));
+  if (!product && delta >= 0) return;
+  const next = Math.max(0, Math.min(product?.maxQuantity || 12, current + delta));
   if (next) state.cart.set(sku, next);
   else state.cart.delete(sku);
   persistCart();
@@ -476,6 +480,15 @@ function renderCart() {
 
   lines.innerHTML = entries.length ? entries.map(([sku, quantity]) => {
     const product = state.products.find((item) => item.sku === sku);
+    if (!product) {
+      return `<div class="route-line-item route-line-item--unavailable">
+        <strong>${escapeHtml(sku)}</strong>
+        <span>Catalog details are temporarily unavailable. Your saved quantity is ${quantity}.</span>
+        <div class="quantity-stepper" role="group" aria-label="Quantity for unavailable item ${escapeAttribute(sku)}">
+          <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-${quantity}" aria-label="Remove unavailable item ${escapeAttribute(sku)}">Remove</button>
+        </div>
+      </div>`;
+    }
     const price = monthlyMode ? product.subscription : product;
     const cadence = monthlyMode ? ` every ${Number(product.subscription.cadenceDays)} days` : "";
     return `<div class="route-line-item">
@@ -527,14 +540,18 @@ function renderCart() {
   const checkoutButton = document.getElementById("checkout-button");
   checkoutButton.disabled = count === 0 || !state.commerceAvailable || state.checkout.busy || (monthlyMode && !state.purchase.recurringConsent);
   checkoutButton.textContent = checkoutButtonLabel();
-  document.querySelectorAll("#checkout-details-form input").forEach((input) => {
-    input.disabled = state.checkout.busy;
-  });
+  document.getElementById("checkout-details-form").setAttribute("aria-busy", String(state.checkout.busy));
   const route = document.getElementById("checkout-route");
   route.classList.toggle("is-verified", state.checkout.deliveryVerified);
   route.textContent = state.checkout.route
     ? `${state.checkout.route.locality || "Colorado route"} \u00b7 ${state.checkout.route.deliveryDay || "Route scheduling follows"} \u00b7 ${formatMoney(state.checkout.route.deliveryFeeAmount, state.checkout.route.currency)} delivery${state.checkout.route.orderCutoff ? ` \u00b7 Order cutoff ${state.checkout.route.orderCutoff}` : ""}`
     : "Delivery fee and route are confirmed after address verification.";
+  const addressReview = document.getElementById("checkout-address-review");
+  const normalizedAddress = state.checkout.normalizedAddress;
+  addressReview.hidden = !state.checkout.deliveryVerified || !normalizedAddress || state.checkout.addressConfirmed;
+  addressReview.textContent = normalizedAddress
+    ? `Confirm the verified delivery address: ${[normalizedAddress.line1, normalizedAddress.line2, normalizedAddress.city, normalizedAddress.state, normalizedAddress.postalCode].filter(Boolean).join(", ")}.`
+    : "";
   renderCheckoutProgress();
   document.querySelectorAll("[data-route-badge]").forEach((badge) => {
     badge.textContent = count;
@@ -589,14 +606,31 @@ async function handleCheckout() {
         })
       });
       state.checkout.deliveryVerified = grant.verified === true;
+      state.checkout.addressConfirmed = false;
+      state.checkout.normalizedAddress = grant.normalizedAddress || null;
       state.checkout.route = grant.route || null;
-      note.textContent = "Address verified. Continue through the secure 21+ verification provider.";
+      note.textContent = "Review the verified delivery address, then confirm it to continue.";
+      state.checkout.busy = false;
+      renderCart();
+      return;
+    }
+
+    if (!state.checkout.addressConfirmed) {
+      state.checkout.addressConfirmed = true;
+      note.textContent = "Address confirmed. Opening secure 21+ verification.";
       renderCart();
     }
 
     if (!state.checkout.ageVerified) {
+      if (state.checkout.ageStatus === "pending") {
+        note.textContent = "Identity verification is still processing. Check again in a moment; no payment has started.";
+        state.checkout.busy = false;
+        renderCart();
+        return;
+      }
       const age = await apiFetch("/checkout/age-grants", { method: "POST", body: "{}" });
       if (!age.url) throw userError("Identity verification could not be opened.");
+      state.checkout.ageStatus = "pending";
       persistPurchaseChoiceForReturn();
       sessionStorage.setItem("snooze-checkout-return", "pending");
       window.location.assign(age.url);
@@ -616,7 +650,9 @@ async function hydrateExistingFlow() {
     const status = await apiFetch("/checkout/status", { method: "GET" });
     state.checkout.flowReady = true;
     state.checkout.deliveryVerified = status.delivery?.status === "verified";
+    state.checkout.normalizedAddress = status.delivery?.normalizedAddress || state.checkout.normalizedAddress;
     state.checkout.ageVerified = status.age?.status === "verified";
+    state.checkout.ageStatus = status.age?.status || null;
     state.checkout.route = status.delivery?.route || state.checkout.route;
     return status;
   } catch (error) {
@@ -688,7 +724,7 @@ async function resumeCheckoutFromReturn() {
     if (status?.age?.status !== "verified" || status?.delivery?.status !== "verified") {
       throw userError(status?.age?.status === "failed"
         ? "Age verification did not pass. No payment was started."
-        : "Verification is still processing. Wait a moment, then continue checkout.");
+        : "Verification is still processing. Use Check verification status in a moment; your current verification remains active.");
     }
     const items = [...state.cart.entries()].map(([sku, quantity]) => ({ sku, quantity }));
     if (!items.length) throw userError("Your cart is empty. Add the verified items again.");
@@ -713,6 +749,8 @@ function renderCheckoutProgress() {
     const status = steps[element.dataset.checkoutStep];
     element.classList.toggle("is-active", status === "active");
     element.classList.toggle("is-complete", status === "complete");
+    element.toggleAttribute("aria-current", status === "active");
+    element.setAttribute("aria-label", `${element.textContent.trim()}, ${status}`);
   });
 }
 
@@ -721,6 +759,8 @@ function checkoutButtonLabel() {
   if (state.checkout.busy) return "Checking securely...";
   if (state.purchase.mode === "subscription" && !state.purchase.recurringConsent) return "Accept monthly terms to continue";
   if (state.checkout.ageVerified) return state.purchase.mode === "subscription" ? "Continue to monthly payment" : "Continue to secure payment";
+  if (state.checkout.ageStatus === "pending") return "Check verification status";
+  if (state.checkout.deliveryVerified && !state.checkout.addressConfirmed) return "Confirm address & verify 21+";
   if (state.checkout.deliveryVerified) return "Continue to 21+ verification";
   return "Verify address & continue";
 }
@@ -828,7 +868,10 @@ function persistCart() {
 function resetCheckoutState({ preservePurchase = false } = {}) {
   state.checkout.flowReady = false;
   state.checkout.deliveryVerified = false;
+  state.checkout.addressConfirmed = false;
+  state.checkout.normalizedAddress = null;
   state.checkout.ageVerified = false;
+  state.checkout.ageStatus = null;
   state.checkout.route = null;
   sessionStorage.removeItem("snooze-checkout-key");
   if (!preservePurchase) {

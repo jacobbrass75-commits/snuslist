@@ -26,7 +26,7 @@ The build writes a Cloudflare/Sites-compatible package to `dist/`, with browser 
 - `worker/commerce.js`: flow-bound delivery and 21+ grants, atomic inventory reservations, payment events, idempotent one-time/subscription fulfillment, and private order status.
 - `worker/offers.js`: separately gated, server-owned automatic BOGO configuration and checkout snapshots.
 - `worker/subscriptions.js`, `subscription.html`, `subscription.js`: recurring-invoice fulfillment and token-protected Stripe billing management.
-- `worker/operations.js`, `ops.html`, `ops.js`: authenticated route desk, minimum-necessary PII decryption, scheduling, employee assignment, handoff checks, and delivery audit transitions.
+- `worker/operations.js`, `ops.html`, `ops.js`: authenticated route desk, one-send-per-campaign Snooze List drops, minimum-necessary PII decryption, scheduling, employee assignment, handoff checks, and delivery audit transitions.
 - `worker/notifications.js`: encrypted customer confirmations and operator alerts with durable retry and key-version-aware decryption.
 - `worker/payments/stripe.js`: provider-isolated Stripe Customer and hosted Checkout Session integration using server-owned Price IDs.
 - `worker/lib.js`: validation, security headers, encryption, hashing, and request limits.
@@ -40,6 +40,7 @@ The build writes a Cloudflare/Sites-compatible package to `dist/`, with browser 
 The Worker expects a D1 binding named `DB`. Waitlist activation also requires:
 
 - `PUBLIC_ORIGIN`
+- `WORKERS_PAID_PLAN_CONFIRMED=true` (required because the maintenance/recovery path can exceed D1's 50-query Free limit)
 - `WAITLIST_ENABLED=true` (runtime switch; the database switch must also be open)
 - `PII_ENCRYPTION_KEY` (base64-encoded 32-byte key)
 - `PII_KEY_VERSION`
@@ -53,8 +54,9 @@ The Worker expects a D1 binding named `DB`. Waitlist activation also requires:
 - `MAINTENANCE_TOKEN` (high-entropy bearer token for the scheduled-job fallback)
 - `OPS_API_TOKEN` (separate high-entropy credential for the route desk)
 - `OPERATIONS_EMAIL` (monitored address for new-order and paid-exception alerts)
+- `DELIVERY_EMPLOYEE_REFS` (comma-separated active internal driver references; scheduling rejects every other value)
 
-The email endpoint receives server-to-server JSON for waitlist confirmation, paid-order confirmation, new-order alerts, and paid-exception alerts. The Worker keeps encrypted D1 outboxes and retries failures; the provider must still queue accepted mail durably.
+The email endpoint receives server-to-server JSON for waitlist confirmation, authenticated private-drop campaigns, paid-order confirmation, delivery updates, new-order alerts, and paid-exception alerts. Requests have bounded deadlines and an outbox-based `Idempotency-Key`. A campaign is limited to 100 active confirmed members, stores a unique campaign/member claim, carries each member's unsubscribe link, and cannot be resent by reusing its campaign reference. The Worker keeps encrypted D1 outboxes, prioritizes payment exceptions, and retries failures; the provider must still escape all supplied template data, queue accepted mail durably, and honor that key.
 
 Commerce remains unavailable unless `LIVE_CHECKOUT_ENABLED=true`, all payment, webhook, address, identity, encryption, location, and maintenance settings are present, policies are final, the source retail location and permits remain active through checkout, and every required control is approved and unexpired. Client configuration cannot override those controls.
 
@@ -62,11 +64,11 @@ Promotions and monthly plans have independent kill switches and approval records
 
 Monthly plans additionally require `SUBSCRIPTIONS_ENABLED=true`, an unexpired `subscription_approval` control, final subscription terms, fixed recurring Stripe Price IDs for every eligible SKU and delivery zone, and `STRIPE_BILLING_PORTAL_CONFIGURATION_ID`. The customer must explicitly choose monthly renewal and consent to recurring charges. BOGO does not stack with a monthly plan. Paid renewal invoices are retrieved from Stripe, matched to the stored price manifest, and rechecked against licensing, route, catalog, and inventory controls before an order is released to the route desk. A paid renewal that cannot be fulfilled is quarantined as a paid exception and alerts the operator.
 
-The checkout API creates an HttpOnly host cookie, accepts only a provider-normalized Colorado address, requires a short-lived signed 21+ grant, reserves verified inventory atomically, and sends fixed Stripe Price IDs to hosted Checkout. The success page reads a flow-bound server order status; URL parameters never prove payment. Signed raw-body Stripe webhooks retrieve the session or invoice from Stripe and claim fulfillment exactly once. The separate `/ops.html` route desk never persists its credential, decrypts recipient data only after authorization, and records constrained delivery transitions in database triggers.
+The checkout API creates an HttpOnly host cookie, displays the provider-normalized Colorado address for explicit customer confirmation, requires a short-lived signed 21+ grant, reserves verified inventory atomically, and sends fixed Stripe Price IDs to hosted Checkout. The success page reads a flow-bound server order status; URL parameters never prove payment. Signed raw-body Stripe webhooks retrieve the session or invoice from Stripe and claim fulfillment exactly once. The separate `/ops.html` route desk never persists its credential, queues one-time campaigns only for active confirmed members, decrypts recipient data only after authorization, validates assignments against `DELIVERY_EMPLOYEE_REFS`, and records constrained delivery transitions in database triggers.
 
-PII rows retain a key version. During a rotation, install the new `PII_ENCRYPTION_KEY` and increment `PII_KEY_VERSION`, while retaining old keys as `PII_ENCRYPTION_KEY_V1`, `PII_ENCRYPTION_KEY_V2`, and so on until every associated record has passed its retention window or been re-encrypted.
+PII and waitlist lookup rows retain a key version. During a rotation, install the new `PII_ENCRYPTION_KEY` and `PII_LOOKUP_HMAC_KEY`, increment `PII_KEY_VERSION`, and retain old keys as `PII_ENCRYPTION_KEY_V1` / `PII_LOOKUP_HMAC_KEY_V1`, `..._V2`, and so on until every associated record has passed its retention window or been re-encrypted. Waitlist joins search every retained lookup-key version and atomically migrate a matching member to the current digest instead of creating a duplicate. New and re-consented waitlist records bind each encrypted field to its member and purpose with AES-GCM additional authenticated data; pre-upgrade rows remain campaign-ineligible until re-consent re-encrypts them.
 
-Configure a platform schedule for the Worker's `scheduled` handler or call `POST /api/v1/internal/maintenance` with `Authorization: Bearer $MAINTENANCE_TOKEN`. This expires stale flows and reservations, clears unused address grants, restores eligible stock, retries both encrypted email outboxes, applies outbox retention, and prunes rate-limit buckets.
+Configure a one-minute platform schedule for the Worker's `scheduled` handler or call `POST /api/v1/internal/maintenance` with `Authorization: Bearer $MAINTENANCE_TOKEN`. A singleton lease prevents overlapping runs, and checkout/list readiness require a recent successful heartbeat. Maintenance uses bounded mail batches to remain within Worker/D1 subrequest limits, reconciles provider sessions before releasing inventory, expires abandoned local attempts, clears unused address grants, retries both encrypted email outboxes, redacts terminal order/subscription PII at retention, applies short outbox retention, and prunes rate-limit buckets.
 
 ## Schema changes
 
@@ -82,3 +84,5 @@ npm run verify
 ## Launch status
 
 The staging UI uses `noindex`, shows no fictional inventory, accepts no payment, and collects no street address or ID on the waitlist. The current database migration also closes the list during the upgrade. Before a public launch, complete the evidence and operator inputs in [docs/launch-runbook.md](./docs/launch-runbook.md), replace draft policy details, configure provider adapters and operational scheduling, run end-to-end sandbox tests, and obtain written legal and payment-provider approval.
+
+Local retention redacts D1 records only. Stripe Customer records contain the verified contact and delivery address and require a separately approved provider-side retention/deletion procedure, including cleanup of customers left by an interrupted Checkout Session. `SUBSCRIPTIONS_ENABLED` prevents new monthly checkouts; it does not stop an existing Stripe subscription, so an emergency recurring-billing stop must also be performed and verified in Stripe.

@@ -40,6 +40,23 @@
         <section class="ops-readiness" aria-labelledby="ops-readiness-title">
           <div class="ops-panel-heading"><div><p class="kicker">Owner preflight</p><h2 id="ops-readiness-title">Launch readiness</h2></div><strong id="ops-readiness-summary">Checking…</strong></div>
           <div class="ops-readiness__grid" id="ops-readiness-checks" aria-live="polite"></div>
+          <div class="ops-notification-failures" id="ops-notification-failures" aria-live="polite"></div>
+          <p class="ops-inline-status" id="ops-notification-status" role="status" aria-live="polite"></p>
+        </section>
+        <section class="ops-campaign" aria-labelledby="ops-campaign-title">
+          <div class="ops-panel-heading"><div><p class="kicker">Snooze List</p><h2 id="ops-campaign-title">Queue a private drop</h2></div><span>Confirmed members only · max 100</span></div>
+          <form id="ops-campaign-form">
+            <div class="ops-campaign__fields">
+              <label class="field"><span>Campaign reference</span><input name="campaignId" minlength="8" maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{7,79}" required /></label>
+              <label class="field"><span>Same-site drop path</span><input name="launchPath" value="/#shop" maxlength="300" required /></label>
+              <label class="field"><span>Update preference</span><select name="cadence" required><option value="drops">Verified drop alerts</option><option value="monthly">Monthly availability summary</option></select></label>
+              <label class="field"><span>Flavor audience</span><select name="lane" required><option value="all">All flavor interests</option><option value="mint">Mint</option><option value="citrus">Citrus</option><option value="botanical">Botanical</option><option value="coffee">Coffee</option></select></label>
+            </div>
+            <label class="field"><span>Email title</span><input name="title" value="The next Snooze Supply drop is live" minlength="4" maxlength="80" required /></label>
+            <label class="field"><span>Drop note</span><textarea name="message" rows="4" minlength="10" maxlength="500" placeholder="What landed, who it is for, and when the drop closes." required></textarea></label>
+            <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I reviewed this copy and intend to email every eligible confirmed member once.</span></label>
+            <div class="ops-campaign__submit"><button class="button button--ghost" id="ops-campaign-preview" type="button">Preview audience</button><button class="button button--cream" type="submit">Queue confirmed-member drop</button><p id="ops-campaign-status" role="status" aria-live="polite"></p></div>
+          </form>
         </section>
         <div class="ops-metrics" id="ops-metrics" aria-label="Current route metrics"></div>
         <div class="ops-workspace">

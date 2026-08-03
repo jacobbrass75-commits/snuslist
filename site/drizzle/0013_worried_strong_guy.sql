@@ -1,0 +1,1 @@
+ALTER TABLE `maintenance_state` ADD `last_success_at` integer;

@@ -1,5 +1,95 @@
 import { decryptText, piiKeyForVersion } from "./lib.js";
 
+export async function processWaitlistOutbox(env, outboxId) {
+  const now = Date.now();
+  const row = await env.DB.prepare(`
+    UPDATE waitlist_outbox
+    SET status = 'sending', attempts = attempts + 1
+    WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < 12
+      AND EXISTS (
+        SELECT 1 FROM waitlist_members member
+        WHERE member.id = waitlist_outbox.member_id
+          AND ((waitlist_outbox.kind = 'confirmation' AND member.status = 'pending')
+            OR (waitlist_outbox.kind = 'drop_invite' AND member.status = 'active'))
+      )
+    RETURNING id, member_id, kind, campaign_id, payload_cipher, payload_iv, pii_key_version, attempts
+  `).bind(outboxId, now).first();
+  if (!row) {
+    await env.DB.prepare(`
+      DELETE FROM waitlist_outbox
+      WHERE id = ? AND status = 'pending'
+        AND NOT EXISTS (
+          SELECT 1 FROM waitlist_members member
+          WHERE member.id = waitlist_outbox.member_id
+            AND ((waitlist_outbox.kind = 'confirmation' AND member.status = 'pending')
+              OR (waitlist_outbox.kind = 'drop_invite' AND member.status = 'active'))
+        )
+    `).bind(outboxId).run();
+    return;
+  }
+  try {
+    const payload = JSON.parse(await decryptText(
+      row.payload_cipher,
+      row.payload_iv,
+      piiKeyForVersion(env, row.pii_key_version),
+      row.kind === "drop_invite" ? `waitlist-campaign:${row.campaign_id}` : `waitlist-outbox:${row.id}`
+    ));
+    const eligible = await env.DB.prepare(`
+      SELECT email_cipher, email_iv, first_name_cipher, first_name_iv,
+        unsubscribe_token_cipher, unsubscribe_token_iv, pii_key_version, pii_aad_version
+      FROM waitlist_members
+      WHERE id = ? AND (
+        (? = 'confirmation' AND status = 'pending')
+        OR (? = 'drop_invite' AND status = 'active' AND pii_aad_version = 1 AND cadence = ?
+          AND consent_version = (SELECT marketing_consent_version FROM site_settings WHERE id = 1)
+          AND (? = 'all' OR EXISTS (SELECT 1 FROM json_each(waitlist_members.lanes_json) WHERE value = ?)))
+      )
+    `).bind(row.member_id, row.kind, row.kind, payload.cadence || "", payload.lane || "", payload.lane || "").first();
+    if (!eligible) {
+      await env.DB.prepare("DELETE FROM waitlist_outbox WHERE id = ? AND status = 'sending'").bind(row.id).run();
+      return;
+    }
+    let message = payload;
+    if (row.kind === "drop_invite") {
+      const memberKey = piiKeyForVersion(env, eligible.pii_key_version);
+      const memberAad = `waitlist-member:${row.member_id}`;
+      const [email, firstName, unsubscribeToken] = await Promise.all([
+        decryptText(eligible.email_cipher, eligible.email_iv, memberKey, `${memberAad}:email`),
+        decryptOptional(eligible.first_name_cipher, eligible.first_name_iv, memberKey, `${memberAad}:first-name`),
+        decryptText(eligible.unsubscribe_token_cipher, eligible.unsubscribe_token_iv, memberKey, `${memberAad}:unsubscribe-token`)
+      ]);
+      const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
+      message = {
+        ...payload,
+        email,
+        firstName,
+        unsubscribeUrl: `${publicOrigin}/api/v1/waitlist/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`
+      };
+    }
+    const response = await fetch(env.EMAIL_PROVIDER_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.EMAIL_PROVIDER_TOKEN}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": row.id
+      },
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ template: "snooze-waitlist-confirmation", ...message })
+    });
+    if (!response.ok) throw codedError(`email_http_${response.status}`);
+    await env.DB.prepare("UPDATE waitlist_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
+      .bind(Date.now(), row.id).run();
+  } catch (error) {
+    const terminal = Number(row.attempts) >= 12;
+    const delay = Math.min(24 * 60 * 60 * 1000, 60 * 1000 * (2 ** Math.max(0, Number(row.attempts) - 1)));
+    await env.DB.prepare(`
+      UPDATE waitlist_outbox SET status = ?, next_attempt_at = ?, last_error_code = ?
+      WHERE id = ? AND status = 'sending'
+    `).bind(terminal ? "failed" : "pending", Date.now() + delay, boundedCode(error?.code || error?.message), row.id).run();
+    console.error("waitlist_email_failed", boundedCode(error?.code || error?.message));
+  }
+}
+
 export async function processCommerceOutbox(env, outboxId) {
   const now = Date.now();
   const row = await env.DB.prepare(`
@@ -18,7 +108,12 @@ export async function processCommerceOutbox(env, outboxId) {
     ));
     const response = await fetch(env.EMAIL_PROVIDER_ENDPOINT, {
       method: "POST",
-      headers: { Authorization: `Bearer ${env.EMAIL_PROVIDER_TOKEN}`, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${env.EMAIL_PROVIDER_TOKEN}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": row.id
+      },
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify(payload)
     });
     if (!response.ok) throw codedError(`email_http_${response.status}`);
@@ -39,9 +134,21 @@ export async function processDueCommerceOutbox(env, limit = 25) {
   const due = await env.DB.prepare(`
     SELECT id FROM commerce_outbox
     WHERE status = 'pending' AND next_attempt_at <= ? AND attempts < 12
-    ORDER BY next_attempt_at LIMIT ?
+    ORDER BY CASE kind WHEN 'operator_paid_exception' THEN 0 WHEN 'operator_new_order' THEN 1 ELSE 2 END,
+      next_attempt_at LIMIT ?
   `).bind(Date.now(), limit).all();
-  for (const row of due.results || []) await processCommerceOutbox(env, row.id);
+  await runWithConcurrency(due.results || [], 4, (row) => processCommerceOutbox(env, row.id));
+}
+
+async function runWithConcurrency(rows, limit, task) {
+  let index = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, rows.length) }, async () => {
+    while (index < rows.length) {
+      const row = rows[index];
+      index += 1;
+      await task(row);
+    }
+  }));
 }
 
 function codedError(code) {
@@ -52,4 +159,8 @@ function codedError(code) {
 
 function boundedCode(value) {
   return String(value || "unknown").replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 100);
+}
+
+async function decryptOptional(cipher, iv, key, aad) {
+  return cipher && iv ? decryptText(cipher, iv, key, aad) : null;
 }

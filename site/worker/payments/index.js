@@ -3,6 +3,7 @@ import {
   createStripeSession,
   expireStripeSession,
   pauseStripeSubscriptionCollection,
+  retrieveStripeCharge,
   retrieveStripeInvoice,
   retrieveStripeSession,
   retrieveStripeSubscription
@@ -14,6 +15,7 @@ export function paymentAdapter(env) {
     provider: "stripe",
     createSession: (input) => createStripeSession(input, env),
     retrieveSession: (sessionId) => retrieveStripeSession(sessionId, env),
+    retrieveCharge: (chargeId) => retrieveStripeCharge(chargeId, env),
     retrieveInvoice: (invoiceId) => retrieveStripeInvoice(invoiceId, env),
     retrieveSubscription: (subscriptionId) => retrieveStripeSubscription(subscriptionId, env),
     pauseSubscriptionCollection: (input) => pauseStripeSubscriptionCollection(input, env),

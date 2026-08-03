@@ -32,21 +32,29 @@ function configuredEnv(overrides = {}) {
     DELIVERY_VERIFICATION_PROVIDER_ENDPOINT: "https://address.example.com/verify",
     DELIVERY_VERIFICATION_PROVIDER_SECRET: "secret",
     PII_ENCRYPTION_KEY: encodedKey,
+    PII_KEY_VERSION: "1",
     CHECKOUT_HMAC_KEY: encodedKey,
     RATE_LIMIT_HMAC_KEY: encodedKey,
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
+    WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.com/send",
     EMAIL_PROVIDER_TOKEN: "email-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: "https://preview.example.com",
     SOURCE_RETAIL_LOCATION_ID: "loc_1",
+    DELIVERY_EMPLOYEE_REFS: "employee_7",
     DB: {
       prepare(sql) {
         return {
           async first() {
             if (sql.includes("FROM site_settings")) return settings;
+            if (sql.includes("FROM maintenance_state")) return { status: "succeeded", started_at: now, last_success_at: now };
             throw new Error(`Unexpected direct first query: ${sql}`);
+          },
+          async all() {
+            if (sql.includes("SELECT pii_key_version FROM")) return { results: [] };
+            throw new Error(`Unexpected direct all query: ${sql}`);
           },
           bind() {
             return {
@@ -61,6 +69,7 @@ function configuredEnv(overrides = {}) {
               },
               async all() {
                 if (sql.includes("FROM compliance_controls")) return { results: controls };
+                if (sql.includes("SELECT pii_key_version FROM")) return { results: [] };
                 throw new Error(`Unexpected all query: ${sql}`);
               }
             };

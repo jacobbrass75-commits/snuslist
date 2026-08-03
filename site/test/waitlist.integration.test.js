@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../worker/index.js";
 import { decryptText, encryptText } from "../worker/lib.js";
+import { processWaitlistOutbox } from "../worker/notifications.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 
 const ORIGIN = "https://shop.example.com";
@@ -11,6 +12,11 @@ const PREVIOUS_KEY = Buffer.alloc(32, 19).toString("base64");
 test("waitlist signup encrypts and sends the confirmation with the current PII key", async (context) => {
   const { db, native } = createMigratedD1();
   native.prepare("UPDATE site_settings SET waitlist_open = 1 WHERE id = 1").run();
+  const now = Date.now();
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
   const env = waitlistEnv(db);
   const emails = [];
   const originalFetch = globalThis.fetch;
@@ -21,33 +27,15 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   });
 
   const pendingTasks = [];
-  const response = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "CF-Connecting-IP": "203.0.113.20",
-      "Origin": ORIGIN,
-      "Sec-Fetch-Site": "same-origin"
-    },
-    body: JSON.stringify({
-      email: "ada@example.com",
-      firstName: "Ada",
-      postalCode: "80202",
-      lanes: ["mint"],
-      cadence: "drops",
-      ageAttested: true,
-      marketingConsent: true,
-      consentVersion: "waitlist-2026-08-02",
-      website: ""
-    })
-  }), env, testContext(pendingTasks));
+  const response = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
 
   assert.equal(response.status, 202, await response.clone().text());
   await Promise.all(pendingTasks);
 
-  const member = native.prepare("SELECT email_cipher, email_iv, pii_key_version FROM waitlist_members").get();
+  const member = native.prepare("SELECT id, email_cipher, email_iv, unsubscribe_token_cipher, unsubscribe_token_iv, pii_key_version FROM waitlist_members").get();
   assert.equal(member.pii_key_version, 2);
-  assert.equal(await decryptText(member.email_cipher, member.email_iv, CURRENT_KEY), "ada@example.com");
+  assert.equal(await decryptText(member.email_cipher, member.email_iv, CURRENT_KEY, `waitlist-member:${member.id}:email`), "ada@example.com");
+  assert.ok((await decryptText(member.unsubscribe_token_cipher, member.unsubscribe_token_iv, CURRENT_KEY, `waitlist-member:${member.id}:unsubscribe-token`)).length >= 32);
   assert.deepEqual({ ...native.prepare("SELECT status, pii_key_version FROM waitlist_outbox").get() }, {
     status: "sent",
     pii_key_version: 2
@@ -55,6 +43,150 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(emails.length, 1);
   assert.equal(emails[0].email, "ada@example.com");
   assert.match(emails[0].confirmationUrl, /^https:\/\/shop\.example\.com\/api\/v1\/waitlist\/confirm\?token=/);
+
+  const confirmationPrompt = await worker.fetch(new Request(emails[0].confirmationUrl), env, testContext(pendingTasks));
+  assert.equal(confirmationPrompt.status, 200);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "pending");
+  const confirmation = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext(pendingTasks));
+  assert.equal(confirmation.status, 303);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
+  native.prepare("UPDATE site_settings SET waitlist_capacity = 1 WHERE id = 1").run();
+  const reconsentAtCapacity = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  assert.equal(reconsentAtCapacity.status, 202);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members").get().count, 1);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
+  assert.equal(emails.length, 1);
+
+  const monthlyMemberId = crypto.randomUUID();
+  const [monthlyEmail, monthlyName, monthlyToken] = await Promise.all([
+    encryptText("monthly@example.com", CURRENT_KEY, `waitlist-member:${monthlyMemberId}:email`),
+    encryptText("Mina", CURRENT_KEY, `waitlist-member:${monthlyMemberId}:first-name`),
+    encryptText("monthly-unsubscribe-token-at-least-32-bytes", CURRENT_KEY, `waitlist-member:${monthlyMemberId}:unsubscribe-token`)
+  ]);
+  native.prepare(`
+    INSERT INTO waitlist_members (
+      id, email_lookup_hmac, lookup_key_version, pii_aad_version, pii_key_version, email_cipher, email_iv, first_name_cipher, first_name_iv,
+      postal_code, lanes_json, cadence, age_attested_at, consent_version, consent_at,
+      unsubscribe_token_hash, unsubscribe_token_cipher, unsubscribe_token_iv,
+      confirmed_at, status, created_at, updated_at
+    ) VALUES (?, 'monthly-email-lookup', 2, 1, 2, ?, ?, ?, ?, '80202', '["citrus"]', 'monthly', ?,
+      'waitlist-2026-08-02', ?, 'monthly-unsubscribe-hash', ?, ?, ?, 'active', ?, ?)
+  `).run(
+    monthlyMemberId, monthlyEmail.cipher, monthlyEmail.iv, monthlyName.cipher, monthlyName.iv,
+    now, now, monthlyToken.cipher, monthlyToken.iv, now, now, now
+  );
+
+  const campaignRequest = () => new Request(`${ORIGIN}/api/v1/internal/waitlist/campaigns`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.OPS_API_TOKEN}`,
+      "Content-Type": "application/json",
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin",
+      "CF-Connecting-IP": "203.0.113.21"
+    },
+    body: JSON.stringify({
+      campaignId: "drop-2026-08-03-01",
+      title: "Rare mint just landed",
+      message: "Ada, the private mint drop is now open while the verified lot lasts.",
+      launchPath: "/#shop",
+      cadence: "drops",
+      lane: "mint"
+    })
+  });
+  const preview = await worker.fetch(new Request(`${ORIGIN}/api/v1/internal/waitlist/campaigns`, {
+    method: "POST",
+    headers: campaignRequest().headers,
+    body: JSON.stringify({
+      campaignId: "drop-2026-08-03-01",
+      title: "Rare mint just landed",
+      message: "Ada, the private mint drop is now open while the verified lot lasts.",
+      launchPath: "/#shop",
+      cadence: "drops",
+      lane: "mint",
+      dryRun: true
+    })
+  }), env, testContext(pendingTasks));
+  assert.equal(preview.status, 200, await preview.clone().text());
+  assert.deepEqual(await preview.json(), {
+    campaignId: "drop-2026-08-03-01",
+    preview: true,
+    eligibleAudience: 1,
+    activeAudience: 1,
+    legacyIneligible: 0,
+    staleConsent: 0,
+    cadence: "drops",
+    lane: "mint",
+    capped: false
+  });
+  const campaign = await worker.fetch(campaignRequest(), env, testContext(pendingTasks));
+  assert.equal(campaign.status, 201, await campaign.clone().text());
+  assert.deepEqual(await campaign.json(), {
+    campaignId: "drop-2026-08-03-01",
+    duplicate: false,
+    queued: 1,
+    activeAudience: 1,
+    legacyIneligible: 0,
+    staleConsent: 0,
+    cadence: "drops",
+    lane: "mint",
+    capped: false
+  });
+  const maintenance = await worker.fetch(new Request(`${ORIGIN}/api/v1/internal/maintenance`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }
+  }), env, testContext(pendingTasks));
+  assert.equal(maintenance.status, 200, await maintenance.clone().text());
+  assert.equal(emails.length, 2);
+  assert.equal(emails[1].template, "snooze-drop-invite");
+  assert.equal(emails[1].campaignId, "drop-2026-08-03-01");
+  assert.equal(emails[1].email, "ada@example.com");
+  assert.equal(emails[1].launchUrl, `${ORIGIN}/#shop`);
+  assert.match(emails[1].unsubscribeUrl, /^https:\/\/shop\.example\.com\/api\/v1\/waitlist\/unsubscribe\?token=/);
+
+  const duplicate = await worker.fetch(campaignRequest(), env, testContext(pendingTasks));
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(await duplicate.json(), { campaignId: "drop-2026-08-03-01", duplicate: true, queued: 0, existing: 1 });
+  assert.equal(emails.length, 2);
+  native.prepare("DELETE FROM waitlist_outbox WHERE campaign_id = 'drop-2026-08-03-01'").run();
+  const duplicateAfterOutboxRetention = await worker.fetch(campaignRequest(), env, testContext(pendingTasks));
+  assert.equal(duplicateAfterOutboxRetention.status, 200);
+  assert.deepEqual(await duplicateAfterOutboxRetention.json(), { campaignId: "drop-2026-08-03-01", duplicate: true, queued: 0, existing: 1 });
+  assert.equal(emails.length, 2);
+
+  const memberId = member.id;
+  const queuedBeforeUnsubscribe = crypto.randomUUID();
+  const queuedPayload = await encryptText(JSON.stringify({
+    template: "snooze-drop-invite",
+    campaignId: "drop-unsubscribe-race",
+    email: "ada@example.com",
+    unsubscribeUrl: emails[1].unsubscribeUrl
+  }), CURRENT_KEY, `waitlist-outbox:${queuedBeforeUnsubscribe}`);
+  native.prepare(`
+    INSERT INTO waitlist_outbox (
+      id, member_id, kind, campaign_id, payload_cipher, payload_iv, pii_key_version,
+      status, attempts, next_attempt_at, created_at
+    ) VALUES (?, ?, 'drop_invite', 'drop-unsubscribe-race', ?, ?, 2, 'pending', 0, ?, ?)
+  `).run(queuedBeforeUnsubscribe, memberId, queuedPayload.cipher, queuedPayload.iv, Date.now(), Date.now());
+  const unsubscribePrompt = await worker.fetch(new Request(emails[1].unsubscribeUrl), env, testContext(pendingTasks));
+  assert.equal(unsubscribePrompt.status, 200);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
+  const unsubscribe = await worker.fetch(waitlistActionRequest(emails[1].unsubscribeUrl), env, testContext(pendingTasks));
+  assert.equal(unsubscribe.status, 303);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "unsubscribed");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(queuedBeforeUnsubscribe).count, 0);
+
+  const staleAfterUnsubscribe = crypto.randomUUID();
+  const stalePayload = await encryptText(JSON.stringify({ template: "snooze-drop-invite", email: "ada@example.com" }), CURRENT_KEY, `waitlist-outbox:${staleAfterUnsubscribe}`);
+  native.prepare(`
+    INSERT INTO waitlist_outbox (
+      id, member_id, kind, campaign_id, payload_cipher, payload_iv, pii_key_version,
+      status, attempts, next_attempt_at, created_at
+    ) VALUES (?, ?, 'drop_invite', 'drop-stale-retry', ?, ?, 2, 'pending', 0, ?, ?)
+  `).run(staleAfterUnsubscribe, memberId, stalePayload.cipher, stalePayload.iv, Date.now(), Date.now());
+  await processWaitlistOutbox(env, staleAfterUnsubscribe);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(staleAfterUnsubscribe).count, 0);
+  assert.equal(emails.length, 2);
 });
 
 test("maintenance decrypts a pending waitlist outbox item with its previous PII key version", async (context) => {
@@ -108,6 +240,50 @@ test("maintenance decrypts a pending waitlist outbox item with its previous PII 
   assert.equal(emails[0].email, "grace@example.com");
 });
 
+test("waitlist lookup-key rotation rejoins and migrates the same member", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  native.prepare("UPDATE site_settings SET waitlist_open = 1 WHERE id = 1").run();
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const emails = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = emailProvider(emails);
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const versionOne = {
+    ...waitlistEnv(db),
+    PII_ENCRYPTION_KEY: PREVIOUS_KEY,
+    PII_KEY_VERSION: "1",
+    PII_LOOKUP_HMAC_KEY: PREVIOUS_KEY
+  };
+  delete versionOne.PII_ENCRYPTION_KEY_V1;
+  delete versionOne.PII_LOOKUP_HMAC_KEY_V1;
+  const firstTasks = [];
+  const first = await worker.fetch(waitlistSignupRequest(), versionOne, testContext(firstTasks));
+  assert.equal(first.status, 202, await first.clone().text());
+  await Promise.all(firstTasks);
+
+  const secondTasks = [];
+  const second = await worker.fetch(waitlistSignupRequest(), waitlistEnv(db), testContext(secondTasks));
+  assert.equal(second.status, 202, await second.clone().text());
+  await Promise.all(secondTasks);
+
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members").get().count, 1);
+  const member = native.prepare("SELECT id, lookup_key_version, pii_key_version, pii_aad_version, email_cipher, email_iv FROM waitlist_members").get();
+  assert.deepEqual({ lookupKeyVersion: member.lookup_key_version, piiKeyVersion: member.pii_key_version, piiAadVersion: member.pii_aad_version }, {
+    lookupKeyVersion: 2,
+    piiKeyVersion: 2,
+    piiAadVersion: 1
+  });
+  assert.equal(await decryptText(member.email_cipher, member.email_iv, CURRENT_KEY, `waitlist-member:${member.id}:email`), "ada@example.com");
+});
+
 function waitlistEnv(db) {
   return {
     DB: db,
@@ -116,10 +292,13 @@ function waitlistEnv(db) {
     PII_ENCRYPTION_KEY_V1: PREVIOUS_KEY,
     PII_KEY_VERSION: "2",
     PII_LOOKUP_HMAC_KEY: CURRENT_KEY,
+    PII_LOOKUP_HMAC_KEY_V1: PREVIOUS_KEY,
     RATE_LIMIT_HMAC_KEY: CURRENT_KEY,
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
+    WORKERS_PAID_PLAN_CONFIRMED: "true",
+    OPS_API_TOKEN: "operations-token-at-least-32-bytes",
     PUBLIC_ORIGIN: ORIGIN,
     PAYMENT_PROVIDER: "stripe"
   };
@@ -132,6 +311,42 @@ function emailProvider(emails) {
     emails.push(JSON.parse(options.body));
     return new Response(null, { status: 202 });
   };
+}
+
+function waitlistSignupRequest() {
+  return new Request(`${ORIGIN}/api/v1/waitlist`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "CF-Connecting-IP": "203.0.113.20",
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin"
+    },
+    body: JSON.stringify({
+      email: "ada@example.com",
+      firstName: "Ada",
+      postalCode: "80202",
+      lanes: ["mint"],
+      cadence: "drops",
+      ageAttested: true,
+      marketingConsent: true,
+      consentVersion: "waitlist-2026-08-02",
+      website: ""
+    })
+  });
+}
+
+function waitlistActionRequest(url) {
+  const parsed = new URL(url);
+  return new Request(`${parsed.origin}${parsed.pathname}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin"
+    },
+    body: new URLSearchParams({ token: parsed.searchParams.get("token") || "" })
+  });
 }
 
 function testContext(pendingTasks) {

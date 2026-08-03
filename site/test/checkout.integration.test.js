@@ -51,12 +51,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     CHECKOUT_HMAC_KEY: encodedKey,
     RATE_LIMIT_HMAC_KEY: encodedKey,
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
+    WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: ORIGIN,
-    SOURCE_RETAIL_LOCATION_ID: "location_1"
+    SOURCE_RETAIL_LOCATION_ID: "location_1",
+    DELIVERY_EMPLOYEE_REFS: "employee_7"
   };
   const providerState = { emails: [], addressVerified: "false" };
   const originalFetch = globalThis.fetch;
@@ -134,12 +136,18 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const delivery = await deliveryResponse.json();
   assert.equal(delivery.verified, true);
   assert.equal(delivery.route.deliveryFeeAmount, 500);
+  assert.deepEqual(delivery.normalizedAddress, {
+    line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US"
+  });
 
   const ageStartResponse = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: {} });
   assert.equal(ageStartResponse.status, 201);
   const ageStart = await ageStartResponse.json();
   assert.equal(ageStart.url, "https://age.example.test/verify/session_123");
   assert.ok(providerState.ageState);
+  const duplicateAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: {} });
+  assert.equal(duplicateAgeStart.status, 409);
+  assert.equal((await duplicateAgeStart.json()).error, "age_verification_pending");
 
   const ageEvent = JSON.stringify({
     providerRef: "age_ref_123",
@@ -161,6 +169,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const verifiedFlow = await flowStatus.json();
   assert.equal(verifiedFlow.flowStatus, "active");
   assert.equal(verifiedFlow.delivery.status, "verified");
+  assert.deepEqual(verifiedFlow.delivery.normalizedAddress, delivery.normalizedAddress);
   assert.equal(verifiedFlow.age.status, "verified");
   assert.equal(typeof verifiedFlow.delivery.expiresAt, "number");
   assert.equal(typeof verifiedFlow.age.expiresAt, "number");
@@ -302,6 +311,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal((await blockedSchedule.json()).error, "delivery_controls_inactive");
   native.prepare("UPDATE compliance_controls SET approved = 1 WHERE control = 'delivery_permit'").run();
 
+  const ineligibleSchedule = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: { action: "schedule", employeeRef: "not-on-roster", scheduledAt: now + 60 * 60 * 1000 }
+  });
+  assert.equal(ineligibleSchedule.status, 403);
+  assert.equal((await ineligibleSchedule.json()).error, "employee_ineligible");
+
   const schedule = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
@@ -420,6 +437,21 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(preservedFullRefund.status, "refunded");
   assert.equal(preservedFullRefund.refunded_amount, 1720);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.refund_snapshot_ignored'").get(orderId).count, 1);
+
+  native.prepare("UPDATE orders SET retention_delete_at = ? WHERE id = ?").run(Date.now() - 1, orderId);
+  native.prepare("UPDATE deliveries SET retention_delete_at = ? WHERE id = ?").run(Date.now() - 1, deliveryId);
+  const retentionMaintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(retentionMaintenance.status, 200, await retentionMaintenance.clone().text());
+  const redactedOrder = native.prepare("SELECT recipient_name_cipher, customer_email_cipher, customer_phone_cipher, pii_key_version FROM orders WHERE id = ?").get(orderId);
+  assert.equal(redactedOrder.recipient_name_cipher, null);
+  assert.equal(redactedOrder.customer_email_cipher, null);
+  assert.equal(redactedOrder.customer_phone_cipher, null);
+  assert.equal(redactedOrder.pii_key_version, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.pii_redacted'").get(orderId).count, 1);
 });
 
 test("Stripe webhook leases and exhausted attempts remain retryable and escalate once", async (context) => {
@@ -568,7 +600,8 @@ test("maintenance releases stock only after Stripe confirms an unpaid session is
     headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
     body: {}
   });
-  assert.equal(unavailableMaintenance.status, 200, await unavailableMaintenance.clone().text());
+  assert.equal(unavailableMaintenance.status, 500, await unavailableMaintenance.clone().text());
+  assert.equal(native.prepare("SELECT status FROM maintenance_state WHERE id = 1").get().status, "failed");
   assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "created");
   assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "reserved");
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
@@ -663,6 +696,27 @@ test("an expired Stripe webhook recovers an accepted session and releases stock 
   assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_failrecover123'").get().status, "processed");
 });
 
+test("maintenance uses a singleton lease and skips an overlapping healthy run", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  const encodedKey = Buffer.alloc(32, 59).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'running', ?, ?, ?, NULL, ?)
+  `).run(now, now - 1000, now - 1000, now);
+  context.after(() => native.close());
+
+  const response = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(await response.json(), { ok: true, skipped: true });
+  assert.equal(native.prepare("SELECT started_at FROM maintenance_state WHERE id = 1").get().started_at, now);
+});
+
 function lifecycleEnv(db, encodedKey) {
   return {
     DB: db,
@@ -674,11 +728,13 @@ function lifecycleEnv(db, encodedKey) {
     PII_KEY_VERSION: "1",
     RATE_LIMIT_HMAC_KEY: encodedKey,
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
+    WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
-    PUBLIC_ORIGIN: ORIGIN
+    PUBLIC_ORIGIN: ORIGIN,
+    DELIVERY_EMPLOYEE_REFS: "employee_7"
   };
 }
 
@@ -792,6 +848,10 @@ async function signedStripeRequest(targetWorker, env, payload, pendingTasks) {
 function seedCommerce(database, now) {
   const through = now + 45 * 24 * 60 * 60 * 1000;
   database.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  database.prepare(`
     UPDATE site_settings
     SET privacy_policy_version = 'privacy-2026-08-02', terms_version = 'terms-2026-08-02',
       subscription_terms_version = 'subscription-2026-08-03', updated_at = ?
@@ -802,7 +862,7 @@ function seedCommerce(database, now) {
   `).run(through, through, now, now);
   database.prepare(`
     INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
-  `).run(now - 1000, through, now, now);
+  `).run(now - 2 * 60 * 60 * 1000, through, now, now);
   const controls = [
     "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog",
     "tax_configuration", "age_verification", "service_zone", "promotion_approval", "subscription_approval"
@@ -811,7 +871,7 @@ function seedCommerce(database, now) {
     INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
     VALUES (?, 1, 'CO', ?, ?, ?, ?, ?)
   `);
-  for (const control of controls) insertControl.run(control, `evidence_${control}`, now - 1000, through, now, now);
+  for (const control of controls) insertControl.run(control, `evidence_${control}`, now - 2 * 60 * 60 * 1000, through, now, now);
   database.prepare(`
     INSERT INTO catalog_skus VALUES (
       'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,

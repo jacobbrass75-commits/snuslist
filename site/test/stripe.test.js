@@ -4,6 +4,7 @@ import {
   createStripePortalSession,
   createStripeSession,
   pauseStripeSubscriptionCollection,
+  retrieveStripeCharge,
   retrieveStripeInvoice,
   retrieveStripeSession,
   retrieveStripeSubscription
@@ -295,6 +296,12 @@ test("Stripe retrieval uses an authenticated server request", async () => {
   assert.equal(result.payment_status, "paid");
   assert.match(call.url, /checkout\/sessions\/cs_test_abc123$/);
   assert.equal(call.options.headers.Authorization, `Bearer ${env.PAYMENT_PROVIDER_SECRET}`);
+  const charge = await retrieveStripeCharge("ch_disputed123", env, async (url, options) => {
+    assert.match(url, /charges\/ch_disputed123$/);
+    assert.equal(options.headers.Authorization, `Bearer ${env.PAYMENT_PROVIDER_SECRET}`);
+    return Response.json({ id: "ch_disputed123", payment_intent: "pi_abc123" });
+  });
+  assert.equal(charge.payment_intent, "pi_abc123");
 });
 
 test("Stripe invoice retrieval and hosted portal stay server authenticated", async () => {

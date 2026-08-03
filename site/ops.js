@@ -1,13 +1,18 @@
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
 
 const INACTIVITY_LIMIT_MS = 15 * 60 * 1000;
-const state = { token: "", orders: [], selectedOrderId: null, readiness: null, nextBefore: null, busy: false, inactivityTimer: null };
+const state = { token: "", orders: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
 const auth = document.getElementById("ops-auth");
 const dashboard = document.getElementById("ops-dashboard");
 const authForm = document.getElementById("ops-auth-form");
 const authError = document.getElementById("ops-auth-error");
 const orderList = document.getElementById("ops-order-list");
 const detailPanel = document.getElementById("ops-detail");
+const notificationStatus = document.getElementById("ops-notification-status");
+const campaignForm = document.getElementById("ops-campaign-form");
+const campaignStatus = document.getElementById("ops-campaign-status");
+
+campaignForm.elements.campaignId.value = `drop-${new Date().toISOString().slice(0, 10)}-01`;
 
 authForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -38,6 +43,7 @@ document.getElementById("ops-lock").addEventListener("click", lockDesk);
 document.getElementById("ops-refresh").addEventListener("click", refreshDesk);
 document.getElementById("ops-filter").addEventListener("change", () => loadOrders());
 document.getElementById("ops-load-more").addEventListener("click", () => loadOrders({ append: true }));
+document.getElementById("ops-notification-failures").addEventListener("click", retryNotification);
 document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
 document.addEventListener("keydown", resetInactivityTimer);
 orderList.addEventListener("click", (event) => {
@@ -45,6 +51,8 @@ orderList.addEventListener("click", (event) => {
   if (trigger) loadOrder(trigger.dataset.orderId);
 });
 detailPanel.addEventListener("submit", handleTransition);
+campaignForm.addEventListener("submit", handleCampaign);
+document.getElementById("ops-campaign-preview").addEventListener("click", () => submitCampaign(true));
 
 async function refreshDesk() {
   if (!state.token || state.busy) return;
@@ -72,10 +80,10 @@ async function loadOrders({ append = false } = {}) {
   if (state.busy || !state.token) return;
   setBusy(true);
   try {
-    const query = statusQuery(document.getElementById("ops-filter").value, append ? state.nextBefore : null);
+    const query = statusQuery(document.getElementById("ops-filter").value, append ? state.nextCursor : null);
     const payload = await opsFetch(`/internal/orders${query}`);
     state.orders = append ? [...state.orders, ...(payload.orders || [])] : (payload.orders || []);
-    state.nextBefore = payload.nextBefore || null;
+    state.nextCursor = payload.nextCursor || null;
     renderOrders();
     renderMetrics();
     document.getElementById("ops-updated").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
@@ -117,6 +125,89 @@ function renderReadiness() {
       <p>${escapeHtml(check.detail)}</p><small>${escapeHtml(check.action)}</small>
     </article>
   `).join("");
+  const failures = state.readiness?.notificationFailures || [];
+  document.getElementById("ops-notification-failures").innerHTML = failures.length ? `
+    <div class="ops-panel-heading"><h2>Failed notifications</h2><span>Manual review required</span></div>
+    <div class="ops-failure-list">${failures.map((failure) => `
+      <article><div><strong>${escapeHtml(statusLabel(failure.kind))}</strong><span>${escapeHtml(statusLabel(failure.queue))} · ${Number(failure.attempts)} attempts · ${escapeHtml(statusLabel(failure.errorCode))}</span><time>${escapeHtml(formatDateTime(failure.createdAt))}</time></div><button class="button button--cream" type="button" data-retry-notification="${escapeAttribute(failure.id)}" data-notification-queue="${escapeAttribute(failure.queue)}">Retry delivery</button></article>
+    `).join("")}</div>
+  ` : "";
+}
+
+async function retryNotification(event) {
+  const trigger = event.target.closest("[data-retry-notification]");
+  if (!trigger || state.busy) return;
+  setBusy(true);
+  notificationStatus.className = "ops-inline-status";
+  notificationStatus.textContent = "";
+  try {
+    await opsFetch(`/internal/notifications/${encodeURIComponent(trigger.dataset.notificationQueue)}/${encodeURIComponent(trigger.dataset.retryNotification)}/retry`, { method: "POST" });
+    notificationStatus.className = "ops-inline-status is-success";
+    notificationStatus.textContent = "Notification queued for another delivery attempt.";
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    notificationStatus.className = "ops-inline-status is-error";
+    notificationStatus.textContent = error.userMessage || "The notification could not be queued for retry.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function handleCampaign(event) {
+  event.preventDefault();
+  await submitCampaign(false);
+}
+
+async function submitCampaign(dryRun) {
+  campaignStatus.className = "";
+  campaignStatus.textContent = "";
+  notificationStatus.className = "ops-inline-status";
+  notificationStatus.textContent = "";
+  if (!dryRun && !campaignForm.elements.confirmed.checked) {
+    campaignForm.elements.confirmed.reportValidity();
+    return;
+  }
+  const confirmationWasRequired = campaignForm.elements.confirmed.required;
+  campaignForm.elements.confirmed.required = !dryRun;
+  const valid = campaignForm.checkValidity();
+  campaignForm.elements.confirmed.required = confirmationWasRequired;
+  if (!valid) return campaignForm.reportValidity();
+  if (!state.token || state.busy) return;
+  const values = new FormData(campaignForm);
+  setBusy(true);
+  try {
+    const result = await opsFetch("/internal/waitlist/campaigns", {
+      method: "POST",
+      body: JSON.stringify({
+        campaignId: values.get("campaignId"),
+        title: values.get("title"),
+        message: values.get("message"),
+        launchPath: values.get("launchPath"),
+        cadence: values.get("cadence"),
+        lane: values.get("lane"),
+        dryRun
+      })
+    });
+    campaignStatus.className = "is-success";
+    campaignStatus.textContent = result.preview
+      ? `${result.eligibleAudience} eligible confirmed member${result.eligibleAudience === 1 ? "" : "s"} match this audience${result.capped ? " (capped at 100)" : ""}.${result.legacyIneligible ? ` ${result.legacyIneligible} legacy member${result.legacyIneligible === 1 ? " needs" : "s need"} to rejoin.` : ""}${result.staleConsent ? ` ${result.staleConsent} member${result.staleConsent === 1 ? " has" : "s have"} stale consent and will not be sent.` : ""}`
+      : result.duplicate
+      ? `${result.campaignId} was already queued; nobody was sent a duplicate.`
+      : `${result.queued} confirmed member${result.queued === 1 ? "" : "s"} queued for the next mail run${result.capped ? "; the audience was capped at 100" : ""}.${result.legacyIneligible ? ` ${result.legacyIneligible} legacy member${result.legacyIneligible === 1 ? " must" : "s must"} rejoin before receiving campaigns.` : ""}${result.staleConsent ? ` ${result.staleConsent} stale-consent member${result.staleConsent === 1 ? " was" : "s were"} excluded.` : ""}`;
+    if (!dryRun && !result.duplicate) {
+      campaignForm.elements.confirmed.checked = false;
+      const currentId = String(campaignForm.elements.campaignId.value || "");
+      campaignForm.elements.campaignId.value = currentId.replace(/-(\d+)$/, (_match, value) => `-${String(Number(value) + 1).padStart(value.length, "0")}`);
+      await loadReadiness({ soft: true });
+    }
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    campaignStatus.className = "is-error";
+    campaignStatus.textContent = error.userMessage || "The drop could not be queued.";
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function loadOrder(orderId) {
@@ -133,7 +224,7 @@ async function loadOrder(orderId) {
 }
 
 function renderOrders() {
-  document.getElementById("ops-load-more").hidden = !state.nextBefore;
+  document.getElementById("ops-load-more").hidden = !state.nextCursor;
   if (!state.orders.length) {
     orderList.innerHTML = '<p class="ops-empty">No orders match this view.</p>';
     return;
@@ -192,7 +283,7 @@ function renderActions(order) {
       <h3>${delivery.status === "failed" ? "Reschedule delivery" : "Schedule delivery"}</h3>
       <div class="ops-action__fields">
         <label class="field"><span>Employee reference</span><input name="employeeRef" value="${escapeAttribute(delivery.assignedEmployeeRef || "")}" maxlength="80" required /></label>
-        <label class="field"><span>Delivery time</span><input name="scheduledAt" type="datetime-local" value="${toLocalInput(defaultTime)}" required /></label>
+        <label class="field"><span>Delivery time (Mountain Time)</span><input name="scheduledAt" type="datetime-local" value="${toLocalInput(defaultTime)}" required /></label>
       </div><button class="button button--ink" type="submit">Confirm schedule</button><p class="form-error" role="alert"></p>
     </form>`;
   }
@@ -233,7 +324,6 @@ async function handleTransition(event) {
     return;
   }
   if (state.busy) return;
-  setBusy(true);
   const values = new FormData(form);
   const action = form.dataset.action;
   const payload = { action, employeeRef: values.get("employeeRef") };
@@ -244,6 +334,7 @@ async function handleTransition(event) {
     payload.addressConfirmed = values.get("addressConfirmed") === "on";
   }
   if (action === "failed") payload.failureReason = values.get("failureReason");
+  setBusy(true);
   try {
     await opsFetch(`/internal/deliveries/${encodeURIComponent(form.dataset.deliveryId)}/transitions`, { method: "POST", body: JSON.stringify(payload) });
     await loadOrdersAfterMutation(state.selectedOrderId);
@@ -279,7 +370,7 @@ async function opsFetch(path, options = {}) {
   return payload;
 }
 
-function statusQuery(filter, before = null) {
+function statusQuery(filter, cursor = null) {
   const query = new URLSearchParams();
   if (filter === "exceptions") {
     ["paid_exception", "failed_delivery", "refunded", "disputed"].forEach((status) => query.append("status", status));
@@ -290,14 +381,17 @@ function statusQuery(filter, before = null) {
     all: ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "delivered", "failed_delivery", "cancelled", "refunded", "disputed"]
   }[filter];
   if (statuses) statuses.forEach((status) => query.append("status", status));
-  if (before) query.set("before", String(before));
+  if (cursor?.before && cursor?.beforeId) {
+    query.set("before", String(cursor.before));
+    query.set("before_id", String(cursor.beforeId));
+  }
   const value = query.toString();
   return value ? `?${value}` : "";
 }
 
 function setBusy(busy) {
   state.busy = busy;
-  document.querySelectorAll(".ops-dashboard button, .ops-dashboard input, .ops-dashboard select").forEach((element) => { element.disabled = busy; });
+  document.querySelectorAll(".ops-dashboard button, .ops-dashboard input, .ops-dashboard select, .ops-dashboard textarea").forEach((element) => { element.disabled = busy; });
 }
 
 function setConnection(connected) {
@@ -312,8 +406,10 @@ function lockDesk(message = "") {
   state.token = "";
   state.orders = [];
   state.readiness = null;
-  state.nextBefore = null;
+  state.nextCursor = null;
   state.selectedOrderId = null;
+  campaignStatus.className = "";
+  campaignStatus.textContent = "";
   dashboard.hidden = true;
   auth.hidden = false;
   document.getElementById("ops-lock").hidden = true;
