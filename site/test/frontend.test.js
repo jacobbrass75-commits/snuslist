@@ -53,6 +53,20 @@ test("storefront metadata has durable absolute sharing references and app identi
   }
 });
 
+test("production customer documents are routed through the Worker security policy", () => {
+  const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  const prepareDist = readFileSync(resolve(root, "scripts", "prepare-dist.mjs"), "utf8");
+  const generatedFallback = readFileSync(resolve(root, "worker", "static-pages.generated.js"), "utf8");
+  assert.match(worker, /import \{ STATIC_PAGES \} from "\.\/static-pages\.generated\.js"/);
+  assert.match(worker, /const staticPage = STATIC_PAGES\[url\.pathname\]/);
+  assert.match(worker, /return withStaticAssetHeaders\(new Response/);
+  assert.match(prepareDist, /staticPages\[`\/\$\{entry\.name\}`\] = document/);
+  assert.match(prepareDist, /if \(entry\.name === "index\.html"\) staticPages\["\/"\] = document/);
+  assert.match(prepareDist, /rmSync\(assetPath\)/);
+  assert.match(prepareDist, /static-pages\.generated\.js/);
+  assert.match(generatedFallback, /Object\.freeze\(\{\}\)/);
+});
+
 test("customer-facing identity, Boulder map, and 100-person cap are explicit", () => {
   const app = readFileSync(resolve(root, "app.js"), "utf8");
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");

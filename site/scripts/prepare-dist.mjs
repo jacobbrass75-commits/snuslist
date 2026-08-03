@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, readdirSync, renameSync } from "node:fs";
+import { cpSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -15,5 +15,24 @@ mkdirSync(resolve(output, ".openai"), { recursive: true });
 mkdirSync(resolve(output, ".openai", "drizzle"), { recursive: true });
 
 cpSync(resolve(root, "worker"), resolve(output, "server"), { recursive: true });
+
+// Sites currently serves matching assets before the Worker. Embed customer HTML in
+// the Worker and remove the matching files so document responses always receive
+// the same security headers as API responses. Hashed JS/CSS and media stay on the
+// high-performance static asset path.
+const staticPages = {};
+for (const entry of readdirSync(clientOutput, { withFileTypes: true })) {
+  if (!entry.isFile() || !entry.name.endsWith(".html")) continue;
+  const assetPath = resolve(clientOutput, entry.name);
+  const document = readFileSync(assetPath, "utf8");
+  staticPages[`/${entry.name}`] = document;
+  if (entry.name === "index.html") staticPages["/"] = document;
+  rmSync(assetPath);
+}
+writeFileSync(
+  resolve(output, "server", "static-pages.generated.js"),
+  `export const STATIC_PAGES = Object.freeze(${JSON.stringify(staticPages)});\n`
+);
+
 cpSync(resolve(root, ".openai", "hosting.json"), resolve(output, ".openai", "hosting.json"));
 cpSync(resolve(root, "drizzle"), resolve(output, ".openai", "drizzle"), { recursive: true });

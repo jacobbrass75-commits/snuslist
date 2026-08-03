@@ -39,6 +39,7 @@ import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, ge
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, discoverSubscriptionRenewalInvoices, reconcileSubscriptionRenewalAttempts, subscriptionStatus } from "./subscriptions.js";
+import { STATIC_PAGES } from "./static-pages.generated.js";
 
 const GENERIC_WAITLIST_RESPONSE = {
   accepted: true,
@@ -53,6 +54,12 @@ export default {
     const url = new URL(request.url);
     try {
       if (url.pathname.startsWith(API_PREFIX)) return await routeApi(request, env, ctx, url);
+      const staticPage = STATIC_PAGES[url.pathname];
+      if (staticPage != null && ["GET", "HEAD"].includes(request.method)) {
+        return withStaticAssetHeaders(new Response(request.method === "HEAD" ? null : staticPage, {
+          headers: { "Content-Type": "text/html; charset=UTF-8" }
+        }), url);
+      }
       if (!env.ASSETS) return jsonResponse({ error: "assets_unavailable" }, 503);
       return withStaticAssetHeaders(await env.ASSETS.fetch(request), url);
     } catch (error) {
