@@ -106,7 +106,9 @@ const state = {
     normalizedAddress: null,
     ageVerified: false,
     ageStatus: null,
-    route: null
+    route: null,
+    paymentState: "not_started",
+    returnState: null
   }
 };
 
@@ -670,6 +672,20 @@ async function handleCheckout() {
   renderCart();
   try {
     await hydrateExistingFlow();
+    if (state.checkout.paymentState === "reconciling") {
+      setCheckoutReturnState(
+        "reconciling",
+        "Payment status is still being checked",
+        "Do not start another payment. Snooze Supply is reconciling the previous secure payment session; contact support if this does not clear shortly.",
+        true
+      );
+      note.textContent = "The previous payment session still needs confirmation. No new payment was started.";
+      state.checkout.busy = false;
+      renderCart();
+      focusCheckoutReturn();
+      return;
+    }
+    clearCheckoutReturnState();
     if (!state.checkout.flowReady) {
       const flow = await apiFetch("/checkout/flows", { method: "POST", body: "{}" });
       state.checkout.flowReady = true;
@@ -753,6 +769,7 @@ async function hydrateExistingFlow() {
     state.checkout.ageVerified = status.age?.status === "verified";
     state.checkout.ageStatus = status.age?.status || null;
     state.checkout.route = status.delivery?.route || state.checkout.route;
+    state.checkout.paymentState = status.payment?.state || "not_started";
     restoreCheckoutIntent(status.checkoutIntent);
     return status;
   } catch (error) {
@@ -834,18 +851,39 @@ async function resumeCheckoutFromReturn() {
   const params = new URLSearchParams(window.location.search);
   const verification = params.get("verification");
   const checkout = params.get("checkout");
-  if (!verification && !checkout) return;
+  const hasVerificationReturn = params.has("verification");
+  const hasCheckoutReturn = params.has("checkout");
+  if (!hasVerificationReturn && !hasCheckoutReturn) return;
 
   openDialog(cartDrawer);
   const note = document.getElementById("checkout-note");
-  if (checkout === "cancelled") {
-    note.textContent = "Payment was cancelled. No new charge was made; your cart is still here.";
-    try { await hydrateExistingFlow(); } catch (error) {
-      if (error.userMessage) note.textContent = error.userMessage;
-    }
+  if (hasCheckoutReturn) {
+    let restoreError = null;
+    try { await hydrateExistingFlow(); } catch (error) { restoreError = error; }
     state.checkout.busy = false;
     renderCart();
+    const outcome = checkout === "cancelled" ? "cancelled" : checkout === "failed" ? "failed" : "unknown";
+    const title = outcome === "cancelled"
+      ? "Secure payment was left"
+      : outcome === "failed"
+        ? "Payment outcome needs review"
+        : "Unrecognized payment return";
+    let copy = outcome === "cancelled"
+      ? "You left the payment page. Snooze Supply has not confirmed an order or charge. If you completed payment or see a pending charge, do not try again—check your confirmation email or order status, or contact support."
+      : "Snooze Supply could not confirm an order or charge from this return. If you completed payment or see a pending charge, do not try again—check your confirmation email or order status, or contact support.";
+    if (state.checkout.paymentState === "reconciling") {
+      copy = "The previous secure payment session is still being reconciled. Do not try again yet; check your confirmation email or order status, or contact support.";
+    } else if (restoreError || !state.cart.size) {
+      copy += " This browser could not restore the saved cart, so review current availability before continuing.";
+    } else if (state.checkout.paymentState === "resumable") {
+      copy += " Your reserved cart is available if you choose to return to secure payment.";
+    }
+    setCheckoutReturnState(outcome, title, copy, outcome !== "cancelled" || Boolean(restoreError));
+    note.textContent = restoreError?.userMessage || (state.checkout.paymentState === "reconciling"
+      ? "The previous payment session still needs confirmation. No new payment was started."
+      : "Review the payment return notice before continuing.");
     cleanReturnParameters();
+    focusCheckoutReturn();
     return;
   }
   if (verification === "cancelled") {
@@ -855,7 +893,31 @@ async function resumeCheckoutFromReturn() {
     }
     state.checkout.busy = false;
     renderCart();
+    setCheckoutReturnState(
+      "verification_cancelled",
+      "21+ verification was cancelled",
+      "No payment was started. You may continue with the same verified delivery details when you are ready.",
+      false
+    );
     cleanReturnParameters();
+    focusCheckoutReturn();
+    return;
+  }
+  if (verification !== "complete") {
+    note.textContent = "This verification return was not recognized. No payment was started.";
+    try { await hydrateExistingFlow(); } catch (error) {
+      if (error.userMessage) note.textContent = error.userMessage;
+    }
+    state.checkout.busy = false;
+    renderCart();
+    setCheckoutReturnState(
+      "verification_unknown",
+      "Verification status needs review",
+      "This return did not contain a recognized completion result. No payment was started; check verification status before continuing.",
+      true
+    );
+    cleanReturnParameters();
+    focusCheckoutReturn();
     return;
   }
 
@@ -877,6 +939,7 @@ async function resumeCheckoutFromReturn() {
     }
     const items = [...state.cart.entries()].map(([sku, quantity]) => ({ sku, quantity }));
     if (!items.length) throw userError("Your cart is empty. Add the verified items again.");
+    clearCheckoutReturnState();
     renderCart();
     cleanReturnParameters();
     await openPaymentSession(items);
@@ -892,13 +955,14 @@ function renderCheckoutProgress() {
   const steps = {
     address: state.checkout.deliveryVerified ? "complete" : "active",
     age: state.checkout.ageVerified ? "complete" : state.checkout.deliveryVerified ? "active" : "pending",
-    payment: state.checkout.ageVerified ? "active" : "pending"
+    payment: state.checkout.returnState ? "attention" : state.checkout.ageVerified ? "active" : "pending"
   };
   document.querySelectorAll("[data-checkout-step]").forEach((element) => {
     const status = steps[element.dataset.checkoutStep];
     element.classList.toggle("is-active", status === "active");
     element.classList.toggle("is-complete", status === "complete");
-    element.toggleAttribute("aria-current", status === "active");
+    element.classList.toggle("is-attention", status === "attention");
+    element.toggleAttribute("aria-current", status === "active" || status === "attention");
     element.setAttribute("aria-label", `${element.textContent.trim()}, ${status}`);
   });
 }
@@ -906,6 +970,10 @@ function renderCheckoutProgress() {
 function checkoutButtonLabel() {
   if (!state.commerceAvailable) return "Checkout unavailable";
   if (state.checkout.busy) return "Checking securely...";
+  if (state.checkout.paymentState === "reconciling") return "Check payment status";
+  if (state.checkout.returnState === "cancelled" && state.checkout.paymentState === "resumable") return "Return to secure payment";
+  if (["failed", "unknown"].includes(state.checkout.returnState)) return "Review payment status";
+  if (state.checkout.paymentState === "preparing") return "Check payment status";
   if (state.purchase.mode === "subscription" && !state.purchase.recurringConsent) return "Accept monthly terms to continue";
   if (state.checkout.ageVerified) return state.purchase.mode === "subscription" ? "Continue to monthly payment" : "Continue to secure payment";
   if (state.checkout.ageStatus === "pending") return "Check verification status";
@@ -1033,11 +1101,39 @@ function resetCheckoutState({ preservePurchase = false } = {}) {
   state.checkout.ageVerified = false;
   state.checkout.ageStatus = null;
   state.checkout.route = null;
+  state.checkout.paymentState = "not_started";
+  clearCheckoutReturnState();
   sessionStore.removeItem("snooze-checkout-key");
   if (!preservePurchase) {
     clearPurchaseChoice();
     sessionStore.removeItem("snooze-checkout-return");
   }
+}
+
+function setCheckoutReturnState(kind, title, copy, alert = false) {
+  state.checkout.returnState = kind;
+  const region = document.getElementById("checkout-return");
+  document.getElementById("checkout-return-title").textContent = title;
+  document.getElementById("checkout-return-copy").textContent = copy;
+  region.classList.toggle("is-alert", alert);
+  region.hidden = false;
+  const button = document.getElementById("checkout-button");
+  if (button) button.textContent = checkoutButtonLabel();
+  renderCheckoutProgress();
+}
+
+function clearCheckoutReturnState() {
+  state.checkout.returnState = null;
+  const region = document.getElementById("checkout-return");
+  if (!region) return;
+  region.hidden = true;
+  region.classList.remove("is-alert");
+  document.getElementById("checkout-return-title").textContent = "";
+  document.getElementById("checkout-return-copy").textContent = "";
+}
+
+function focusCheckoutReturn() {
+  window.requestAnimationFrame(() => document.getElementById("checkout-return")?.focus({ preventScroll: false }));
 }
 
 function cleanReturnParameters() {

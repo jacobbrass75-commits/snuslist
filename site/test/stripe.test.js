@@ -61,6 +61,7 @@ test("Stripe adapter creates a customer and hosted session from server-owned inp
   assert.equal(checkout.get("line_items[0][price]"), "price_123ABC");
   assert.equal(checkout.get("line_items[1][price_data][unit_amount]"), "500");
   assert.equal(checkout.get("success_url"), "https://preview.example.com/order-confirmation.html?session_id={CHECKOUT_SESSION_ID}");
+  assert.equal(checkout.get("cancel_url"), "https://preview.example.com/?checkout=cancelled#shop");
   assert.equal(checkout.get("client_reference_id"), input.checkoutId);
   assert.ok(Number(checkout.get("expires_at")) >= Math.floor((Date.now() + 30 * 60 * 1000) / 1000));
 });

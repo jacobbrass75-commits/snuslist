@@ -192,6 +192,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(flowPayload.privacyPolicyVersion, "privacy-2026-08-02");
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
   assert.match(cookie, /^__Host-snooze_flow=/);
+  const flowId = cookie.split("=", 2)[1].split(".", 1)[0];
+  const otherFlowResponse = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: {} });
+  assert.equal(otherFlowResponse.status, 201);
+  const otherCookie = otherFlowResponse.headers.get("set-cookie").split(";", 1)[0];
 
   const deliveryInput = {
     recipientName: "Ada Lovelace",
@@ -235,7 +239,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     recurringConsent: false,
     subscriptionTermsVersion: null
   };
-  const retryFlow = native.prepare("SELECT id, expires_at FROM checkout_flows LIMIT 1").get();
+  const retryFlow = native.prepare("SELECT id, expires_at FROM checkout_flows WHERE id = ?").get(flowId);
   native.prepare(`
     INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, failure_code, expires_at)
     VALUES ('old-failed-age-grant', ?, 'age', 'age-test', 'age_old_failed', 'failed', 'provider_retry', ?)
@@ -402,6 +406,40 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_bad'").get().quantity_available, 5);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations").get().count, 2);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations WHERE lot_id = 'lot_bad'").get().count, 0);
+
+  const ownerStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET", cookie });
+  assert.equal(ownerStorefrontResponse.status, 200);
+  const ownerStorefront = await ownerStorefrontResponse.json();
+  assert.equal(ownerStorefront.commerce.available, true);
+  assert.equal(ownerStorefront.products.length, 1);
+  assert.equal(ownerStorefront.products[0].maxQuantity, 2);
+
+  const otherStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET", cookie: otherCookie });
+  const otherStorefront = await otherStorefrontResponse.json();
+  assert.equal(otherStorefront.commerce.available, false);
+  assert.deepEqual(otherStorefront.products, []);
+  const anonymousStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const anonymousStorefront = await anonymousStorefrontResponse.json();
+  assert.equal(anonymousStorefront.commerce.available, false);
+  assert.deepEqual(anonymousStorefront.products, []);
+
+  const reservedFlowStatusResponse = await callApi(worker, env, "/api/v1/checkout/status", { method: "GET", cookie });
+  const reservedFlowStatus = await reservedFlowStatusResponse.json();
+  assert.equal(reservedFlowStatus.payment.state, "resumable");
+  assert.deepEqual(reservedFlowStatus.checkoutIntent, checkoutIntent);
+
+  const sessionBodiesBeforeRecovery = providerState.sessionBodies.length;
+  const reservationsBeforeRecovery = native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations").get().count;
+  const recoveredWithNewBrowserKey = await callApi(worker, env, "/api/v1/checkout/sessions", {
+    method: "POST",
+    cookie,
+    headers: { "Idempotency-Key": "checkout-restored-browser-key-0002" },
+    body: checkoutIntent
+  });
+  assert.equal(recoveredWithNewBrowserKey.status, 200);
+  assert.equal((await recoveredWithNewBrowserKey.json()).url, checkout.url);
+  assert.equal(providerState.sessionBodies.length, sessionBodiesBeforeRecovery);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations").get().count, reservationsBeforeRecovery);
 
   const earlyRefundEvent = JSON.stringify({
     id: "evt_earlypartial123",

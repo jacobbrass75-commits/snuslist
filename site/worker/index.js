@@ -29,7 +29,8 @@ import {
   handleStripeWebhook,
   orderStatus,
   expireAbandonedCreatingCheckouts,
-  reconcileExpiredStripeCheckouts
+  reconcileExpiredStripeCheckouts,
+  storefrontCheckoutContext
 } from "./commerce.js";
 import { createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listOperationsOrders, retryOperationsCheckoutRecovery, retryOperationsNotification, transitionDelivery } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
@@ -70,7 +71,7 @@ async function routeApi(request, env, ctx, url) {
     const row = await env.DB.prepare("SELECT 1 AS ok").first();
     return jsonResponse({ ok: row?.ok === 1 });
   }
-  if (request.method === "GET" && url.pathname === `${API_PREFIX}/storefront`) return storefront(env);
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/storefront`) return storefront(request, env);
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/status`) return waitlistStatus(env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/waitlist`) return joinWaitlist(request, env, ctx);
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/confirm`) return waitlistActionPrompt(url, "confirm", env);
@@ -173,13 +174,31 @@ async function routeApi(request, env, ctx, url) {
   return jsonResponse({ error: "not_found", message: "Endpoint not found." }, 404);
 }
 
-async function storefront(env) {
+async function storefront(request, env) {
   const now = Date.now();
   const settings = await getSettings(env);
-  const commerce = await getCommerceState(env, now);
-  const subscriptions = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
+  const checkoutContext = await storefrontCheckoutContext(request, env, now);
+  const reservedCheckoutId = checkoutContext?.checkoutId || null;
+  const commerce = await getCommerceState(env, now, now, reservedCheckoutId);
+  const subscriptions = await getSubscriptionState(
+    env,
+    commerce,
+    now,
+    commerce.available ? commerce.operationalThrough : now,
+    checkoutContext?.mode === "subscription" ? reservedCheckoutId : null
+  );
   const catalogValidThrough = commerce.available ? commerce.operationalThrough : now;
   const products = await env.DB.prepare(`
+    WITH owned_reservations AS (
+      SELECT reservation.lot_id, SUM(reservation.quantity) AS quantity
+      FROM inventory_reservations reservation
+      JOIN inventory_lots reserved_lot ON reserved_lot.id = reservation.lot_id
+      JOIN checkout_lines line ON line.checkout_id = reservation.checkout_id AND line.sku = reserved_lot.sku
+      WHERE reservation.checkout_id = ?
+        AND reservation.status = 'reserved'
+        AND reservation.expires_at > ?
+      GROUP BY reservation.lot_id
+    )
     SELECT
       s.sku,
       s.display_name,
@@ -195,14 +214,21 @@ async function storefront(env) {
       p.currency,
       recurring.unit_amount AS subscription_unit_amount,
       recurring.currency AS subscription_currency,
-      COALESCE(SUM(i.quantity_available), 0) AS available_quantity
+      COALESCE(SUM(
+        CASE WHEN i.quantity_available > 0 THEN i.quantity_available ELSE 0 END +
+        COALESCE(owned.quantity, 0)
+      ), 0) AS available_quantity
     FROM catalog_skus s
     JOIN catalog_prices p ON p.sku = s.sku AND p.provider = ? AND p.mode = 'one_time' AND p.active = 1
     LEFT JOIN catalog_prices recurring ON recurring.sku = s.sku AND recurring.provider = p.provider
       AND recurring.mode = 'subscription' AND recurring.active = 1
-    LEFT JOIN inventory_lots i ON i.sku = s.sku AND i.quantity_available > 0
+    LEFT JOIN inventory_lots i ON i.sku = s.sku
+      AND (i.quantity_available > 0 OR EXISTS (
+        SELECT 1 FROM owned_reservations owned_candidate WHERE owned_candidate.lot_id = i.id
+      ))
       AND length(trim(i.supplier_invoice_ref)) > 0 AND length(trim(i.lot_code)) > 0
       AND (i.expires_at IS NULL OR i.expires_at > ?)
+    LEFT JOIN owned_reservations owned ON owned.lot_id = i.id
     WHERE s.active = 1 AND s.authority_review_expires_at > ?
       AND s.product_media_review_expires_at > ?
       AND length(trim(s.marketing_authority_ref)) > 0 AND length(trim(s.product_media_ref)) >= 8
@@ -210,7 +236,11 @@ async function storefront(env) {
     GROUP BY s.sku, s.distributor_sku, p.unit_amount, p.currency, recurring.unit_amount, recurring.currency
     HAVING available_quantity > 0
     ORDER BY s.display_name
-  `).bind(env.PAYMENT_PROVIDER || "disabled", catalogValidThrough, catalogValidThrough, catalogValidThrough).all();
+  `).bind(
+    reservedCheckoutId, now,
+    env.PAYMENT_PROVIDER || "disabled",
+    catalogValidThrough, catalogValidThrough, catalogValidThrough
+  ).all();
   const displayProducts = (products.results || []).map((row) => ({
     ...row,
     package_image_path: packageImageForCatalogRow(row)

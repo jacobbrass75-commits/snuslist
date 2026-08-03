@@ -162,6 +162,26 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     policy_version: SUBSCRIPTION_TERMS_VERSION
   });
 
+  native.prepare("UPDATE inventory_lots SET quantity_available = 0 WHERE id = 'lot_1'").run();
+  const reservedOwnerStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET", cookie });
+  const reservedOwnerStorefront = await reservedOwnerStorefrontResponse.json();
+  assert.equal(reservedOwnerStorefront.commerce.available, true);
+  assert.equal(reservedOwnerStorefront.subscriptions.available, true);
+  assert.equal(reservedOwnerStorefront.products.length, 1);
+  assert.equal(reservedOwnerStorefront.products[0].maxQuantity, 1);
+  assert.deepEqual(reservedOwnerStorefront.products[0].subscription, {
+    unitAmount: 900,
+    currency: "usd",
+    cadenceDays: 30,
+    termsVersion: SUBSCRIPTION_TERMS_VERSION
+  });
+  const reservedAnonymousStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const reservedAnonymousStorefront = await reservedAnonymousStorefrontResponse.json();
+  assert.equal(reservedAnonymousStorefront.commerce.available, false);
+  assert.equal(reservedAnonymousStorefront.subscriptions.available, false);
+  assert.deepEqual(reservedAnonymousStorefront.products, []);
+  native.prepare("UPDATE inventory_lots SET quantity_available = 9 WHERE id = 'lot_1'").run();
+
   const checkoutEvent = JSON.stringify({
     id: "evt_monthlycheckout123",
     type: "checkout.session.completed",

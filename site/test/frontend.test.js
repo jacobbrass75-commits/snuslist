@@ -62,6 +62,20 @@ test("no-script and storage-denial states fail closed without breaking the sessi
   assert.match(app, /catch \{ \/\* In-memory state keeps this session usable\. \*\//);
 });
 
+test("payment returns never auto-submit except an exact completed verification callback", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const start = app.indexOf("async function resumeCheckoutFromReturn()");
+  const end = app.indexOf("function renderCheckoutProgress()", start);
+  const resume = app.slice(start, end);
+  assert.match(index, /id="checkout-return"[^>]*role="status"[^>]*aria-live="polite"[^>]*tabindex="-1"/);
+  assert.match(resume, /if \(hasCheckoutReturn\) \{/);
+  assert.match(resume, /if \(verification !== "complete"\) \{/);
+  assert.ok(resume.indexOf('verification !== "complete"') < resume.indexOf("await openPaymentSession(items)"));
+  assert.equal((resume.match(/await openPaymentSession\(items\)/g) || []).length, 1);
+  assert.doesNotMatch(resume, /No new charge was made|your cart is still here/i);
+  assert.match(resume, /has not confirmed an order or charge/);
+});
+
 test("story exits before the shop and closed list actions remain explainable", () => {
   const app = readFileSync(resolve(root, "app.js"), "utf8");
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");

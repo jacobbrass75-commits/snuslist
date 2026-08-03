@@ -170,7 +170,8 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
         ? IS NOT NULL AND EXISTS (
           SELECT 1 FROM inventory_reservations reservation
           JOIN checkout_lines line ON line.checkout_id = reservation.checkout_id AND line.sku = lot.sku
-          WHERE reservation.checkout_id = ? AND reservation.lot_id = lot.id AND reservation.status = 'reserved'
+          WHERE reservation.checkout_id = ? AND reservation.lot_id = lot.id
+            AND reservation.status = 'reserved' AND reservation.expires_at > ?
         )
       )
     )
@@ -183,7 +184,10 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
       AND length(trim(lot.supplier_invoice_ref)) > 0
       AND length(trim(lot.lot_code)) > 0
     LIMIT 1
-  `).bind(env.PAYMENT_PROVIDER, reservedCheckoutId, reservedCheckoutId, operationalThrough, operationalThrough, operationalThrough).first();
+  `).bind(
+    env.PAYMENT_PROVIDER, reservedCheckoutId, reservedCheckoutId, now,
+    operationalThrough, operationalThrough, operationalThrough
+  ).first();
   if (!saleable) return { available: false, reason: "catalog_inventory" };
 
   return {
@@ -204,7 +208,7 @@ function deliveryEmployeeRefs(env) {
   return refs.length && refs.every((ref) => /^[A-Za-z0-9._:-]{2,80}$/.test(ref)) ? refs : [];
 }
 
-export async function getSubscriptionState(env, commerce, now = Date.now(), validThrough = now) {
+export async function getSubscriptionState(env, commerce, now = Date.now(), validThrough = now, reservedCheckoutId = null) {
   if (!commerce?.available || env.SUBSCRIPTIONS_ENABLED !== "true") return { available: false, reason: "kill_switch" };
   if (!/^bpc_[A-Za-z0-9]+$/.test(String(env.STRIPE_BILLING_PORTAL_CONFIGURATION_ID || ""))) {
     return { available: false, reason: "portal_configuration" };
@@ -222,7 +226,16 @@ export async function getSubscriptionState(env, commerce, now = Date.now(), vali
     JOIN catalog_prices price ON price.sku = sku.sku
       AND price.provider = ? AND price.mode = 'subscription' AND price.active = 1
       AND price.currency = 'usd' AND price.unit_amount > 0
-    JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
+    JOIN inventory_lots lot ON lot.sku = sku.sku AND (
+      lot.quantity_available > 0 OR (
+        ? IS NOT NULL AND EXISTS (
+          SELECT 1 FROM inventory_reservations reservation
+          JOIN checkout_lines line ON line.checkout_id = reservation.checkout_id AND line.sku = lot.sku
+          WHERE reservation.checkout_id = ? AND reservation.lot_id = lot.id
+            AND reservation.status = 'reserved' AND reservation.expires_at > ?
+        )
+      )
+    )
       AND (lot.expires_at IS NULL OR lot.expires_at > ?)
     WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
       AND sku.product_media_review_expires_at > ?
@@ -230,7 +243,10 @@ export async function getSubscriptionState(env, commerce, now = Date.now(), vali
       AND length(trim(sku.product_media_ref)) >= 8
       AND length(trim(sku.distributor_sku)) > 0
     LIMIT 1
-  `).bind(env.PAYMENT_PROVIDER, validThrough, validThrough, validThrough).first();
+  `).bind(
+    env.PAYMENT_PROVIDER, reservedCheckoutId, reservedCheckoutId, now,
+    validThrough, validThrough, validThrough
+  ).first();
   const deliveryPrice = await env.DB.prepare(`
     SELECT id FROM delivery_zones
     WHERE retail_location_id = ? AND status = 'active' AND effective_at <= ?
@@ -463,12 +479,37 @@ export async function checkoutFlowStatus(request, env) {
       grantAad(flow.id, latest.age.id, "age-intent")
     ));
   }
+  const attempt = await findReservedCheckoutAttempt(flow.id, env, now);
+  if (attempt) {
+    const lines = await env.DB.prepare(`
+      SELECT sku, quantity FROM checkout_lines WHERE checkout_id = ? ORDER BY sku
+    `).bind(attempt.id).all();
+    checkoutIntent = {
+      mode: attempt.mode,
+      items: (lines.results || []).map((line) => ({ sku: line.sku, quantity: Number(line.quantity) })),
+      recurringConsent: attempt.mode === "subscription" && Number(attempt.recurring_consent_at || 0) > 0,
+      subscriptionTermsVersion: attempt.mode === "subscription" ? attempt.subscription_terms_version : null
+    };
+  }
   return jsonResponse({
     flowStatus: flow.status,
     delivery,
     age,
-    checkoutIntent
+    checkoutIntent,
+    payment: { state: publicPaymentState(attempt) }
   });
+}
+
+export async function storefrontCheckoutContext(request, env, now = Date.now()) {
+  let flow;
+  try {
+    flow = await requireFlow(request, env, now);
+  } catch (error) {
+    if (Number(error?.status) === 401) return null;
+    throw error;
+  }
+  const attempt = await findReservedCheckoutAttempt(flow.id, env, now);
+  return attempt ? { checkoutId: attempt.id, mode: attempt.mode } : null;
 }
 
 export async function createPaymentSession(request, env) {
@@ -479,6 +520,7 @@ export async function createPaymentSession(request, env) {
   const cart = validateCart(await readJson(request));
   const idempotencyHash = await hmac(`${flow.id}:${idempotencyKey}`, env.CHECKOUT_HMAC_KEY);
   let attempt = await env.DB.prepare("SELECT * FROM checkout_attempts WHERE idempotency_hash = ?").bind(idempotencyHash).first();
+  if (!attempt) attempt = await findReservedCheckoutAttempt(flow.id, env, now);
   if (attempt && attempt.mode !== cart.mode) throw httpError(409, "idempotency_conflict", "Your checkout option changed. Refresh it and try again.");
   if (attempt && Number(attempt.expires_at || 0) <= now) throw httpError(409, "checkout_attempt_expired", "This checkout attempt expired. Start again.");
   let persistedCatalog = null;
@@ -503,7 +545,7 @@ export async function createPaymentSession(request, env) {
   const sessionExpiresAt = attempt ? Number(attempt.expires_at) : now + SESSION_TTL_MS;
   const commerce = await requireCommerce(env, now, sessionExpiresAt, attempt?.id || null);
   const subscriptionState = cart.mode === "subscription"
-    ? await getSubscriptionState(env, commerce, now, sessionExpiresAt)
+    ? await getSubscriptionState(env, commerce, now, sessionExpiresAt, attempt?.id || null)
     : { available: false };
   if (cart.mode === "subscription" && !subscriptionState.available) {
     throw httpError(409, "subscription_unavailable", "Monthly renewal is not available for this checkout.");
@@ -605,10 +647,35 @@ export async function createPaymentSession(request, env) {
     try {
       await env.DB.batch(statements);
     } catch (error) {
-      if (/inventory_unavailable|constraint/i.test(String(error?.message || error))) {
+      const message = String(error?.message || error);
+      if (/inventory_unavailable/i.test(message)) {
         throw httpError(409, "inventory_changed", "An item just sold out. Refresh your cart.");
       }
-      throw error;
+      if (!/checkout_attempts\.flow_id|uq_checkout_flow/i.test(message)) throw error;
+      const winningAttempt = await findReservedCheckoutAttempt(flow.id, env, now);
+      if (!winningAttempt) throw error;
+      await assertPersistedCartAuthorization(winningAttempt.id, env, Math.max(Number(winningAttempt.expires_at), now + DELIVERY_OPERATING_HORIZON_MS));
+      await loadPersistedCart(winningAttempt.id, cart.items, env);
+      if (
+        winningAttempt.mode !== cart.mode ||
+        Number(winningAttempt.expires_at || 0) <= now ||
+        winningAttempt.request_fingerprint !== fingerprint ||
+        Number(winningAttempt.subtotal_amount) !== subtotalAmount ||
+        Number(winningAttempt.discount_amount) !== discountAmount ||
+        Number(winningAttempt.delivery_amount) !== deliveryAmount ||
+        Number(winningAttempt.total_amount) !== totalAmount ||
+        (winningAttempt.mode === "subscription" && winningAttempt.subscription_terms_version !== cart.subscriptionTermsVersion)
+      ) {
+        throw httpError(409, "idempotency_conflict", "Your cart or checkout option changed. Refresh it and try again.");
+      }
+      if (winningAttempt.status === "created" && winningAttempt.provider_session_url) {
+        return jsonResponse({ url: winningAttempt.provider_session_url, expiresAt: winningAttempt.expires_at }, 200);
+      }
+      if (winningAttempt.status !== "creating") throw httpError(409, "checkout_attempt_closed", "Start a new checkout attempt.");
+      if (winningAttempt.provider_session_phase === "session_ambiguous") {
+        throw httpError(503, "checkout_manual_reconciliation_required", "This payment session requires operator review. Do not start another payment.");
+      }
+      attempt = winningAttempt;
     }
   }
 
@@ -636,7 +703,7 @@ export async function createPaymentSession(request, env) {
       prepared = await adapter.prepareSession({
         checkoutId: attempt.id,
         flowId: flow.id,
-        providerIdempotencyKey: idempotencyHash,
+        providerIdempotencyKey: attempt.idempotency_hash,
         publicOrigin: new URL(env.PUBLIC_ORIGIN).origin,
         expiresAt: Number(attempt.expires_at),
         delivery,
@@ -721,6 +788,35 @@ function preparedSessionFromAttempt(attempt) {
     discountAmount: Number(attempt.discount_amount),
     deliveryAmount: Number(attempt.delivery_amount)
   };
+}
+
+async function findReservedCheckoutAttempt(flowId, env, now) {
+  return env.DB.prepare(`
+    SELECT checkout.*
+    FROM checkout_attempts checkout
+    WHERE checkout.flow_id = ?
+      AND checkout.status IN ('creating', 'created')
+      AND checkout.expires_at > ?
+      AND EXISTS (
+        SELECT 1 FROM inventory_reservations reservation
+        WHERE reservation.checkout_id = checkout.id
+          AND reservation.status = 'reserved'
+          AND reservation.expires_at > ?
+      )
+    ORDER BY checkout.created_at DESC, checkout.rowid DESC
+    LIMIT 1
+  `).bind(flowId, now, now).first();
+}
+
+function publicPaymentState(attempt) {
+  if (!attempt) return "not_started";
+  if (attempt.status === "created" && attempt.provider_session_url) return "resumable";
+  if (
+    attempt.status === "created" ||
+    attempt.provider_session_phase === "session_dispatching" ||
+    attempt.provider_session_phase === "session_ambiguous"
+  ) return "reconciling";
+  return "preparing";
 }
 
 export async function retryAmbiguousPaymentSession(env, checkoutId) {
