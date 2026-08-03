@@ -543,13 +543,20 @@ test("story exits before the shop and closed list actions lead to persistent rec
   assert.doesNotMatch(app, /remains pending in case a place opens/);
 });
 
-test("story art is rights-safe, generic, and does not promote research product photography", () => {
+test("story art restores exact cited product cans without changing private-preview controls", () => {
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
-  assert.doesNotMatch(story, /PRODUCT_TINS|product-reference\//);
+  assert.match(story, /const PRODUCT_TINS =/);
+  assert.match(story, /"HELWIT MINT": "\.\/product-reference\/helwit-mint\.webp"/);
+  assert.match(story, /"XQS TROPICAL": "\.\/product-reference\/xqs-tropical\.webp"/);
+  assert.match(story, /"GLITCH CHERRY COLA": "\.\/product-reference\/glitch-cherry-cola\.webp"/);
+  assert.match(story, /"DUNC ICE": "\.\/product-reference\/dunc-ice\.webp"/);
+  assert.match(story, /"77 WATERMELON": "\.\/product-reference\/77-watermelon\.webp"/);
+  assert.match(story, /tin tin--photo/);
+  assert.match(story, /fetchpriority="high"/);
   assert.doesNotMatch(story, /Sweden-picked|STHLM|SEP 03|SKIP · PAUSE|NORDIC/);
-  assert.match(story, /SUPPLY \/ \$\{number\}/);
-  assert.match(story, /MINT STUDY/);
   assert.match(story, /PLANNED SERVICE AREA/);
+  assert.match(index, /Commercial media rights are not documented/);
+  assert.match(index, /Research only · not for sale/);
 });
 
 test("checkout requires a private member capability and never restores a stale verified address over edits", () => {
@@ -777,7 +784,15 @@ test("every displayed pouch uses an exact cited product package image", () => {
     assert.ok(worker.includes(product.distributorSku), `missing server SKU mapping for ${product.displayName}`);
     assert.ok(worker.includes(`"${product.displayName}"`), `missing server identity mapping for ${product.displayName}`);
   }
-  assert.doesNotMatch(story, /product-reference\//);
+  const storyReferences = [...story.matchAll(/"\.\/product-reference\/([a-z0-9-]+\.webp)"/g)].map((match) => match[1]);
+  assert.deepEqual(new Set(storyReferences), new Set([
+    "helwit-mint.webp",
+    "xqs-tropical.webp",
+    "glitch-cherry-cola.webp",
+    "dunc-ice.webp",
+    "77-watermelon.webp"
+  ]));
+  for (const name of storyReferences) assert.ok(existsSync(resolve(root, "public", "product-reference", name)), `missing story product photo ${name}`);
   assert.equal(new Set([...index.matchAll(/href="https:\/\/snusme\.io\/(?:ca\/)?[^"#]+\.html"/g)].map((match) => match[0])).size, 15);
   assert.equal((index.match(/View source on SnusMe/g) || []).length, 15);
   assert.match(readFileSync(resolve(root, "app.js"), "utf8"), /Research only · not stocked/);

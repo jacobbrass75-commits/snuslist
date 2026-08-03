@@ -420,7 +420,17 @@
     return wrapper;
   }
 
-  function tin(label, number, tone, detail) {
+  const PRODUCT_TINS = {
+    "HELWIT MINT": "./product-reference/helwit-mint.webp",
+    "XQS TROPICAL": "./product-reference/xqs-tropical.webp",
+    "GLITCH CHERRY COLA": "./product-reference/glitch-cherry-cola.webp",
+    "DUNC ICE": "./product-reference/dunc-ice.webp",
+    "77 WATERMELON": "./product-reference/77-watermelon.webp"
+  };
+
+  function tin(label, number, tone, detail, priority = false) {
+    const source = PRODUCT_TINS[label];
+    if (source) return `<div class="tin tin--photo tin--${tone}"><img src="${source}" alt="" width="560" height="560" loading="${priority ? "eager" : "lazy"}" decoding="async"${priority ? ' fetchpriority="high"' : ""}></div>`;
     return `<div class="tin tin--${tone}"><div class="tin__rim"></div><div class="tin__face"><small>SUPPLY / ${number}</small><strong>${label}</strong><span>${detail}</span></div></div>`;
   }
 
@@ -432,7 +442,7 @@
       <div class="fjord"></div><div class="pier"></div>
       <div class="cargo-crate"><i></i><span>SOURCE<br>→ BOULDER</span></div>
       <div class="route-arc"><i></i><b></b></div>
-      ${tin("MINT STUDY", "SS-01", "mint", "UNBRANDED SAMPLE")}
+      ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH", true)}
       <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Source-backed finds.<br>Close-to-home routes.</strong></div>
     `,
     vault: `
@@ -440,10 +450,10 @@
       <div class="vault-shell"><div class="vault-grid"></div><div class="vault-light vault-light--one"></div><div class="vault-light vault-light--two"></div></div>
       <div class="display-shelf display-shelf--top"></div><div class="display-shelf display-shelf--bottom"></div>
       <div class="vault-tins">
-        ${tin("MINT STUDY", "SS-01", "mint", "RESEARCH SAMPLE")}
-        ${tin("TROPICAL STUDY", "SS-02", "citrus", "RESEARCH SAMPLE")}
-        ${tin("COLA STUDY", "SS-03", "coffee", "RESEARCH SAMPLE")}
-        ${tin("ICE STUDY", "SS-04", "ice", "RESEARCH SAMPLE")}
+        ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH")}
+        ${tin("XQS TROPICAL", "3082", "citrus", "8 MG / POUCH")}
+        ${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG / POUCH")}
+        ${tin("DUNC ICE", "DC1011", "ice", "4 MG / POUCH")}
       </div>
       <div class="list-card"><span>PRIVATE CLUB</span><strong>100</strong><small>PEOPLE · HARD CAP</small></div>
     `,
@@ -456,7 +466,7 @@
         <div class="flavor-tile flavor-tile--coffee"><span>04</span><strong>COFFEE</strong><small>ROAST / SPICE</small></div>
       </div>
       <div class="selector-dial"><i></i><span>YOUR<br>LANE</span></div>
-      ${tin("FRUIT STUDY", "SS-05", "cream", "UNBRANDED SAMPLE")}
+      ${tin("77 WATERMELON", "773020", "cream", "10.4 MG / POUCH")}
       <div class="spec-card"><small>STATUS</small><strong>RESEARCH</strong><small>RELEASE</small><strong>REVIEW</strong></div>
     `,
     route: `
@@ -478,15 +488,15 @@
     bogo: `
       <div class="scene-chip">THE HOUSE PAIR · PREVIEW OFFER</div>
       <div class="offer-ticket"><small>DROP 001 / TEST OFFER</small><strong>PAIR<br>THE<br>NORTH.</strong><span>FIXED-PRICE BUNDLE PREVIEW</span></div>
-      <div class="sleeve sleeve--one"><i></i>${tin("MINT STUDY", "SS-01", "mint", "UNBRANDED")}${tin("TROPICAL STUDY", "SS-02", "citrus", "UNBRANDED")}</div>
-      <div class="sleeve sleeve--two"><i></i>${tin("COLA STUDY", "SS-03", "coffee", "UNBRANDED")}${tin("ICE STUDY", "SS-04", "ice", "UNBRANDED")}</div>
+      <div class="sleeve sleeve--one"><i></i>${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH")}${tin("XQS TROPICAL", "3082", "citrus", "8 MG / POUCH")}</div>
+      <div class="sleeve sleeve--two"><i></i>${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG / POUCH")}${tin("DUNC ICE", "DC1011", "ice", "4 MG / POUCH")}</div>
       <div class="legal-tag"><span>PROMO STATUS</span><strong>PREVIEW</strong><small>NO LIVE OFFER</small></div>
     `,
     monthly: `
       <div class="scene-chip">MONTHLY NORTHBOUND</div>
       <div class="parcel"><div class="parcel__lid"><span>SNUS SUPPLY</span><small>PACKED FOR THE LIST</small></div><div class="parcel__base"></div></div>
       <div class="parcel-tins">
-        ${tin("MINT STUDY", "SS-01", "mint", "UNBRANDED")}${tin("TROPICAL STUDY", "SS-02", "citrus", "UNBRANDED")}${tin("COLA STUDY", "SS-03", "coffee", "UNBRANDED")}
+        ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG")}${tin("XQS TROPICAL", "3082", "citrus", "8 MG")}${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG")}
       </div>
       <div class="calendar-card"><small>ROUTE DATE</small><strong>AFTER<br>ADDRESS<br>CHECK</strong><span>MANAGE · CANCEL</span></div>
       <div class="final-stamp"><span>SS</span><i>CO</i><small>FOUNDING LIST</small></div>
