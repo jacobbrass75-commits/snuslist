@@ -1,7 +1,7 @@
 import {
   API_PREFIX,
-  REQUIRED_COMMERCE_CONTROLS,
   assertSameOrigin,
+  decryptText,
   encryptText,
   hmac,
   httpError,
@@ -10,11 +10,21 @@ import {
   readJson,
   securityHeaders,
   sha256,
-  validateCart,
   validatePostalCode,
   validateWaitlist,
   withSecurityHeaders
 } from "./lib.js";
+import {
+  checkoutFlowStatus,
+  createAgeGrant,
+  createCheckoutFlow,
+  createDeliveryGrant,
+  createPaymentSession,
+  getCommerceState,
+  handleAgeWebhook,
+  handleStripeWebhook,
+  orderStatus
+} from "./commerce.js";
 
 const GENERIC_WAITLIST_RESPONSE = {
   accepted: true,
@@ -36,6 +46,9 @@ export default {
         message: status >= 500 ? "The service is temporarily unavailable." : error?.publicMessage || "Request failed."
       }, status);
     }
+  },
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(runMaintenance(env));
   }
 };
 
@@ -53,14 +66,54 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/confirm`) return confirmWaitlist(url, env);
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/unsubscribe`) return unsubscribeWaitlist(url, env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/delivery/eligibility`) return deliveryEligibility(request, env);
-  if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/sessions`) return checkoutSession(request, env);
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/webhooks/age-verification`) return handleAgeWebhook(request, env);
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/webhooks/stripe`) return handleStripeWebhook(request, env);
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/maintenance`) {
+    if (!env.MAINTENANCE_TOKEN) throw httpError(503, "maintenance_unconfigured", "Maintenance unavailable.");
+    const supplied = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+    const [suppliedHash, expectedHash] = await Promise.all([sha256(supplied), sha256(env.MAINTENANCE_TOKEN)]);
+    if (!supplied || suppliedHash !== expectedHash) throw httpError(401, "maintenance_unauthorized", "Unauthorized.");
+    await runMaintenance(env);
+    return jsonResponse({ ok: true });
+  }
+
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/flows`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "checkout-flow", 20, 15 * 60 * 1000);
+    return createCheckoutFlow(request, env);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/delivery-grants`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "checkout-delivery", 20, 15 * 60 * 1000);
+    return createDeliveryGrant(request, env);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/age-grants`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "checkout-age", 10, 15 * 60 * 1000);
+    return createAgeGrant(request, env);
+  }
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/checkout/status`) {
+    assertSameOrigin(request);
+    return checkoutFlowStatus(request, env);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/sessions`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "checkout-session", 10, 15 * 60 * 1000);
+    return createPaymentSession(request, env);
+  }
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/orders/status`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "order-status", 60, 15 * 60 * 1000);
+    return orderStatus(request, env, url);
+  }
   return jsonResponse({ error: "not_found", message: "Endpoint not found." }, 404);
 }
 
 async function storefront(env) {
   const now = Date.now();
   const settings = await getSettings(env);
-  const commerce = await commerceState(env, now);
+  const commerce = await getCommerceState(env, now);
+  const catalogValidThrough = commerce.available ? commerce.operationalThrough : now;
   const products = await env.DB.prepare(`
     SELECT
       s.sku,
@@ -76,23 +129,27 @@ async function storefront(env) {
       p.currency,
       COALESCE(SUM(i.quantity_available), 0) AS available_quantity
     FROM catalog_skus s
-    JOIN catalog_prices p ON p.sku = s.sku AND p.mode = 'one_time' AND p.active = 1
+    JOIN catalog_prices p ON p.sku = s.sku AND p.provider = ? AND p.mode = 'one_time' AND p.active = 1
     LEFT JOIN inventory_lots i ON i.sku = s.sku AND i.quantity_available > 0 AND (i.expires_at IS NULL OR i.expires_at > ?)
     WHERE s.active = 1 AND s.authority_review_expires_at > ?
     GROUP BY s.sku, p.unit_amount, p.currency
     HAVING available_quantity > 0
     ORDER BY s.display_name
-  `).bind(now, now).all();
+  `).bind(env.PAYMENT_PROVIDER || "disabled", catalogValidThrough, catalogValidThrough).all();
+
+  const waitlistOpen = Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true" && waitlistConfigured(env);
 
   return jsonResponse({
     waitlist: {
-      open: Boolean(settings?.waitlist_open),
+      open: waitlistOpen,
       consentVersion: settings?.marketing_consent_version || null,
       turnstileSiteKey: env.TURNSTILE_SITE_KEY || null
     },
     commerce: {
       available: commerce.available,
-      message: commerce.available ? "Verified inventory is available." : "Checkout remains off until every launch control is active."
+      message: commerce.available ? "Verified inventory is available." : "Checkout remains off until every launch control is active.",
+      privacyPolicyVersion: commerce.available ? commerce.privacyPolicyVersion : null,
+      termsVersion: commerce.available ? commerce.termsVersion : null
     },
     products: (products.results || []).map((row) => ({
       sku: row.sku,
@@ -113,14 +170,17 @@ async function storefront(env) {
 
 async function waitlistStatus(env) {
   const settings = await getSettings(env);
-  return jsonResponse({ open: Boolean(settings?.waitlist_open), consentVersion: settings?.marketing_consent_version || null });
+  return jsonResponse({
+    open: Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true" && waitlistConfigured(env),
+    consentVersion: settings?.marketing_consent_version || null
+  });
 }
 
 async function joinWaitlist(request, env, ctx) {
   assertSameOrigin(request);
   requireWaitlistSecrets(env);
   const settings = await getSettings(env);
-  if (!settings?.waitlist_open) throw httpError(503, "waitlist_closed", "The list is temporarily closed.");
+  if (!settings?.waitlist_open || env.WAITLIST_ENABLED !== "true") throw httpError(503, "waitlist_closed", "The list is temporarily closed.");
   const input = await readJson(request);
   const data = validateWaitlist(input, settings.marketing_consent_version);
   await enforceRateLimit(request, env, "waitlist", 8, 15 * 60 * 1000);
@@ -168,7 +228,7 @@ async function joinWaitlist(request, env, ctx) {
       consent_at = excluded.consent_at,
       confirmation_token_hash = CASE WHEN waitlist_members.status = 'active' THEN waitlist_members.confirmation_token_hash ELSE excluded.confirmation_token_hash END,
       confirmation_expires_at = CASE WHEN waitlist_members.status = 'active' THEN waitlist_members.confirmation_expires_at ELSE excluded.confirmation_expires_at END,
-      unsubscribe_token_hash = excluded.unsubscribe_token_hash,
+      unsubscribe_token_hash = CASE WHEN waitlist_members.status = 'active' THEN waitlist_members.unsubscribe_token_hash ELSE excluded.unsubscribe_token_hash END,
       status = CASE WHEN waitlist_members.status = 'active' THEN 'active' ELSE 'pending' END,
       updated_at = excluded.updated_at,
       unsubscribed_at = NULL,
@@ -198,14 +258,30 @@ async function joinWaitlist(request, env, ctx) {
   if (!result) return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
 
   const eventKind = result.created_at === now ? "joined" : "reconsented";
-  await env.DB.prepare("INSERT INTO waitlist_events (id, member_id, kind, consent_version, occurred_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(crypto.randomUUID(), result.id, eventKind, settings.marketing_consent_version, now).run();
-
   if (result.status !== "active") {
     const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
     const confirmationUrl = `${publicOrigin}${API_PREFIX}/waitlist/confirm?token=${encodeURIComponent(confirmationToken)}`;
     const unsubscribeUrl = `${publicOrigin}${API_PREFIX}/waitlist/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`;
-    ctx.waitUntil(sendWaitlistEmail(env, { email: data.email, firstName: data.firstName, confirmationUrl, unsubscribeUrl }));
+    const outboxId = crypto.randomUUID();
+    const encryptedPayload = await encryptText(
+      JSON.stringify({ email: data.email, firstName: data.firstName, confirmationUrl, unsubscribeUrl }),
+      env.PII_ENCRYPTION_KEY,
+      `waitlist-outbox:${outboxId}`
+    );
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM waitlist_outbox WHERE member_id = ? AND status IN ('pending', 'failed')").bind(result.id),
+      env.DB.prepare("INSERT INTO waitlist_events (id, member_id, kind, consent_version, occurred_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(crypto.randomUUID(), result.id, eventKind, settings.marketing_consent_version, now),
+      env.DB.prepare(`
+        INSERT INTO waitlist_outbox (
+          id, member_id, kind, payload_cipher, payload_iv, pii_key_version, status, attempts, next_attempt_at, created_at
+        ) VALUES (?, ?, 'confirmation', ?, ?, ?, 'pending', 0, ?, ?)
+      `).bind(outboxId, result.id, encryptedPayload.cipher, encryptedPayload.iv, Number(env.PII_KEY_VERSION || 1), now, now)
+    ]);
+    ctx.waitUntil(processWaitlistOutbox(env, outboxId));
+  } else {
+    await env.DB.prepare("INSERT INTO waitlist_events (id, member_id, kind, consent_version, occurred_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(crypto.randomUUID(), result.id, eventKind, settings.marketing_consent_version, now).run();
   }
 
   return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
@@ -253,45 +329,23 @@ async function deliveryEligibility(request, env) {
   await enforceRateLimit(request, env, "delivery", 30, 15 * 60 * 1000);
   const now = Date.now();
   const zone = await env.DB.prepare(`
-    SELECT id, postal_code, locality, delivery_day, order_cutoff
-    FROM delivery_zones
-    WHERE postal_code = ? AND status = 'active' AND effective_at <= ? AND (expires_at IS NULL OR expires_at > ?)
-    ORDER BY effective_at DESC LIMIT 1
-  `).bind(postalCode, now, now).first();
+    SELECT zone.id, zone.postal_code, zone.locality, zone.delivery_day, zone.order_cutoff, zone.delivery_fee_amount
+    FROM delivery_zones zone
+    JOIN retail_locations location ON location.id = zone.retail_location_id
+    WHERE zone.postal_code = ? AND zone.status = 'active' AND zone.effective_at <= ?
+      AND (zone.expires_at IS NULL OR zone.expires_at > ?)
+      AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
+    ORDER BY zone.effective_at DESC LIMIT 1
+  `).bind(postalCode, now, now, now, now).first();
   return jsonResponse({
     eligible: Boolean(zone),
     postalCode,
     locality: zone?.locality || null,
     deliveryDay: zone?.delivery_day || null,
-    orderCutoff: zone?.order_cutoff || null
+    orderCutoff: zone?.order_cutoff || null,
+    deliveryFeeAmount: zone?.delivery_fee_amount ?? null,
+    currency: zone ? "usd" : null
   });
-}
-
-async function checkoutSession(request, env) {
-  assertSameOrigin(request);
-  const commerce = await commerceState(env, Date.now());
-  if (!commerce.available) throw httpError(503, "checkout_unavailable", "Checkout is not available yet. No payment was made.");
-  const idempotencyKey = request.headers.get("Idempotency-Key") || "";
-  if (!/^[A-Za-z0-9._:-]{16,200}$/.test(idempotencyKey)) throw httpError(400, "idempotency_key_required", "Refresh your cart and try again.");
-  validateCart(await readJson(request));
-
-  // Checkout is deliberately fail-closed until the age and delivery verification
-  // adapters issue short-lived grants bound to an HttpOnly checkout-flow cookie.
-  // No browser-supplied age, price, SKU, inventory, address, or approval value is trusted.
-  throw httpError(428, "verification_required", "Complete identity and delivery verification before checkout.");
-}
-
-async function commerceState(env, now) {
-  if (env.LIVE_CHECKOUT_ENABLED !== "true") return { available: false, reason: "kill_switch" };
-  if (!env.PAYMENT_PROVIDER || !env.PAYMENT_PROVIDER_SECRET) return { available: false, reason: "payment_adapter" };
-  if (!env.AGE_VERIFICATION_PROVIDER_ENDPOINT || !env.AGE_VERIFICATION_PROVIDER_SECRET) return { available: false, reason: "age_adapter" };
-  const placeholders = REQUIRED_COMMERCE_CONTROLS.map(() => "?").join(",");
-  const controls = await env.DB.prepare(`
-    SELECT control FROM compliance_controls
-    WHERE control IN (${placeholders}) AND approved = 1 AND (expires_at IS NULL OR expires_at > ?)
-  `).bind(...REQUIRED_COMMERCE_CONTROLS, now).all();
-  const approved = new Set((controls.results || []).map((row) => row.control));
-  return { available: REQUIRED_COMMERCE_CONTROLS.every((control) => approved.has(control)), reason: "controls" };
 }
 
 async function enforceRateLimit(request, env, scope, limit, windowMs) {
@@ -329,11 +383,81 @@ async function sendWaitlistEmail(env, payload) {
     headers: { "Authorization": `Bearer ${env.EMAIL_PROVIDER_TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify({ template: "snooze-waitlist-confirmation", ...payload })
   });
-  if (!response.ok) console.error("waitlist_email_failed", response.status);
+  if (!response.ok) {
+    const error = new Error(`email_http_${response.status}`);
+    error.code = `email_http_${response.status}`;
+    throw error;
+  }
+}
+
+async function processWaitlistOutbox(env, outboxId) {
+  const now = Date.now();
+  const row = await env.DB.prepare(`
+    UPDATE waitlist_outbox
+    SET status = 'sending', attempts = attempts + 1
+    WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < 12
+    RETURNING id, payload_cipher, payload_iv, attempts
+  `).bind(outboxId, now).first();
+  if (!row) return;
+  try {
+    const payload = JSON.parse(await decryptText(
+      row.payload_cipher,
+      row.payload_iv,
+      env.PII_ENCRYPTION_KEY,
+      `waitlist-outbox:${row.id}`
+    ));
+    await sendWaitlistEmail(env, payload);
+    await env.DB.prepare("UPDATE waitlist_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
+      .bind(Date.now(), row.id).run();
+  } catch (error) {
+    const terminal = Number(row.attempts) >= 12;
+    const delay = Math.min(24 * 60 * 60 * 1000, 60 * 1000 * (2 ** Math.max(0, Number(row.attempts) - 1)));
+    await env.DB.prepare(`
+      UPDATE waitlist_outbox SET status = ?, next_attempt_at = ?, last_error_code = ?
+      WHERE id = ? AND status = 'sending'
+    `).bind(
+      terminal ? "failed" : "pending",
+      Date.now() + delay,
+      boundedErrorCode(error?.code || error?.message || "email_failed"),
+      row.id
+    ).run();
+    console.error("waitlist_email_failed", boundedErrorCode(error?.code || error?.message || "email_failed"));
+  }
+}
+
+async function runMaintenance(env) {
+  requireDatabase(env);
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE inventory_reservations SET status = 'expired', released_at = ? WHERE status = 'reserved' AND expires_at <= ?").bind(now, now),
+    env.DB.prepare("UPDATE checkout_attempts SET status = 'expired', updated_at = ? WHERE status IN ('creating', 'created') AND expires_at <= ?").bind(now, now),
+    env.DB.prepare("UPDATE checkout_flows SET status = 'expired', last_seen_at = ? WHERE status IN ('active', 'checkout_created') AND expires_at <= ?").bind(now, now),
+    env.DB.prepare("UPDATE verification_grants SET status = 'expired' WHERE status IN ('pending', 'verified') AND expires_at <= ?").bind(now),
+    env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'pending' AND confirmation_expires_at <= ?").bind(now),
+    env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'unsubscribed' AND retention_delete_at <= ?").bind(now),
+    env.DB.prepare("UPDATE waitlist_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
+    env.DB.prepare("DELETE FROM rate_limits WHERE updated_at < ?").bind(now - 24 * 60 * 60 * 1000)
+  ]);
+  const due = await env.DB.prepare(`
+    SELECT id FROM waitlist_outbox
+    WHERE status = 'pending' AND next_attempt_at <= ? AND attempts < 12
+    ORDER BY next_attempt_at LIMIT 25
+  `).bind(now).all();
+  for (const row of due.results || []) await processWaitlistOutbox(env, row.id);
+}
+
+function boundedErrorCode(value) {
+  return String(value || "unknown").replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 100);
 }
 
 function redirectWithWaitlistStatus(env, status) {
-  const destination = new URL(env.PUBLIC_ORIGIN || "https://example.invalid");
+  let destination;
+  try {
+    destination = new URL(env.PUBLIC_ORIGIN);
+    if (destination.protocol !== "https:") throw new Error("public origin must be HTTPS");
+  } catch {
+    throw httpError(503, "public_origin_unconfigured", "The service is temporarily unavailable.");
+  }
   destination.searchParams.set("waitlist", status);
   destination.hash = "list";
   return new Response(null, { status: 303, headers: { Location: destination.toString(), ...securityHeaders() } });
@@ -348,7 +472,22 @@ function requireDatabase(env) {
 }
 
 function requireWaitlistSecrets(env) {
-  if (!env.PII_ENCRYPTION_KEY || !env.PII_LOOKUP_HMAC_KEY || !env.RATE_LIMIT_HMAC_KEY) {
-    throw httpError(503, "waitlist_unconfigured", "Signup is temporarily unavailable.");
+  if (!waitlistConfigured(env)) throw httpError(503, "waitlist_unconfigured", "Signup is temporarily unavailable.");
+}
+
+function waitlistConfigured(env) {
+  return Boolean(
+    env.PII_ENCRYPTION_KEY && env.PII_LOOKUP_HMAC_KEY && env.RATE_LIMIT_HMAC_KEY &&
+    env.EMAIL_PROVIDER_TOKEN && isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) && isHttpsUrl(env.PUBLIC_ORIGIN) &&
+    String(env.MAINTENANCE_TOKEN || "").length >= 32 &&
+    (env.REQUIRE_TURNSTILE !== "true" || (env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY))
+  );
+}
+
+function isHttpsUrl(value) {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
   }
 }

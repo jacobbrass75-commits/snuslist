@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `uq_checkout_flow` ON `checkout_attempts` (`flow_id`);

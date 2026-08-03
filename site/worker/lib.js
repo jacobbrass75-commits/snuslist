@@ -1,5 +1,6 @@
 export const API_PREFIX = "/api/v1";
 export const MAX_BODY_BYTES = 16 * 1024;
+export const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 export const WAITLIST_LANES = new Set(["mint", "citrus", "botanical", "coffee"]);
 export const WAITLIST_CADENCES = new Set(["drops", "monthly"]);
 export const REQUIRED_COMMERCE_CONTROLS = [
@@ -66,6 +67,14 @@ export async function readJson(request) {
   }
 }
 
+export async function readRawBody(request, maximumBytes = MAX_WEBHOOK_BODY_BYTES) {
+  const declaredLength = Number(request.headers.get("Content-Length") || 0);
+  if (declaredLength > maximumBytes) throw httpError(413, "request_too_large", "Request is too large.");
+  const body = await request.text();
+  if (new TextEncoder().encode(body).byteLength > maximumBytes) throw httpError(413, "request_too_large", "Request is too large.");
+  return body;
+}
+
 export function validateWaitlist(input, expectedConsentVersion) {
   const email = String(input?.email || "").trim().toLowerCase();
   const firstName = String(input?.firstName || "").trim();
@@ -108,7 +117,38 @@ export function validateCart(input) {
     throw httpError(400, "invalid_cart", "Your cart contains an invalid item.");
   }
   if (new Set(normalized.map((item) => item.sku)).size !== normalized.length) throw httpError(400, "invalid_cart", "Combine duplicate cart items.");
-  return { mode, items: normalized };
+  return { mode, items: normalized.sort((left, right) => left.sku.localeCompare(right.sku)) };
+}
+
+export function validateDeliveryDetails(input, expectedPolicies) {
+  const recipientName = cleanText(input?.recipientName, 100);
+  const email = String(input?.email || "").trim().toLowerCase();
+  const phoneDigits = String(input?.phone || "").replace(/\D/g, "");
+  const line1 = cleanText(input?.line1, 120);
+  const line2 = cleanText(input?.line2, 80);
+  const city = cleanText(input?.city, 80);
+  const state = String(input?.state || "").trim().toUpperCase();
+  const postalCode = validatePostalCode(input?.postalCode);
+  const country = String(input?.country || "US").trim().toUpperCase();
+
+  if (recipientName.length < 2) throw httpError(400, "invalid_recipient", "Enter the recipient's full name.");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw httpError(400, "invalid_email", "Enter a valid email address.");
+  if (!(phoneDigits.length === 10 || (phoneDigits.length === 11 && phoneDigits.startsWith("1")))) throw httpError(400, "invalid_phone", "Enter a valid U.S. mobile number.");
+  if (line1.length < 4 || /\bP\.?\s*O\.?\s*Box\b/i.test(line1)) throw httpError(400, "invalid_address", "Enter a physical Colorado delivery address, not a P.O. box.");
+  if (city.length < 2 || state !== "CO" || country !== "US" || !postalCode.startsWith("8")) throw httpError(400, "invalid_address", "Enter a physical Colorado delivery address.");
+  if (input?.acceptPolicies !== true) throw httpError(400, "policy_consent_required", "Accept the Privacy Notice and Terms to continue.");
+  if (input?.privacyPolicyVersion !== expectedPolicies?.privacyPolicyVersion || input?.termsVersion !== expectedPolicies?.termsVersion) {
+    throw httpError(409, "policy_version_changed", "The checkout terms changed. Refresh and review them again.");
+  }
+
+  return {
+    recipientName,
+    email,
+    phone: phoneDigits.length === 10 ? `+1${phoneDigits}` : `+${phoneDigits}`,
+    address: { line1, line2, city, state: "CO", postalCode, country: "US" },
+    privacyPolicyVersion: expectedPolicies.privacyPolicyVersion,
+    termsVersion: expectedPolicies.termsVersion
+  };
 }
 
 export function httpError(status, code, message) {
@@ -137,14 +177,41 @@ export async function hmac(value, encodedKey) {
   return toHex(new Uint8Array(digest));
 }
 
-export async function encryptText(value, encodedKey) {
+export async function hmacText(value, rawKey) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(rawKey)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const digest = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(value)));
+  return toHex(new Uint8Array(digest));
+}
+
+export async function verifyTimedSignature(payload, signatureHeader, secret, nowSeconds = Math.floor(Date.now() / 1000), toleranceSeconds = 300) {
+  const parts = String(signatureHeader || "").split(",").map((part) => part.trim());
+  const timestamp = Number(parts.find((part) => part.startsWith("t="))?.slice(2));
+  const signatures = parts.filter((part) => part.startsWith("v1=")).map((part) => part.slice(3));
+  if (!Number.isInteger(timestamp) || !signatures.length || Math.abs(nowSeconds - timestamp) > toleranceSeconds) return false;
+  const expected = await hmacText(`${timestamp}.${payload}`, secret);
+  return signatures.some((signature) => constantTimeEqual(signature, expected));
+}
+
+export async function encryptText(value, encodedKey, additionalData = "") {
   if (value === "" || value == null) return { cipher: null, iv: null };
   const keyBytes = fromBase64(encodedKey);
   if (keyBytes.byteLength !== 32) throw new Error("PII encryption key must decode to exactly 32 bytes");
   const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(String(value)));
+  const algorithm = { name: "AES-GCM", iv };
+  if (additionalData) algorithm.additionalData = new TextEncoder().encode(additionalData);
+  const cipher = await crypto.subtle.encrypt(algorithm, key, new TextEncoder().encode(String(value)));
   return { cipher: toBase64Url(new Uint8Array(cipher)), iv: toBase64Url(iv) };
+}
+
+export async function decryptText(cipher, iv, encodedKey, additionalData = "") {
+  const keyBytes = fromBase64(encodedKey);
+  if (keyBytes.byteLength !== 32) throw new Error("PII encryption key must decode to exactly 32 bytes");
+  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["decrypt"]);
+  const algorithm = { name: "AES-GCM", iv: fromBase64(iv) };
+  if (additionalData) algorithm.additionalData = new TextEncoder().encode(additionalData);
+  const plain = await crypto.subtle.decrypt(algorithm, key, fromBase64(cipher));
+  return new TextDecoder().decode(plain);
 }
 
 export function toBase64Url(bytes) {
@@ -162,4 +229,17 @@ function fromBase64(value) {
 
 function toHex(bytes) {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function cleanText(value, maximumLength) {
+  const text = String(value || "").trim().replace(/\s+/g, " ");
+  if (text.length > maximumLength) throw httpError(400, "invalid_field", "One of the submitted fields is too long.");
+  return text;
+}
+
+function constantTimeEqual(left, right) {
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index += 1) difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  return difference === 0;
 }

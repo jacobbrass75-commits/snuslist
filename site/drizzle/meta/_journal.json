@@ -8,6 +8,34 @@
       "when": 1785719756301,
       "tag": "0000_worried_elektra",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1785720849400,
+      "tag": "0001_familiar_blade",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1785720991333,
+      "tag": "0002_eminent_the_enforcers",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1785721167968,
+      "tag": "0003_flimsy_unus",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1785722120842,
+      "tag": "0004_unusual_lord_hawal",
+      "breakpoints": true
     }
   ]
 }

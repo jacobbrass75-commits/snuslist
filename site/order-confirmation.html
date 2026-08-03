@@ -12,9 +12,24 @@
     <main class="legal-shell order-status-shell">
       <a class="legal-back" href="./">&larr; Back to Snooze Supply</a>
       <p class="kicker">Secure order status</p>
-      <h1>Payment received does not mean delivery is scheduled.</h1>
-      <p class="legal-lede">When checkout is eventually activated, this page will retrieve a server-verified order status. Do not rely on a URL parameter, screenshot, or browser message as proof of payment.</p>
-      <section><h2>Private preview</h2><p>No order can currently reach this page because checkout is disabled. The production version will show only server-confirmed status and provide delivery instructions without exposing sensitive verification data.</p></section>
+      <h1>Payment status, verified by the server.</h1>
+      <p class="legal-lede">A processor redirect is never treated as proof of payment. This page checks the signed payment event and Snooze Supply order record before showing a result.</p>
+      <section class="order-status-card" id="order-status-card" aria-live="polite" aria-busy="true">
+        <div>
+          <p class="kicker" id="order-reference">Checking order</p>
+          <h2 id="order-status-title">Confirming payment...</h2>
+          <p id="order-status-message">This usually takes a few seconds. Do not close the page or submit another payment.</p>
+        </div>
+        <ol class="status-timeline" id="status-timeline">
+          <li data-status-stage="payment"><strong>Payment</strong><span>Waiting for server confirmation.</span></li>
+          <li data-status-stage="review"><strong>Route review</strong><span>Begins only after payment is confirmed.</span></li>
+          <li data-status-stage="delivery"><strong>Attended delivery</strong><span>Scheduling and ID check still required.</span></li>
+        </ol>
+        <div class="order-receipt" id="order-receipt" hidden></div>
+      </section>
+      <p class="legal-foot">Keep this page for your reference. Payment confirmation is not a delivery appointment. The verified recipient must still be present with government ID and satisfy every handoff requirement.</p>
     </main>
+    <script type="module" src="./config.js"></script>
+    <script type="module" src="./order-confirmation.js"></script>
   </body>
 </html>

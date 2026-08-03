@@ -26,6 +26,9 @@ Evidence maps to `exact_sku_catalog`; catalog rows and inventory lots remain ina
 - Keep the adapter provider-neutral. Do not assume a standard Stripe account permits tobacco or nicotine sales.
 - Use hosted checkout, server-owned prices, idempotency keys, signed raw-body webhooks, and idempotent fulfillment.
 - Test success, decline, delayed payment, duplicate webhook, expired session, refund, dispute, and processor outage cases.
+- Configure fixed Stripe Price IDs for each exact SKU, automatic-tax product codes, the delivery tax code, expected live/test mode, and a raw-body webhook secret.
+- Subscribe the webhook to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, `charge.refunded`, and `charge.dispute.created`.
+- Verify that paid-exception records quarantine inventory and trigger an operator alert and reconciliation procedure; never ask the customer to pay again while status is uncertain.
 
 Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emergency kill switch, not approval evidence.
 
@@ -36,6 +39,9 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 - Collect the street address only during the verified checkout flow, encrypt it at rest, and never trust a browser-supplied zone result.
 - Deliver only by eligible adults 21+ working for the licensed operator; no shipping, third-party couriers, events, or unattended drops.
 - At handoff, record order received time, invoice/order number, delivery time, ID type checked, verified delivery address, employee, and result.
+- Keep controls, retail and delivery permits, catalog authority reviews, delivery zones, and lot expiry valid through the server's 14-day operating horizon; never schedule a delivery beyond that checked horizon.
+- The hosted age adapter must accept the server flow reference, opaque state, return/cancel URLs, and webhook URL. Its webhook must use `t=<unix>,v1=<hex HMAC-SHA256>` over `timestamp.raw_body`, echo the state, and return a non-PII provider reference, `over21`, verification time, and expiry.
+- The address adapter must authenticate server-to-server and return a non-PII reference, `verified`, normalized U.S. address fields, and expiry. Its normalization and deliverability behavior must be documented and tested against apartment, typo, P.O. box, boundary, and unsupported-address cases.
 
 Evidence maps to `age_verification` and `service_zone`.
 
@@ -44,6 +50,7 @@ Evidence maps to `age_verification` and `service_zone`.
 - Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs.
 - Verify double opt-in, generic duplicate/full responses, one-click unsubscribe, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
 - Replace the draft Privacy Notice with the operator identity, contact channel, vendors, purposes, retention periods, rights, and jurisdiction-specific disclosures.
+- Keep both the database switch and `WAITLIST_ENABLED` off during migration. Exercise encrypted-outbox retry, stuck-send recovery, duplicate active signup, expired pending signup, and unsubscribe-token preservation before opening either switch.
 
 ## 6. Promotions and recurring orders
 
@@ -51,11 +58,13 @@ BOGO and recurring orders are out of scope for the first launch. Leave them disa
 
 ## 7. Release procedure
 
-1. Apply the reviewed D1 migration to staging.
+1. Back up D1, apply every reviewed migration to staging, and verify the migration guards before changing any live schema.
 2. Configure staging secrets and seed only verified test records.
 3. Run `npm audit`, `npm run verify`, migration integrity checks, and API negative-path tests.
 4. Complete sandbox end-to-end tests for the selected email, anti-bot, identity, delivery, tax, and payment providers.
 5. Review all policy pages and remove `noindex` only when the public operation is authorized.
-6. Back up D1, document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` immediately.
-7. Enable required D1 compliance controls with evidence and expiry dates.
-8. Enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, and delivery records.
+6. Configure the platform scheduled handler or an authenticated maintenance call at least every five minutes; verify stale reservations, flows, grants, pending signups, and email retries are processed.
+7. Document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED` immediately.
+8. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, and invoice-backed lots. Never seed fictional production inventory.
+9. Enable required D1 compliance controls with evidence and expiry dates.
+10. Enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, and delivery records.

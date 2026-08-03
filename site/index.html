@@ -24,7 +24,7 @@
   <body>
     <a class="skip-link" href="#shop">Skip to shop availability</a>
 
-    <a class="concept-flag" href="./legal.html" aria-label="Read launch status and requirements">
+    <a class="concept-flag" id="site-status-flag" href="./legal.html" aria-label="Read launch status and requirements">
       <span></span> Private preview | checkout is off
     </a>
 
@@ -92,7 +92,7 @@
       <ol class="process-grid">
         <li><span>01</span><h3>Check the drop</h3><p>See verified products and whether your ZIP is currently served.</p></li>
         <li><span>02</span><h3>Verify 21+</h3><p>Complete identity and age verification before payment. A site gate alone never counts.</p></li>
-        <li><span>03</span><h3>Choose a window</h3><p>Select an eligible delivery window for your verified Colorado address.</p></li>
+        <li><span>03</span><h3>Review the route</h3><p>Review the active route, delivery fee, and final tax total for your verified Colorado address.</p></li>
         <li><span>04</span><h3>Show ID</h3><p>An adult 21+ employee checks your government ID at the attended handoff.</p></li>
       </ol>
     </section>
@@ -103,7 +103,7 @@
       <div class="faq-grid">
         <details><summary>Can anyone buy?</summary><p>No. Any future purchase is limited to verified adults 21+ in an active Colorado service area.</p></details>
         <details><summary>Do you ship?</summary><p>No. The operating model is scheduled, attended local delivery only. No mail, doorstep drop, or third-party courier.</p></details>
-        <details><summary>Why is checkout off?</summary><p>This private preview stays fail-closed until the exact catalog, licenses, delivery permit, tax setup, age checks, inventory, and payment approval are recorded server-side.</p></details>
+        <details><summary>What enables checkout?</summary><p>Checkout opens only when the exact catalog, licenses, delivery permit, tax setup, age checks, inventory, payment approval, and final policies are current server-side.</p></details>
         <details><summary>Are subscriptions or BOGO offers live?</summary><p>No. They remain off until their pricing, recurring terms, cancellation controls, tax treatment, and promotion rules are reviewed and implemented.</p></details>
       </div>
     </section>
@@ -116,7 +116,7 @@
         <a href="./terms.html">Terms</a>
       </nav>
       <p>Adults 21+ only. Nicotine is addictive. No health, safety, therapeutic, or cessation claims.</p>
-      <small>&copy; <span id="copyright-year"></span> Snooze Supply. Private preview; no live sales.</small>
+      <small>&copy; <span id="copyright-year"></span> Snooze Supply. <span id="footer-status">Private preview; no live sales.</span></small>
     </footer>
 
     <dialog class="gate" id="age-gate" aria-labelledby="age-title">
@@ -213,6 +213,34 @@
           <button class="text-button text-button--dark" id="clear-route" type="button">Clear</button>
         </div>
         <div class="route-total"><span>Subtotal</span><strong id="route-total">$0.00</strong></div>
+        <section class="checkout-panel" id="checkout-panel" hidden aria-labelledby="delivery-details-title">
+          <div class="checkout-progress" aria-label="Checkout progress">
+            <span data-checkout-step="address">1 Address</span>
+            <span data-checkout-step="age">2 Verify 21+</span>
+            <span data-checkout-step="payment">3 Payment</span>
+          </div>
+          <div class="checkout-route" id="checkout-route" role="status">Delivery fee and route are confirmed after address verification.</div>
+          <form class="checkout-form" id="checkout-details-form" novalidate>
+            <h3 id="delivery-details-title">Delivery details</h3>
+            <p>Physical Colorado address only. The verified recipient must be present with government ID.</p>
+            <label class="field"><span>Recipient full name</span><input name="recipientName" autocomplete="shipping name" maxlength="100" required /></label>
+            <div class="form-grid form-grid--two">
+              <label class="field"><span>Email</span><input name="email" type="email" autocomplete="email" maxlength="254" required /></label>
+              <label class="field"><span>Mobile phone</span><input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="20" required /></label>
+            </div>
+            <label class="field"><span>Street address</span><input name="line1" autocomplete="shipping address-line1" maxlength="120" required /></label>
+            <label class="field"><span>Unit <em>optional</em></span><input name="line2" autocomplete="shipping address-line2" maxlength="80" /></label>
+            <div class="form-grid checkout-city-grid">
+              <label class="field"><span>City</span><input name="city" autocomplete="shipping address-level2" maxlength="80" required /></label>
+              <label class="field"><span>State</span><input name="state" value="CO" autocomplete="shipping address-level1" readonly required /></label>
+              <label class="field"><span>ZIP</span><input name="postalCode" inputmode="numeric" autocomplete="shipping postal-code" pattern="8[0-9]{4}" maxlength="5" required /></label>
+            </div>
+            <label class="check-row check-row--light checkout-consent">
+              <input name="acceptPolicies" type="checkbox" required />
+              <span>I agree to the <a href="./privacy.html" target="_blank" rel="noopener">Privacy Notice</a> and <a href="./terms.html" target="_blank" rel="noopener">Terms</a>.</span>
+            </label>
+          </form>
+        </section>
         <button class="button button--cream button--wide" id="checkout-button" type="button" disabled>Checkout unavailable</button>
         <p class="checkout-note" id="checkout-note" aria-live="polite">Checkout remains off until every launch control is active.</p>
       </aside>

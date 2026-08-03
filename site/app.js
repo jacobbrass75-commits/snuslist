@@ -81,11 +81,20 @@ window.mountScrollWorld(document.getElementById("world"), story);
 
 const state = {
   products: [],
-  cart: new Map(),
+  cart: restoreCart(),
   commerceAvailable: false,
   waitlistOpen: false,
   consentVersion: "waitlist-2026-08-02",
-  storefrontLoaded: false
+  storefrontLoaded: false,
+  privacyPolicyVersion: null,
+  termsVersion: null,
+  checkout: {
+    busy: false,
+    flowReady: false,
+    deliveryVerified: false,
+    ageVerified: false,
+    route: null
+  }
 };
 
 const catalog = document.getElementById("catalog");
@@ -111,9 +120,16 @@ async function loadStorefront() {
   try {
     const payload = await apiFetch("/storefront", { method: "GET" });
     state.products = Array.isArray(payload.products) ? payload.products : [];
+    for (const [sku, quantity] of state.cart) {
+      const product = state.products.find((item) => item.sku === sku);
+      if (!product || quantity > Number(product.maxQuantity || 0)) state.cart.delete(sku);
+    }
+    persistCart();
     state.commerceAvailable = payload.commerce?.available === true;
     state.waitlistOpen = payload.waitlist?.open === true;
     state.consentVersion = payload.waitlist?.consentVersion || state.consentVersion;
+    state.privacyPolicyVersion = payload.commerce?.privacyPolicyVersion || null;
+    state.termsVersion = payload.commerce?.termsVersion || null;
     if (payload.waitlist?.turnstileSiteKey) setupTurnstile(payload.waitlist.turnstileSiteKey);
     state.storefrontLoaded = true;
     renderCatalog(payload.commerce?.message);
@@ -121,7 +137,20 @@ async function loadStorefront() {
     state.storefrontLoaded = false;
     renderCatalog("Private preview is online. Verified inventory is not connected yet.");
   }
+  renderSiteStatus();
   renderCart();
+  await resumeCheckoutFromReturn();
+}
+
+function renderSiteStatus() {
+  const flag = document.getElementById("site-status-flag");
+  const footer = document.getElementById("footer-status");
+  flag.classList.toggle("is-live", state.commerceAvailable);
+  flag.lastChild.textContent = state.commerceAvailable ? " Commerce is available" : " Private preview | checkout is off";
+  footer.textContent = state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
+  document.querySelectorAll("[data-open-list]").forEach((button) => {
+    if (button instanceof HTMLButtonElement) button.disabled = !state.waitlistOpen;
+  });
 }
 
 function renderCatalog(message = "") {
@@ -166,6 +195,10 @@ function setupDialogs() {
 
     if (listTrigger) {
       event.preventDefault();
+      if (!state.waitlistOpen) {
+        showToast("The Snooze List is temporarily closed.");
+        return;
+      }
       openDialog(listModal);
     }
     if (cartTrigger) {
@@ -275,9 +308,14 @@ function setupDeliveryCheck() {
         body: JSON.stringify({ postalCode: new FormData(form).get("postalCode") })
       });
       result.textContent = payload.eligible
-        ? `Delivery is currently available in ${payload.postalCode}. ${payload.deliveryDay ? `Typical route: ${payload.deliveryDay}.` : ""}`
+        ? `Delivery is currently available in ${payload.postalCode}. ${payload.deliveryDay ? `Typical route: ${payload.deliveryDay}.` : ""} ${payload.orderCutoff ? `Order cutoff: ${payload.orderCutoff}.` : ""}`
         : `That ZIP is not in an active route yet. Join the list and we will let you know if it opens.`;
       result.classList.add(payload.eligible ? "is-success" : "is-neutral");
+      const postalCode = String(payload.postalCode || "");
+      const signupPostal = document.querySelector('#signup-form input[name="postalCode"]');
+      if (signupPostal && !signupPostal.value) signupPostal.value = postalCode;
+      const checkoutPostal = document.querySelector('#checkout-details-form input[name="postalCode"]');
+      if (checkoutPostal && !checkoutPostal.value) checkoutPostal.value = postalCode;
     } catch (error) {
       result.textContent = "Service-area checking is temporarily unavailable.";
     } finally {
@@ -325,7 +363,21 @@ function setupCart() {
 
   document.getElementById("clear-route").addEventListener("click", () => {
     state.cart.clear();
+    persistCart();
+    resetCheckoutState();
     renderCart();
+  });
+  const checkoutForm = document.getElementById("checkout-details-form");
+  checkoutForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    handleCheckout();
+  });
+  checkoutForm.addEventListener("input", () => {
+    if (state.checkout.deliveryVerified) {
+      state.checkout.deliveryVerified = false;
+      state.checkout.route = null;
+      renderCart();
+    }
   });
   document.getElementById("checkout-button").addEventListener("click", handleCheckout);
 }
@@ -337,6 +389,8 @@ function changeQuantity(sku, delta) {
   const next = Math.max(0, Math.min(product.maxQuantity || 12, current + delta));
   if (next) state.cart.set(sku, next);
   else state.cart.delete(sku);
+  persistCart();
+  resetCheckoutState();
   renderCart();
 }
 
@@ -364,33 +418,241 @@ function renderCart() {
 
   document.getElementById("route-count").textContent = `${count} ${count === 1 ? "item" : "items"}`;
   document.getElementById("route-total").textContent = formatMoney(subtotal, "usd");
+  const checkoutPanel = document.getElementById("checkout-panel");
+  checkoutPanel.hidden = count === 0 || !state.commerceAvailable;
   const checkoutButton = document.getElementById("checkout-button");
-  checkoutButton.disabled = count === 0 || !state.commerceAvailable;
-  checkoutButton.textContent = state.commerceAvailable ? "Continue to secure checkout" : "Checkout unavailable";
+  checkoutButton.disabled = count === 0 || !state.commerceAvailable || state.checkout.busy;
+  checkoutButton.textContent = checkoutButtonLabel();
+  document.querySelectorAll("#checkout-details-form input").forEach((input) => {
+    input.disabled = state.checkout.busy;
+  });
+  const route = document.getElementById("checkout-route");
+  route.classList.toggle("is-verified", state.checkout.deliveryVerified);
+  route.textContent = state.checkout.route
+    ? `${state.checkout.route.locality || "Colorado route"} · ${state.checkout.route.deliveryDay || "Route scheduling follows"} · ${formatMoney(state.checkout.route.deliveryFeeAmount, state.checkout.route.currency)} delivery${state.checkout.route.orderCutoff ? ` · Order cutoff ${state.checkout.route.orderCutoff}` : ""}`
+    : "Delivery fee and route are confirmed after address verification.";
+  renderCheckoutProgress();
   document.querySelectorAll("[data-route-badge]").forEach((badge) => { badge.textContent = count; });
 }
 
 async function handleCheckout() {
-  const button = document.getElementById("checkout-button");
   const note = document.getElementById("checkout-note");
   const items = [...state.cart.entries()].map(([sku, quantity]) => ({ sku, quantity }));
-  if (!items.length || !state.commerceAvailable) return;
+  if (!items.length || !state.commerceAvailable || state.checkout.busy) return;
 
-  button.disabled = true;
-  button.textContent = "Opening secure checkout...";
+  state.checkout.busy = true;
+  note.textContent = "Checking this cart against the active route and launch controls...";
+  renderCart();
   try {
-    const payload = await apiFetch("/checkout/sessions", {
-      method: "POST",
-      headers: { "Idempotency-Key": crypto.randomUUID() },
-      body: JSON.stringify({ items, mode: "one_time" })
-    });
-    if (!payload.url) throw new Error("Checkout URL missing");
-    window.location.assign(payload.url);
+    await hydrateExistingFlow();
+    if (!state.checkout.flowReady) {
+      const flow = await apiFetch("/checkout/flows", { method: "POST", body: "{}" });
+      state.checkout.flowReady = true;
+      state.privacyPolicyVersion = flow.privacyPolicyVersion;
+      state.termsVersion = flow.termsVersion;
+    }
+
+    if (!state.checkout.deliveryVerified) {
+      const form = document.getElementById("checkout-details-form");
+      if (!form.checkValidity()) {
+        form.reportValidity();
+        throw userError("Enter the verified recipient and physical Colorado delivery address.");
+      }
+      const formData = new FormData(form);
+      const grant = await apiFetch("/checkout/delivery-grants", {
+        method: "POST",
+        body: JSON.stringify({
+          recipientName: formData.get("recipientName"),
+          email: formData.get("email"),
+          phone: formData.get("phone"),
+          line1: formData.get("line1"),
+          line2: formData.get("line2"),
+          city: formData.get("city"),
+          state: "CO",
+          postalCode: formData.get("postalCode"),
+          country: "US",
+          acceptPolicies: formData.get("acceptPolicies") === "on",
+          privacyPolicyVersion: state.privacyPolicyVersion,
+          termsVersion: state.termsVersion
+        })
+      });
+      state.checkout.deliveryVerified = grant.verified === true;
+      state.checkout.route = grant.route || null;
+      note.textContent = "Address verified. Continue through the secure 21+ verification provider.";
+      renderCart();
+    }
+
+    if (!state.checkout.ageVerified) {
+      const age = await apiFetch("/checkout/age-grants", { method: "POST", body: "{}" });
+      if (!age.url) throw userError("Identity verification could not be opened.");
+      sessionStorage.setItem("snooze-checkout-return", "pending");
+      window.location.assign(age.url);
+      return;
+    }
+
+    await openPaymentSession(items);
   } catch (error) {
     note.textContent = error.userMessage || "Checkout is unavailable. No payment was made.";
-    button.disabled = false;
-    button.textContent = "Continue to secure checkout";
+    state.checkout.busy = false;
+    renderCart();
   }
+}
+
+async function hydrateExistingFlow() {
+  try {
+    const status = await apiFetch("/checkout/status", { method: "GET" });
+    state.checkout.flowReady = true;
+    state.checkout.deliveryVerified = status.delivery?.status === "verified";
+    state.checkout.ageVerified = status.age?.status === "verified";
+    state.checkout.route = status.delivery?.route || state.checkout.route;
+    return status;
+  } catch (error) {
+    if (["checkout_flow_required", "checkout_flow_invalid", "checkout_flow_expired"].includes(error.code)) {
+      resetCheckoutState();
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function openPaymentSession(items) {
+  const note = document.getElementById("checkout-note");
+  note.textContent = "Opening processor-hosted payment. Tax is calculated from the verified address.";
+  const payload = await apiFetch("/checkout/sessions", {
+    method: "POST",
+    headers: { "Idempotency-Key": checkoutIdempotencyKey(items) },
+    body: JSON.stringify({ items, mode: "one_time" })
+  });
+  if (!payload.url) throw userError("The payment provider did not return a secure checkout URL.");
+  window.location.assign(payload.url);
+}
+
+async function resumeCheckoutFromReturn() {
+  const params = new URLSearchParams(window.location.search);
+  const verification = params.get("verification");
+  const checkout = params.get("checkout");
+  if (!verification && !checkout) return;
+
+  openDialog(cartDrawer);
+  const note = document.getElementById("checkout-note");
+  if (checkout === "cancelled") {
+    note.textContent = "Payment was cancelled. No new charge was made; your cart is still here.";
+    try { await hydrateExistingFlow(); } catch { /* The button can start a fresh flow. */ }
+    state.checkout.busy = false;
+    renderCart();
+    cleanReturnParameters();
+    return;
+  }
+  if (verification === "cancelled") {
+    note.textContent = "21+ verification was cancelled. No payment was started.";
+    try { await hydrateExistingFlow(); } catch { /* The button can retry. */ }
+    state.checkout.busy = false;
+    renderCart();
+    cleanReturnParameters();
+    return;
+  }
+
+  state.checkout.busy = true;
+  note.textContent = "Confirming the signed 21+ verification result...";
+  renderCart();
+  try {
+    let status = null;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      status = await hydrateExistingFlow();
+      if (status?.age?.status === "verified" && status?.delivery?.status === "verified") break;
+      if (["failed", "expired"].includes(status?.age?.status)) break;
+      await delay(750 + attempt * 250);
+    }
+    if (status?.age?.status !== "verified" || status?.delivery?.status !== "verified") {
+      throw userError(status?.age?.status === "failed"
+        ? "Age verification did not pass. No payment was started."
+        : "Verification is still processing. Wait a moment, then continue checkout.");
+    }
+    const items = [...state.cart.entries()].map(([sku, quantity]) => ({ sku, quantity }));
+    if (!items.length) throw userError("Your cart is empty. Add the verified items again.");
+    renderCart();
+    cleanReturnParameters();
+    await openPaymentSession(items);
+  } catch (error) {
+    note.textContent = error.userMessage || "Verification could not be confirmed. No payment was started.";
+    state.checkout.busy = false;
+    renderCart();
+    cleanReturnParameters();
+  }
+}
+
+function renderCheckoutProgress() {
+  const steps = {
+    address: state.checkout.deliveryVerified ? "complete" : "active",
+    age: state.checkout.ageVerified ? "complete" : state.checkout.deliveryVerified ? "active" : "pending",
+    payment: state.checkout.ageVerified ? "active" : "pending"
+  };
+  document.querySelectorAll("[data-checkout-step]").forEach((element) => {
+    const status = steps[element.dataset.checkoutStep];
+    element.classList.toggle("is-active", status === "active");
+    element.classList.toggle("is-complete", status === "complete");
+  });
+}
+
+function checkoutButtonLabel() {
+  if (!state.commerceAvailable) return "Checkout unavailable";
+  if (state.checkout.busy) return "Checking securely...";
+  if (state.checkout.ageVerified) return "Continue to secure payment";
+  if (state.checkout.deliveryVerified) return "Continue to 21+ verification";
+  return "Verify address & continue";
+}
+
+function checkoutIdempotencyKey(items) {
+  const signature = JSON.stringify([...items].sort((left, right) => left.sku.localeCompare(right.sku)));
+  try {
+    const stored = JSON.parse(sessionStorage.getItem("snooze-checkout-key") || "null");
+    if (stored?.signature === signature && /^[A-Za-z0-9._:-]{16,200}$/.test(stored.key || "")) return stored.key;
+  } catch { /* Replace invalid browser state. */ }
+  const key = crypto.randomUUID();
+  sessionStorage.setItem("snooze-checkout-key", JSON.stringify({ signature, key }));
+  return key;
+}
+
+function restoreCart() {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem("snooze-cart") || "[]");
+    if (!Array.isArray(parsed)) return new Map();
+    return new Map(parsed.filter(([sku, quantity]) =>
+      /^[A-Za-z0-9._-]{1,80}$/.test(String(sku)) && Number.isInteger(quantity) && quantity >= 1 && quantity <= 24
+    ));
+  } catch {
+    return new Map();
+  }
+}
+
+function persistCart() {
+  sessionStorage.setItem("snooze-cart", JSON.stringify([...state.cart.entries()]));
+}
+
+function resetCheckoutState() {
+  state.checkout.flowReady = false;
+  state.checkout.deliveryVerified = false;
+  state.checkout.ageVerified = false;
+  state.checkout.route = null;
+  sessionStorage.removeItem("snooze-checkout-key");
+  sessionStorage.removeItem("snooze-checkout-return");
+}
+
+function cleanReturnParameters() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("verification");
+  url.searchParams.delete("checkout");
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+function userError(message) {
+  const error = new Error(message);
+  error.userMessage = message;
+  return error;
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
 async function apiFetch(path, options = {}) {
@@ -404,6 +666,8 @@ async function apiFetch(path, options = {}) {
   try { payload = await response.json(); } catch { payload = {}; }
   if (!response.ok) {
     const error = new Error(payload.error || `Request failed (${response.status})`);
+    error.code = payload.error;
+    error.status = response.status;
     error.userMessage = payload.message;
     throw error;
   }

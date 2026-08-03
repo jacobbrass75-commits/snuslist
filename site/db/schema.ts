@@ -76,16 +76,60 @@ export const waitlistEvents = sqliteTable(
   ]
 );
 
+export const waitlistOutbox = sqliteTable(
+  "waitlist_outbox",
+  {
+    id: text("id").primaryKey(),
+    memberId: text("member_id").notNull().references(() => waitlistMembers.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    payloadCipher: text("payload_cipher").notNull(),
+    payloadIv: text("payload_iv").notNull(),
+    piiKeyVersion: integer("pii_key_version").notNull(),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: integer("next_attempt_at", { mode: "timestamp_ms" }).notNull(),
+    lastErrorCode: text("last_error_code"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    sentAt: integer("sent_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    index("idx_waitlist_outbox_status_attempt").on(table.status, table.nextAttemptAt),
+    check("ck_waitlist_outbox_kind", sql`${table.kind} IN ('confirmation')`),
+    check("ck_waitlist_outbox_status", sql`${table.status} IN ('pending', 'sending', 'sent', 'failed')`),
+    check("ck_waitlist_outbox_attempts", sql`${table.attempts} BETWEEN 0 AND 12`)
+  ]
+);
+
+export const retailLocations = sqliteTable(
+  "retail_locations",
+  {
+    id: text("id").primaryKey(),
+    displayName: text("display_name").notNull(),
+    status: text("status").notNull().default("disabled"),
+    licenseRef: text("license_ref").notNull(),
+    licenseExpiresAt: integer("license_expires_at", { mode: "timestamp_ms" }).notNull(),
+    deliveryPermitRef: text("delivery_permit_ref").notNull(),
+    deliveryPermitExpiresAt: integer("delivery_permit_expires_at", { mode: "timestamp_ms" }).notNull(),
+    ...timestamps
+  },
+  (table) => [
+    index("idx_retail_locations_status_expiry").on(table.status, table.licenseExpiresAt, table.deliveryPermitExpiresAt),
+    check("ck_retail_location_status", sql`${table.status} IN ('active', 'disabled')`)
+  ]
+);
+
 export const deliveryZones = sqliteTable(
   "delivery_zones",
   {
     id: text("id").primaryKey(),
+    retailLocationId: text("retail_location_id").notNull().references(() => retailLocations.id),
     postalCode: text("postal_code").notNull(),
     locality: text("locality").notNull(),
     zoneVersion: text("zone_version").notNull(),
     status: text("status").notNull().default("disabled"),
     deliveryDay: text("delivery_day"),
     orderCutoff: text("order_cutoff"),
+    deliveryFeeAmount: integer("delivery_fee_amount").notNull().default(0),
     effectiveAt: integer("effective_at", { mode: "timestamp_ms" }).notNull(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
     ...timestamps
@@ -94,7 +138,8 @@ export const deliveryZones = sqliteTable(
     uniqueIndex("uq_delivery_zone_postal_version").on(table.postalCode, table.zoneVersion),
     index("idx_delivery_zones_status").on(table.status, table.postalCode),
     check("ck_delivery_zone_postal", sql`length(${table.postalCode}) = 5`),
-    check("ck_delivery_zone_status", sql`${table.status} IN ('active', 'disabled')`)
+    check("ck_delivery_zone_status", sql`${table.status} IN ('active', 'disabled')`),
+    check("ck_delivery_zone_fee", sql`${table.deliveryFeeAmount} >= 0`)
   ]
 );
 
@@ -171,10 +216,16 @@ export const checkoutFlows = sqliteTable(
   {
     id: text("id").primaryKey(),
     cookieSecretHash: text("cookie_secret_hash").notNull(),
+    status: text("status").notNull().default("active"),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull()
   },
-  (table) => [uniqueIndex("uq_checkout_flow_cookie_hash").on(table.cookieSecretHash)]
+  (table) => [
+    uniqueIndex("uq_checkout_flow_cookie_hash").on(table.cookieSecretHash),
+    index("idx_checkout_flows_status_expiry").on(table.status, table.expiresAt),
+    check("ck_checkout_flow_status", sql`${table.status} IN ('active', 'checkout_created', 'closed', 'expired', 'cancelled')`)
+  ]
 );
 
 export const verificationGrants = sqliteTable(
@@ -185,17 +236,21 @@ export const verificationGrants = sqliteTable(
     kind: text("kind").notNull(),
     provider: text("provider").notNull(),
     providerRef: text("provider_ref").notNull(),
+    callbackStateHash: text("callback_state_hash"),
     status: text("status").notNull().default("pending"),
     zoneId: text("zone_id").references(() => deliveryZones.id),
     payloadKeyVersion: integer("payload_key_version"),
     payloadCipher: text("payload_cipher"),
     payloadIv: text("payload_iv"),
+    failureCode: text("failure_code"),
+    resultDigest: text("result_digest"),
     verifiedAt: integer("verified_at", { mode: "timestamp_ms" }),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
     consumedAt: integer("consumed_at", { mode: "timestamp_ms" })
   },
   (table) => [
     uniqueIndex("uq_verification_provider_ref").on(table.provider, table.providerRef),
+    uniqueIndex("uq_verification_callback_state").on(table.callbackStateHash),
     index("idx_verification_flow_kind_status").on(table.flowId, table.kind, table.status),
     check("ck_verification_kind", sql`${table.kind} IN ('age', 'delivery')`),
     check("ck_verification_status", sql`${table.status} IN ('pending', 'verified', 'failed', 'consumed', 'expired')`)
@@ -207,12 +262,18 @@ export const checkoutAttempts = sqliteTable(
   {
     id: text("id").primaryKey(),
     flowId: text("flow_id").notNull().references(() => checkoutFlows.id),
+    ageGrantId: text("age_grant_id").notNull().references(() => verificationGrants.id),
+    deliveryGrantId: text("delivery_grant_id").notNull().references(() => verificationGrants.id),
+    deliveryZoneId: text("delivery_zone_id").notNull().references(() => deliveryZones.id),
+    retailLocationId: text("retail_location_id").notNull().references(() => retailLocations.id),
     idempotencyHash: text("idempotency_hash").notNull(),
     requestFingerprint: text("request_fingerprint").notNull(),
     paymentProvider: text("payment_provider").notNull(),
     providerSessionId: text("provider_session_id"),
     providerSessionUrl: text("provider_session_url"),
-    status: text("status").notNull().default("pending"),
+    providerCustomerRef: text("provider_customer_ref"),
+    providerPaymentRef: text("provider_payment_ref"),
+    status: text("status").notNull().default("creating"),
     mode: text("mode").notNull(),
     subtotalAmount: integer("subtotal_amount").notNull().default(0),
     discountAmount: integer("discount_amount").notNull().default(0),
@@ -220,17 +281,20 @@ export const checkoutAttempts = sqliteTable(
     taxAmount: integer("tax_amount").notNull().default(0),
     totalAmount: integer("total_amount").notNull().default(0),
     currency: text("currency").notNull().default("usd"),
+    privacyPolicyVersion: text("privacy_policy_version").notNull(),
+    termsVersion: text("terms_version").notNull(),
     ...timestamps,
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull()
   },
   (table) => [
     uniqueIndex("uq_checkout_idempotency_hash").on(table.idempotencyHash),
+    uniqueIndex("uq_checkout_flow").on(table.flowId),
     uniqueIndex("uq_checkout_provider_session").on(table.paymentProvider, table.providerSessionId),
     index("idx_checkout_status_expiry").on(table.status, table.expiresAt),
-    check("ck_checkout_status", sql`${table.status} IN ('pending', 'created', 'paid', 'expired', 'failed', 'refunded')`),
+    check("ck_checkout_status", sql`${table.status} IN ('creating', 'created', 'paid', 'paid_exception', 'expired', 'failed', 'refunded', 'disputed')`),
     check("ck_checkout_mode", sql`${table.mode} IN ('one_time', 'subscription')`),
     check("ck_checkout_currency", sql`${table.currency} = 'usd'`),
-    check("ck_checkout_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} >= 0`)
+    check("ck_checkout_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.discountAmount} <= ${table.subtotalAmount} AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} = ${table.subtotalAmount} - ${table.discountAmount} + ${table.deliveryAmount} + ${table.taxAmount}`)
   ]
 );
 
@@ -298,17 +362,35 @@ export const paymentEvents = sqliteTable(
     provider: text("provider").notNull(),
     eventId: text("event_id").notNull(),
     eventType: text("event_type").notNull(),
+    checkoutId: text("checkout_id"),
+    objectRef: text("object_ref").notNull(),
+    livemode: integer("livemode", { mode: "boolean" }).notNull(),
     payloadHash: text("payload_hash").notNull(),
     status: text("status").notNull().default("received"),
     receivedAt: integer("received_at", { mode: "timestamp_ms" }).notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }),
     processedAt: integer("processed_at", { mode: "timestamp_ms" }),
     errorCode: text("error_code")
   },
   (table) => [
     primaryKey({ columns: [table.provider, table.eventId] }),
     index("idx_payment_events_status_received").on(table.status, table.receivedAt),
-    check("ck_payment_event_status", sql`${table.status} IN ('received', 'processed', 'failed', 'ignored')`)
+    index("idx_payment_events_object").on(table.provider, table.eventType, table.objectRef),
+    check("ck_payment_event_status", sql`${table.status} IN ('received', 'processing', 'processed', 'failed', 'ignored')`),
+    check("ck_payment_event_attempts", sql`${table.attempts} BETWEEN 0 AND 24`)
   ]
+);
+
+export const fulfillmentClaims = sqliteTable(
+  "fulfillment_claims",
+  {
+    checkoutId: text("checkout_id").primaryKey().references(() => checkoutAttempts.id),
+    eventId: text("event_id").notNull(),
+    providerPaymentRef: text("provider_payment_ref").notNull(),
+    claimedAt: integer("claimed_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [uniqueIndex("uq_fulfillment_provider_payment").on(table.providerPaymentRef)]
 );
 
 export const orders = sqliteTable(
@@ -344,9 +426,9 @@ export const orders = sqliteTable(
     uniqueIndex("uq_orders_checkout").on(table.checkoutId),
     uniqueIndex("uq_orders_provider_payment").on(table.paymentProvider, table.providerPaymentRef),
     index("idx_orders_status_created").on(table.status, table.createdAt),
-    check("ck_orders_status", sql`${table.status} IN ('paid_pending_review', 'scheduled', 'out_for_delivery', 'delivered', 'failed_delivery', 'cancelled', 'refunded')`),
+    check("ck_orders_status", sql`${table.status} IN ('paid_pending_review', 'paid_exception', 'scheduled', 'out_for_delivery', 'delivered', 'failed_delivery', 'cancelled', 'refunded', 'disputed')`),
     check("ck_orders_currency", sql`${table.currency} = 'usd'`),
-    check("ck_orders_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} >= 0`)
+    check("ck_orders_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.discountAmount} <= ${table.subtotalAmount} AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} = ${table.subtotalAmount} - ${table.discountAmount} + ${table.deliveryAmount} + ${table.taxAmount}`)
   ]
 );
 

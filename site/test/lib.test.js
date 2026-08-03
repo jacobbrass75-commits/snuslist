@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encryptText, hmac, securityHeaders, validateCart, validatePostalCode, validateWaitlist } from "../worker/lib.js";
+import {
+  decryptText,
+  encryptText,
+  hmac,
+  hmacText,
+  securityHeaders,
+  validateCart,
+  validateDeliveryDetails,
+  validatePostalCode,
+  validateWaitlist,
+  verifyTimedSignature
+} from "../worker/lib.js";
 
 const consentVersion = "waitlist-2026-08-02";
 
@@ -47,9 +58,9 @@ test("delivery ZIP validation is exact", () => {
 });
 
 test("cart accepts only one-time, unique, bounded line items", () => {
-  assert.deepEqual(validateCart({ mode: "one_time", items: [{ sku: "SKU-1", quantity: 2 }] }), {
+  assert.deepEqual(validateCart({ mode: "one_time", items: [{ sku: "SKU-2", quantity: 1 }, { sku: "SKU-1", quantity: 2 }] }), {
     mode: "one_time",
-    items: [{ sku: "SKU-1", quantity: 2 }]
+    items: [{ sku: "SKU-1", quantity: 2 }, { sku: "SKU-2", quantity: 1 }]
   });
   assert.throws(() => validateCart({ mode: "subscription", items: [{ sku: "SKU-1", quantity: 1 }] }), /Recurring checkout/);
   assert.throws(() => validateCart({ mode: "one_time", items: [{ sku: "SKU-1", quantity: 1 }, { sku: "SKU-1", quantity: 2 }] }), /duplicate/);
@@ -62,6 +73,43 @@ test("PII encryption is randomized and lookup HMAC is deterministic", async () =
   assert.notEqual(first.iv, second.iv);
   assert.notEqual(first.cipher, second.cipher);
   assert.equal(await hmac("friend@example.com", key), await hmac("friend@example.com", key));
+});
+
+test("PII encryption binds ciphertext to its record context", async () => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  const encrypted = await encryptText("80202", key, "flow:grant:delivery");
+  assert.equal(await decryptText(encrypted.cipher, encrypted.iv, key, "flow:grant:delivery"), "80202");
+  await assert.rejects(() => decryptText(encrypted.cipher, encrypted.iv, key, "other-record"));
+});
+
+test("timed signatures enforce payload, secret, and replay window", async () => {
+  const payload = '{"id":"evt_123"}';
+  const secret = "whsec_test_secret";
+  const timestamp = 1_800_000_000;
+  const signature = await hmacText(`${timestamp}.${payload}`, secret);
+  const header = `t=${timestamp},v1=${signature}`;
+  assert.equal(await verifyTimedSignature(payload, header, secret, timestamp), true);
+  assert.equal(await verifyTimedSignature(`${payload}x`, header, secret, timestamp), false);
+  assert.equal(await verifyTimedSignature(payload, header, secret, timestamp + 301), false);
+});
+
+test("delivery details require a physical Colorado address and current policies", () => {
+  const policies = { privacyPolicyVersion: "privacy-2026-08-02", termsVersion: "terms-2026-08-02" };
+  const input = {
+    recipientName: "Ada Lovelace",
+    email: "ada@example.com",
+    phone: "303-555-0199",
+    line1: "123 Main Street",
+    city: "Denver",
+    state: "CO",
+    postalCode: "80202",
+    country: "US",
+    acceptPolicies: true,
+    ...policies
+  };
+  assert.equal(validateDeliveryDetails(input, policies).phone, "+13035550199");
+  assert.throws(() => validateDeliveryDetails({ ...input, line1: "P.O. Box 12" }, policies), /not a P.O. box/);
+  assert.throws(() => validateDeliveryDetails({ ...input, termsVersion: "old" }, policies), /terms changed/);
 });
 
 test("security headers deny framing and browser capabilities", () => {
