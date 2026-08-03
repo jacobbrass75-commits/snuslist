@@ -77,7 +77,7 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 
 ## 4. Identity and delivery
 
-- Select an age/identity provider and document its grant, expiry, retry, manual-review, privacy, and failure behavior.
+- Select an age/identity provider and document its grant, expiry, retry, manual-review, privacy, and failure behavior. Its signed callback contract must echo the request's `subjectBinding` and assert `subjectMatch=true` for the exact provider-verified identity and named delivery recipient; a generic over-21 result is rejected.
 - Make the production identity flow inspect a valid government-issued photo ID before every online purchase. This deliberately exceeds the federal under-30 photo-ID floor and must be validated against the FDA's current [Tobacco 21 retailer guidance](https://www.fda.gov/tobacco-products/retail-sales-tobacco-products/tobacco-21) before launch.
 - Bind each short-lived age grant and delivery-zone grant to an HttpOnly checkout-flow cookie.
 - Collect the street address only during the verified checkout flow, encrypt it at rest, and never trust a browser-supplied zone result.
@@ -96,6 +96,9 @@ Evidence maps to `age_verification` and `service_zone`.
 ## 5. Waitlist and privacy
 
 - Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs. Use the exact actions `waitlist` and `checkout_flow`; verify the response hostname exactly matches `PUBLIC_ORIGIN`. Missing, reused, wrong-action, or wrong-host tokens must create neither a member nor a checkout flow.
+- Send a test drop to a confirmed member and verify its checkout link uses `#invite=<capability>` with no query credential, expires after seven days, binds the flow to that member, rejects a different delivery email, and rejects a second concurrent payable checkout for the same membership.
+- Submit the same normalized delivery details twice and verify the second request reuses the valid grant without calling the paid address provider. Then submit six distinct valid attempts, verify the counter persists atomically, and confirm attempt seven is rejected before any provider call.
+- Change a route fee and recurring delivery Price after address verification in sandbox; verify checkout continues to show and authorize only the immutable delivery-grant snapshot, and fails closed if the snapshotted provider Price is no longer valid.
 - Verify double opt-in, generic duplicate/full responses, a working unsubscribe action in every marketing message, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
 - Send the real confirmation, order, operator, and subscription templates through the production adapter to controlled customer and operator inboxes. Record the dated result as the `notification_delivery` compliance control; an empty queue is not delivery evidence.
 - During PII-key rotation, retain each prior `PII_ENCRYPTION_KEY_V<n>` and `PII_LOOKUP_HMAC_KEY_V<n>` until its versioned waitlist, checkout, order, and outbox rows have been re-encrypted or deleted under the retention schedule. Re-consent any pre-AAD waitlist row before making it campaign-eligible.

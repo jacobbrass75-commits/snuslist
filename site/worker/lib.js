@@ -131,8 +131,8 @@ export function validateWaitlist(input, expectedConsentVersion) {
     throw httpError(400, "invalid_email", "Enter a valid email address.");
   }
   if (firstName.length > 50) throw httpError(400, "invalid_first_name", "First name is too long.");
-  if (!/^\d{5}$/.test(postalCode) || !postalCode.startsWith("8")) {
-    throw httpError(400, "invalid_postal_code", "Enter a five-digit Colorado ZIP code.");
+  if (!/^803\d{2}$/.test(postalCode)) {
+    throw httpError(400, "invalid_postal_code", "Enter a five-digit Boulder-area ZIP code beginning with 803.");
   }
   if (!WAITLIST_CADENCES.has(cadence)) throw httpError(400, "invalid_cadence", "Choose a valid update preference.");
   if (lanes.length > 4 || lanes.some((lane) => !WAITLIST_LANES.has(lane))) {

@@ -65,6 +65,7 @@ function configuredEnv(overrides = {}) {
     DELIVERY_VERIFICATION_PROVIDER_ENDPOINT: "https://address.example.com/verify",
     DELIVERY_VERIFICATION_PROVIDER_SECRET: "secret",
     PII_ENCRYPTION_KEY: encodedKey,
+    PII_LOOKUP_HMAC_KEY: encodedKey,
     PII_KEY_VERSION: "1",
     CHECKOUT_HMAC_KEY: encodedKey,
     RATE_LIMIT_HMAC_KEY: encodedKey,

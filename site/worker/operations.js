@@ -40,7 +40,7 @@ export async function createWaitlistCampaign(request, env) {
   const launchUrl = validatedCampaignLaunchUrl(input?.launchPath, publicOrigin);
   const currentKeyVersion = Number(env.PII_KEY_VERSION);
   if (
-    !env.PII_ENCRYPTION_KEY || !Number.isInteger(currentKeyVersion) || currentKeyVersion < 1 || !configuredPolicyEvidenceRef(env) ||
+    !env.PII_ENCRYPTION_KEY || !env.CHECKOUT_HMAC_KEY || !Number.isInteger(currentKeyVersion) || currentKeyVersion < 1 || !configuredPolicyEvidenceRef(env) ||
     !env.EMAIL_PROVIDER_TOKEN || !isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) || env.WORKERS_PAID_PLAN_CONFIRMED !== "true" ||
     !hasConfiguredBusinessContact(env)
   ) {

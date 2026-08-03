@@ -1,4 +1,6 @@
-import { configuredPolicyEvidenceRef, decryptText, hasConfiguredBusinessContact, piiKeyForVersion, policyReleaseVersionsMatch } from "./lib.js";
+import { configuredPolicyEvidenceRef, decryptText, hasConfiguredBusinessContact, hmac, piiKeyForVersion, policyReleaseVersionsMatch } from "./lib.js";
+
+const MEMBER_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function processWaitlistOutbox(env, outboxId) {
   const now = Date.now();
@@ -11,10 +13,11 @@ export async function processWaitlistOutbox(env, outboxId) {
       AND EXISTS (
         SELECT 1 FROM waitlist_members member
         WHERE member.id = waitlist_outbox.member_id
-          AND ((waitlist_outbox.kind = 'confirmation' AND member.status = 'pending')
+          AND ((waitlist_outbox.kind = 'confirmation' AND (member.status = 'pending'
+              OR (member.status = 'active' AND member.pending_consent_version IS NOT NULL AND member.confirmation_token_hash IS NOT NULL)))
             OR (waitlist_outbox.kind = 'drop_invite' AND member.status = 'active'))
       )
-    RETURNING id, member_id, kind, campaign_id, payload_cipher, payload_iv, pii_key_version, attempts
+    RETURNING id, member_id, kind, campaign_id, payload_cipher, payload_iv, pii_key_version, attempts, created_at
   `).bind(outboxId, now).first();
   if (!row) {
     await env.DB.prepare(`
@@ -23,7 +26,8 @@ export async function processWaitlistOutbox(env, outboxId) {
         AND NOT EXISTS (
           SELECT 1 FROM waitlist_members member
           WHERE member.id = waitlist_outbox.member_id
-            AND ((waitlist_outbox.kind = 'confirmation' AND member.status = 'pending')
+            AND ((waitlist_outbox.kind = 'confirmation' AND (member.status = 'pending'
+                OR (member.status = 'active' AND member.pending_consent_version IS NOT NULL AND member.confirmation_token_hash IS NOT NULL)))
               OR (waitlist_outbox.kind = 'drop_invite' AND member.status = 'active'))
         )
     `).bind(outboxId).run();
@@ -41,7 +45,8 @@ export async function processWaitlistOutbox(env, outboxId) {
         unsubscribe_token_cipher, unsubscribe_token_iv, pii_key_version, pii_aad_version
       FROM waitlist_members
       WHERE id = ? AND (
-        (? = 'confirmation' AND status = 'pending')
+        (? = 'confirmation' AND (status = 'pending'
+          OR (status = 'active' AND pending_consent_version IS NOT NULL AND confirmation_token_hash IS NOT NULL)))
         OR (? = 'drop_invite' AND status = 'active' AND pii_aad_version = 1 AND cadence = ?
           AND consent_version = (SELECT marketing_consent_version FROM site_settings WHERE id = 1)
           AND (? = 'all' OR EXISTS (SELECT 1 FROM json_each(waitlist_members.lanes_json) WHERE value = ?)))
@@ -53,6 +58,28 @@ export async function processWaitlistOutbox(env, outboxId) {
     }
     let message = payload;
     if (row.kind === "drop_invite") {
+      const inviteIssuedAt = Number(row.created_at);
+      const inviteExpiresAt = inviteIssuedAt + MEMBER_INVITE_TTL_MS;
+      if (!Number.isFinite(inviteIssuedAt) || inviteExpiresAt <= Date.now()) {
+        await env.DB.prepare("DELETE FROM waitlist_outbox WHERE id = ? AND status = 'sending'").bind(row.id).run();
+        return;
+      }
+      const memberInvite = await hmac(`drop-invite:${row.member_id}:${row.campaign_id}`, env.CHECKOUT_HMAC_KEY);
+      const inviteCodeHmac = await hmac(`member-invite:${memberInvite}`, env.CHECKOUT_HMAC_KEY);
+      const inviteWrite = await env.DB.prepare(`
+        UPDATE waitlist_members
+        SET invite_code_hmac = ?, invite_campaign_id = ?, invite_issued_at = ?, invite_expires_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'active'
+          AND (invite_issued_at IS NULL OR invite_issued_at <= ?)
+        RETURNING invite_campaign_id
+      `).bind(
+        inviteCodeHmac, row.campaign_id, inviteIssuedAt, inviteExpiresAt, Date.now(),
+        row.member_id, inviteIssuedAt
+      ).first();
+      if (!inviteWrite) {
+        await env.DB.prepare("DELETE FROM waitlist_outbox WHERE id = ? AND status = 'sending'").bind(row.id).run();
+        return;
+      }
       const memberKey = piiKeyForVersion(env, eligible.pii_key_version);
       const memberAad = `waitlist-member:${row.member_id}`;
       const [email, firstName, unsubscribeToken] = await Promise.all([
@@ -61,10 +88,14 @@ export async function processWaitlistOutbox(env, outboxId) {
         decryptText(eligible.unsubscribe_token_cipher, eligible.unsubscribe_token_iv, memberKey, `${memberAad}:unsubscribe-token`)
       ]);
       const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
+      const launchUrl = new URL(payload.launchUrl);
+      launchUrl.hash = `invite=${memberInvite}`;
       message = {
         ...payload,
         email,
         firstName,
+        launchUrl: launchUrl.toString(),
+        memberInviteExpiresAt: inviteExpiresAt,
         unsubscribeUrl: `${publicOrigin}/api/v1/waitlist/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`
       };
     }

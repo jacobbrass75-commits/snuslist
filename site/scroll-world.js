@@ -415,40 +415,30 @@
     return wrapper;
   }
 
-  const PRODUCT_TINS = {
-    "HELWIT MINT": "./product-reference/helwit-mint.webp",
-    "XQS TROPICAL": "./product-reference/xqs-tropical.webp",
-    "GLITCH CHERRY COLA": "./product-reference/glitch-cherry-cola.webp",
-    "DUNC ICE": "./product-reference/dunc-ice.webp",
-    "77 WATERMELON": "./product-reference/77-watermelon.webp"
-  };
-
-  function tin(label, number, tone, detail, priority = false) {
-    const source = PRODUCT_TINS[label];
-    if (source) return `<div class="tin tin--photo tin--${tone}"><img src="${source}" alt="" width="560" height="560" loading="${priority ? "eager" : "lazy"}" decoding="async"${priority ? ' fetchpriority="high"' : ""}></div>`;
-    return `<div class="tin tin--${tone}"><div class="tin__rim"></div><div class="tin__face"><small>NORDIC / ${number}</small><strong>${label}</strong><span>${detail}</span></div></div>`;
+  function tin(label, number, tone, detail) {
+    return `<div class="tin tin--${tone}"><div class="tin__rim"></div><div class="tin__face"><small>SUPPLY / ${number}</small><strong>${label}</strong><span>${detail}</span></div></div>`;
   }
 
   const ART_TEMPLATES = {
     origin: `
-      <div class="scene-chip">57.7089° N → 39.7392° N</div>
+      <div class="scene-chip">RARE FINDS · BOULDER ROUTES</div>
       <div class="sun-disc"></div>
       <div class="mountain mountain--one"></div><div class="mountain mountain--two"></div><div class="mountain mountain--three"></div>
       <div class="fjord"></div><div class="pier"></div>
-      <div class="cargo-crate"><i></i><span>STHLM<br>→ DEN</span></div>
+      <div class="cargo-crate"><i></i><span>SOURCE<br>→ BOULDER</span></div>
       <div class="route-arc"><i></i><b></b></div>
-      ${tin("HELWIT MINT", "HLW1030", "mint", "SLIM · 3.5 MG", true)}
-      <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Small-batch finds.<br>Close-to-home drops.</strong></div>
+      ${tin("MINT STUDY", "SS-01", "mint", "UNBRANDED SAMPLE")}
+      <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Source-backed finds.<br>Close-to-home routes.</strong></div>
     `,
     vault: `
       <div class="scene-chip">THE SNUS LIST · 100 PEOPLE MAX</div>
       <div class="vault-shell"><div class="vault-grid"></div><div class="vault-light vault-light--one"></div><div class="vault-light vault-light--two"></div></div>
       <div class="display-shelf display-shelf--top"></div><div class="display-shelf display-shelf--bottom"></div>
       <div class="vault-tins">
-        ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH")}
-        ${tin("XQS TROPICAL", "3082", "citrus", "8 MG / POUCH")}
-        ${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG / POUCH")}
-        ${tin("DUNC ICE", "DC1011", "ice", "4 MG / POUCH")}
+        ${tin("MINT STUDY", "SS-01", "mint", "RESEARCH SAMPLE")}
+        ${tin("TROPICAL STUDY", "SS-02", "citrus", "RESEARCH SAMPLE")}
+        ${tin("COLA STUDY", "SS-03", "coffee", "RESEARCH SAMPLE")}
+        ${tin("ICE STUDY", "SS-04", "ice", "RESEARCH SAMPLE")}
       </div>
       <div class="list-card"><span>PRIVATE CLUB</span><strong>100</strong><small>PEOPLE · HARD CAP</small></div>
     `,
@@ -461,8 +451,8 @@
         <div class="flavor-tile flavor-tile--coffee"><span>04</span><strong>COFFEE</strong><small>ROAST / SPICE</small></div>
       </div>
       <div class="selector-dial"><i></i><span>YOUR<br>LANE</span></div>
-      ${tin("77 WATERMELON", "773020", "cream", "10.4 MG / POUCH")}
-      <div class="spec-card"><small>FORMAT</small><strong>SLIM</strong><small>STRENGTH</small><strong>6 MG</strong></div>
+      ${tin("FRUIT STUDY", "SS-05", "cream", "UNBRANDED SAMPLE")}
+      <div class="spec-card"><small>STATUS</small><strong>RESEARCH</strong><small>RELEASE</small><strong>REVIEW</strong></div>
     `,
     route: `
       <div class="scene-chip">BOULDER DELIVERY ONLY · COLORADO LANDMARKS</div>
@@ -471,29 +461,29 @@
         <div class="map-grid"></div>
         <div class="front-range" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
         <svg class="boulder-loop" viewBox="0 0 1000 600" aria-hidden="true"><path d="M650 332 C690 292 776 292 820 336 C860 378 828 438 764 450 C697 462 635 420 650 332 Z" /></svg>
-        <div class="map-pin map-pin--boulder service-area"><i></i><span>BOULDER<small>ACTIVE DELIVERY AREA</small></span></div>
+        <div class="map-pin map-pin--boulder service-area"><i></i><span>BOULDER<small>PLANNED SERVICE AREA</small></span></div>
         <div class="map-pin map-pin--eldora map-pin--landmark"><i></i><span>ELDORA<small>LANDMARK ONLY</small></span></div>
         <div class="map-pin map-pin--vail map-pin--landmark"><i></i><span>VAIL<small>LANDMARK ONLY</small></span></div>
-        <div class="map-key"><span><i></i>Delivery area</span><span><i></i>Colorado landmark · no delivery</span></div>
+        <div class="map-key"><span><i></i>Planned service area</span><span><i></i>Colorado landmark · no delivery</span></div>
         <span class="map-label">COLORADO</span>
       </div>
       <div class="delivery-van"><div class="van-top"></div><div class="van-body"><b>BOULDER / LOCAL</b></div><i></i><i></i></div>
-      <div class="handoff-card"><small>BOULDER AREA ONLY</small><strong>ATTENDED DELIVERY.<br>ID AT THE DOOR.</strong><span>ELDORA + VAIL · LANDMARKS, NOT ROUTES</span></div>
+      <div class="handoff-card"><small>PLANNED BOULDER AREA</small><strong>ATTENDED DELIVERY.<br>ID AT THE DOOR.</strong><span>ELDORA + VAIL · LANDMARKS, NOT ROUTES</span></div>
     `,
     bogo: `
       <div class="scene-chip">THE HOUSE PAIR · PREVIEW OFFER</div>
       <div class="offer-ticket"><small>DROP 001 / TEST OFFER</small><strong>PAIR<br>THE<br>NORTH.</strong><span>FIXED-PRICE BUNDLE PREVIEW</span></div>
-      <div class="sleeve sleeve--one"><i></i>${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH")}${tin("XQS TROPICAL", "3082", "citrus", "8 MG / POUCH")}</div>
-      <div class="sleeve sleeve--two"><i></i>${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG / POUCH")}${tin("DUNC ICE", "DC1011", "ice", "4 MG / POUCH")}</div>
+      <div class="sleeve sleeve--one"><i></i>${tin("MINT STUDY", "SS-01", "mint", "UNBRANDED")}${tin("TROPICAL STUDY", "SS-02", "citrus", "UNBRANDED")}</div>
+      <div class="sleeve sleeve--two"><i></i>${tin("COLA STUDY", "SS-03", "coffee", "UNBRANDED")}${tin("ICE STUDY", "SS-04", "ice", "UNBRANDED")}</div>
       <div class="legal-tag"><span>PROMO STATUS</span><strong>PREVIEW</strong><small>NO LIVE OFFER</small></div>
     `,
     monthly: `
       <div class="scene-chip">MONTHLY NORTHBOUND</div>
       <div class="parcel"><div class="parcel__lid"><span>SNUS SUPPLY</span><small>PACKED FOR THE LIST</small></div><div class="parcel__base"></div></div>
       <div class="parcel-tins">
-        ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG")}${tin("XQS TROPICAL", "3082", "citrus", "8 MG")}${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG")}
+        ${tin("MINT STUDY", "SS-01", "mint", "UNBRANDED")}${tin("TROPICAL STUDY", "SS-02", "citrus", "UNBRANDED")}${tin("COLA STUDY", "SS-03", "coffee", "UNBRANDED")}
       </div>
-      <div class="calendar-card"><small>NEXT ROUTE</small><strong>SEP<br>03</strong><span>SKIP · PAUSE · CANCEL</span></div>
+      <div class="calendar-card"><small>ROUTE DATE</small><strong>AFTER<br>ADDRESS<br>CHECK</strong><span>MANAGE · CANCEL</span></div>
       <div class="final-stamp"><span>SS</span><i>CO</i><small>FOUNDING LIST</small></div>
     `
   };

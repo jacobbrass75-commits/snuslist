@@ -61,7 +61,6 @@ async function openPortal() {
 }
 
 function renderSubscription(subscription) {
-  const cadenceDays = positiveInteger(subscription.cadenceDays) || 30;
   const items = Array.isArray(subscription.items) ? subscription.items : [];
   const currency = "usd";
   const subtotal = items.reduce((sum, item) => sum + Number(item.unit_amount || 0) * positiveInteger(item.quantity), 0);
@@ -71,7 +70,7 @@ function renderSubscription(subscription) {
   const statusElement = document.getElementById("subscription-status");
   statusElement.textContent = subscriptionStatusLabel(status, subscription.cancelAt);
   statusElement.dataset.status = status;
-  document.getElementById("subscription-cadence").textContent = `Every ${cadenceDays} days`;
+  document.getElementById("subscription-cadence").textContent = "Once per calendar month";
   document.getElementById("subscription-next-charge").textContent = subscription.nextChargeAt
     ? formatDate(subscription.nextChargeAt)
     : status === "active" ? "Pending processor schedule" : "No future charge scheduled";
@@ -93,7 +92,7 @@ function renderSubscription(subscription) {
     const detail = document.createElement("small");
     const amount = document.createElement("b");
     name.textContent = String(item.product_name || item.sku || "Verified product");
-    detail.textContent = `${formatMoney(unitAmount, currency)} x ${quantity} every ${cadenceDays} days`;
+    detail.textContent = `${formatMoney(unitAmount, currency)} x ${quantity} per calendar month`;
     amount.textContent = formatMoney(unitAmount * quantity, currency);
     copy.append(name, detail);
     row.append(copy, amount);

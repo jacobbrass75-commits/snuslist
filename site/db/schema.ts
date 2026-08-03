@@ -41,9 +41,14 @@ export const waitlistMembers = sqliteTable(
     lanesJson: text("lanes_json").notNull().default("[]"),
     cadence: text("cadence").notNull().default("drops"),
     inviteCodeHmac: text("invite_code_hmac"),
+    inviteCampaignId: text("invite_campaign_id"),
+    inviteIssuedAt: integer("invite_issued_at", { mode: "timestamp_ms" }),
+    inviteExpiresAt: integer("invite_expires_at", { mode: "timestamp_ms" }),
     ageAttestedAt: integer("age_attested_at", { mode: "timestamp_ms" }).notNull(),
     consentVersion: text("consent_version").notNull(),
     consentAt: integer("consent_at", { mode: "timestamp_ms" }).notNull(),
+    pendingConsentVersion: text("pending_consent_version"),
+    pendingConsentAt: integer("pending_consent_at", { mode: "timestamp_ms" }),
     confirmationTokenHash: text("confirmation_token_hash"),
     confirmationExpiresAt: integer("confirmation_expires_at", { mode: "timestamp_ms" }),
     unsubscribeTokenHash: text("unsubscribe_token_hash").notNull(),
@@ -58,6 +63,7 @@ export const waitlistMembers = sqliteTable(
   (table) => [
     uniqueIndex("uq_waitlist_email_hmac").on(table.emailLookupHmac),
     uniqueIndex("uq_waitlist_unsubscribe_token").on(table.unsubscribeTokenHash),
+    uniqueIndex("uq_waitlist_invite_code_hmac").on(table.inviteCodeHmac),
     index("idx_waitlist_status_created").on(table.status, table.createdAt),
     index("idx_waitlist_postal_code").on(table.postalCode),
     check("ck_waitlist_postal_code", sql`length(${table.postalCode}) = 5`),
@@ -287,16 +293,21 @@ export const checkoutFlows = sqliteTable(
   "checkout_flows",
   {
     id: text("id").primaryKey(),
+    memberId: text("member_id").references(() => waitlistMembers.id),
     cookieSecretHash: text("cookie_secret_hash").notNull(),
     status: text("status").notNull().default("active"),
+    deliveryProviderAttempts: integer("delivery_provider_attempts").notNull().default(0),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
     lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull()
   },
   (table) => [
     uniqueIndex("uq_checkout_flow_cookie_hash").on(table.cookieSecretHash),
+    uniqueIndex("uq_checkout_member_active").on(table.memberId).where(sql`${table.status} = 'active'`),
+    index("idx_checkout_flows_member_status_expiry").on(table.memberId, table.status, table.expiresAt),
     index("idx_checkout_flows_status_expiry").on(table.status, table.expiresAt),
-    check("ck_checkout_flow_status", sql`${table.status} IN ('active', 'checkout_created', 'closed', 'expired', 'cancelled')`)
+    check("ck_checkout_flow_status", sql`${table.status} IN ('active', 'checkout_created', 'closed', 'expired', 'cancelled')`),
+    check("ck_checkout_flow_delivery_provider_attempts", sql`${table.deliveryProviderAttempts} BETWEEN 0 AND 6`)
   ]
 );
 
@@ -312,6 +323,15 @@ export const verificationGrants = sqliteTable(
     status: text("status").notNull().default("pending"),
     zoneId: text("zone_id").references(() => deliveryZones.id),
     routeSlotId: text("route_slot_id").references(() => deliveryRouteSlots.id),
+    deliveryGrantId: text("delivery_grant_id"),
+    subjectBindingDigest: text("subject_binding_digest"),
+    inputDigest: text("input_digest"),
+    deliveryLocality: text("delivery_locality"),
+    deliveryDay: text("delivery_day"),
+    orderCutoff: text("order_cutoff"),
+    deliveryFeeAmount: integer("delivery_fee_amount"),
+    subscriptionDeliveryPriceRef: text("subscription_delivery_price_ref"),
+    retailLocationId: text("retail_location_id").references(() => retailLocations.id),
     payloadKeyVersion: integer("payload_key_version"),
     payloadCipher: text("payload_cipher"),
     payloadIv: text("payload_iv"),
@@ -325,6 +345,7 @@ export const verificationGrants = sqliteTable(
     uniqueIndex("uq_verification_provider_ref").on(table.provider, table.providerRef),
     uniqueIndex("uq_verification_callback_state").on(table.callbackStateHash),
     index("idx_verification_flow_kind_status").on(table.flowId, table.kind, table.status),
+    index("idx_verification_delivery_input").on(table.flowId, table.kind, table.inputDigest, table.status, table.expiresAt),
     check("ck_verification_kind", sql`${table.kind} IN ('age', 'delivery')`),
     check("ck_verification_status", sql`${table.status} IN ('pending', 'verified', 'failed', 'consumed', 'expired')`)
   ]
@@ -334,6 +355,7 @@ export const checkoutAttempts = sqliteTable(
   "checkout_attempts",
   {
     id: text("id").primaryKey(),
+    memberId: text("member_id").references(() => waitlistMembers.id),
     flowId: text("flow_id").notNull().references(() => checkoutFlows.id),
     ageGrantId: text("age_grant_id").notNull().references(() => verificationGrants.id),
     deliveryGrantId: text("delivery_grant_id").notNull().references(() => verificationGrants.id),
@@ -375,6 +397,7 @@ export const checkoutAttempts = sqliteTable(
   (table) => [
     uniqueIndex("uq_checkout_idempotency_hash").on(table.idempotencyHash),
     uniqueIndex("uq_checkout_flow").on(table.flowId),
+    uniqueIndex("uq_checkout_member_payable").on(table.memberId).where(sql`${table.status} IN ('creating', 'created')`),
     uniqueIndex("uq_checkout_provider_session").on(table.paymentProvider, table.providerSessionId),
     index("idx_checkout_status_expiry").on(table.status, table.expiresAt),
     check("ck_checkout_status", sql`${table.status} IN ('creating', 'created', 'paid', 'paid_exception', 'expired', 'failed', 'refunded', 'disputed')`),

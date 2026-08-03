@@ -9,6 +9,7 @@ import {
   hmac,
   httpError,
   jsonResponse,
+  lookupHmacKeyForVersion,
   piiKeyForVersion,
   policyReleaseVersionsMatch,
   randomToken,
@@ -46,6 +47,7 @@ const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
 const PAYMENT_EVENT_PAYLOAD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const WEBHOOK_ROTATION_MAX_OVERLAP_MS = 7 * 24 * 60 * 60 * 1000;
+const DELIVERY_PROVIDER_ATTEMPT_LIMIT = 6;
 
 function validWebhookRotation(currentSecret, previousSecret, previousExpiresAt, now = Date.now()) {
   const previous = String(previousSecret || "");
@@ -82,7 +84,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     "AGE_VERIFICATION_PROVIDER", "AGE_VERIFICATION_PROVIDER_ENDPOINT", "AGE_VERIFICATION_PROVIDER_SECRET", "AGE_VERIFICATION_WEBHOOK_SECRET",
     "AGE_VERIFICATION_REDIRECT_ORIGINS",
     "DELIVERY_VERIFICATION_PROVIDER", "DELIVERY_VERIFICATION_PROVIDER_ENDPOINT", "DELIVERY_VERIFICATION_PROVIDER_SECRET",
-    "PII_ENCRYPTION_KEY", "PII_KEY_VERSION", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "OPS_API_TOKEN",
+    "PII_ENCRYPTION_KEY", "PII_LOOKUP_HMAC_KEY", "PII_KEY_VERSION", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "OPS_API_TOKEN",
     "EMAIL_PROVIDER_ENDPOINT", "EMAIL_PROVIDER_TOKEN", "OPERATIONS_EMAIL", "PUBLIC_ORIGIN", "SOURCE_RETAIL_LOCATION_ID",
     "DELIVERY_EMPLOYEE_REFS", "WORKERS_PAID_PLAN_CONFIRMED", "BUSINESS_NAME", "BUSINESS_POSTAL_ADDRESS", "SUPPORT_EMAIL",
     "POLICY_DOCUMENT_DIGEST"
@@ -339,17 +341,46 @@ export async function getSubscriptionState(env, commerce, now = Date.now(), vali
   };
 }
 
-export async function createCheckoutFlow(request, env) {
+export async function createCheckoutFlow(input, env) {
   const now = Date.now();
   const commerce = await requireCommerce(env, now, now + FLOW_TTL_MS);
+  const invite = String(input?.memberInvite || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(invite)) {
+    throw httpError(403, "member_invite_required", "Open checkout from your current Snus List member invite.");
+  }
+  const inviteCodeHmac = await hmac(`member-invite:${invite}`, env.CHECKOUT_HMAC_KEY);
+  const member = await env.DB.prepare(`
+    SELECT member.id
+    FROM waitlist_members member, site_settings settings
+    WHERE member.invite_code_hmac = ? AND member.status = 'active' AND member.confirmed_at IS NOT NULL
+      AND member.invite_expires_at > ? AND member.consent_version = settings.marketing_consent_version
+      AND settings.id = 1
+    LIMIT 1
+  `).bind(inviteCodeHmac, now).first();
+  if (!member) {
+    throw httpError(403, "member_invite_required", "Open checkout from your current Snus List member invite.");
+  }
+  const existingFlow = await env.DB.prepare(`
+    SELECT id FROM checkout_flows WHERE member_id = ? AND status = 'active' AND expires_at > ? LIMIT 1
+  `).bind(member.id, now).first();
+  if (existingFlow) {
+    throw httpError(409, "member_flow_active", "This membership already has a secure checkout open. Resume it or wait for it to expire.");
+  }
   const id = crypto.randomUUID();
   const secret = randomToken();
   const secretHash = await sha256(secret);
   const expiresAt = now + FLOW_TTL_MS;
-  await env.DB.prepare(`
-    INSERT INTO checkout_flows (id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
-    VALUES (?, ?, 'active', ?, ?, ?)
-  `).bind(id, secretHash, now, now, expiresAt).run();
+  try {
+    await env.DB.prepare(`
+      INSERT INTO checkout_flows (id, member_id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
+      VALUES (?, ?, ?, 'active', ?, ?, ?)
+    `).bind(id, member.id, secretHash, now, now, expiresAt).run();
+  } catch (error) {
+    if (/uq_checkout_member_active|checkout_flows\.member_id/i.test(String(error?.message || error))) {
+      throw httpError(409, "member_flow_active", "This membership already has a secure checkout open. Resume it or wait for it to expire.");
+    }
+    throw error;
+  }
   return jsonResponse({
     expiresAt,
     privacyPolicyVersion: commerce.privacyPolicyVersion,
@@ -361,13 +392,68 @@ export async function createDeliveryGrant(request, env) {
   const now = Date.now();
   const commerce = await requireCommerce(env, now, now + SESSION_TTL_MS);
   const flow = await requireFlow(request, env, now);
+  const member = await requirePurchasingMember(flow, env, now);
   const details = validateDeliveryDetails(await readJson(request), commerce);
+  let emailLookupHmac;
+  try {
+    emailLookupHmac = await hmac(details.email, lookupHmacKeyForVersion(env, member.lookup_key_version));
+  } catch {
+    throw httpError(503, "member_identity_unavailable", "Member checkout is temporarily unavailable during a privacy-key rotation.");
+  }
+  if (emailLookupHmac !== member.email_lookup_hmac) {
+    throw httpError(403, "member_email_mismatch", "Use the email address confirmed for this Snus List membership.");
+  }
+  const inputDigest = await hmac(
+    `delivery-input:${flow.id}:${JSON.stringify(details)}`,
+    env.CHECKOUT_HMAC_KEY
+  );
+  const reusableGrant = await env.DB.prepare(`
+    SELECT grant.*, slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at
+    FROM verification_grants grant
+    JOIN delivery_route_slots slot ON slot.id = grant.route_slot_id
+    WHERE grant.flow_id = ? AND grant.kind = 'delivery' AND grant.status = 'verified'
+      AND grant.input_digest = ? AND grant.expires_at > ?
+    ORDER BY grant.verified_at DESC, grant.rowid DESC LIMIT 1
+  `).bind(flow.id, inputDigest, now + SESSION_TTL_MS).first();
+  if (reusableGrant) {
+    const verifiedDelivery = JSON.parse(await decryptText(
+      reusableGrant.payload_cipher,
+      reusableGrant.payload_iv,
+      piiKeyForVersion(env, reusableGrant.payload_key_version),
+      grantAad(flow.id, reusableGrant.id, "delivery")
+    ));
+    return jsonResponse(deliveryGrantResponse(
+      normalizeProviderAddress(verifiedDelivery.address),
+      reusableGrant,
+      reusableGrant.expires_at
+    ));
+  }
+  const reservedAttempt = await env.DB.prepare(`
+    UPDATE checkout_flows
+    SET delivery_provider_attempts = delivery_provider_attempts + 1
+    WHERE id = ? AND member_id = ? AND status = 'active' AND expires_at > ?
+      AND delivery_provider_attempts < ?
+    RETURNING delivery_provider_attempts
+  `).bind(flow.id, member.id, now, DELIVERY_PROVIDER_ATTEMPT_LIMIT).first();
+  if (!reservedAttempt) {
+    const currentFlow = await env.DB.prepare(`
+      SELECT status, expires_at, delivery_provider_attempts FROM checkout_flows WHERE id = ? AND member_id = ?
+    `).bind(flow.id, member.id).first();
+    if (
+      currentFlow?.status === "active" && Number(currentFlow.expires_at) > now &&
+      Number(currentFlow.delivery_provider_attempts) >= DELIVERY_PROVIDER_ATTEMPT_LIMIT
+    ) {
+      throw httpError(429, "delivery_verification_limit", "Too many delivery-address verification attempts. Resume the verified address or wait for this secure checkout to expire.");
+    }
+    throw httpError(409, "checkout_flow_changed", "This secure checkout can no longer start delivery verification. Start again from your current member invite.");
+  }
   const adapterResult = await callDeliveryAdapter(details, flow, env);
   if (adapterResult.verified !== true) throw httpError(422, "address_unverified", "We could not verify that delivery address.");
   const normalized = normalizeProviderAddress(adapterResult.normalizedAddress);
 
   const zone = await env.DB.prepare(`
-    SELECT zone.id, zone.locality, zone.delivery_day, zone.order_cutoff, zone.delivery_fee_amount, zone.retail_location_id
+    SELECT zone.id, zone.locality, zone.delivery_day, zone.order_cutoff, zone.delivery_fee_amount,
+      zone.subscription_delivery_price_ref, zone.retail_location_id
     FROM delivery_zones zone
     JOIN retail_locations location ON location.id = zone.retail_location_id
     WHERE zone.postal_code = ? AND zone.status = 'active' AND zone.effective_at <= ?
@@ -409,37 +495,79 @@ export async function createDeliveryGrant(request, env) {
     env.DB.prepare(`
       INSERT INTO verification_grants (
         id, flow_id, kind, provider, provider_ref, status, zone_id, route_slot_id, payload_key_version, payload_cipher, payload_iv,
-        result_digest, verified_at, expires_at
-      ) VALUES (?, ?, 'delivery', ?, ?, 'verified', ?, ?, ?, ?, ?, ?, ?, ?)
+        result_digest, verified_at, expires_at, input_digest, delivery_locality, delivery_day, order_cutoff,
+        delivery_fee_amount, subscription_delivery_price_ref, retail_location_id
+      ) VALUES (?, ?, 'delivery', ?, ?, 'verified', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       grantId, flow.id, env.DELIVERY_VERIFICATION_PROVIDER, providerRef, zone.id, routeSlot.id,
       Number(env.PII_KEY_VERSION || 1), encrypted.cipher, encrypted.iv,
-      await sha256(JSON.stringify({ reference: providerRef, address: normalized })), now, expiresAt
+      await sha256(JSON.stringify({
+        reference: providerRef,
+        address: normalized,
+        routeSlotId: routeSlot.id,
+        deliveryFeeAmount: Number(zone.delivery_fee_amount),
+        subscriptionDeliveryPriceRef: zone.subscription_delivery_price_ref || null
+      })),
+      now, expiresAt, inputDigest, zone.locality, zone.delivery_day, zone.order_cutoff,
+      Number(zone.delivery_fee_amount), zone.subscription_delivery_price_ref || null, zone.retail_location_id
     ),
     env.DB.prepare("INSERT INTO consents (id, subject_ref, purpose, policy_version, granted_at) VALUES (?, ?, 'privacy_terms', ?, ?)")
       .bind(crypto.randomUUID(), flow.id, `${commerce.privacyPolicyVersion}|${commerce.termsVersion}`, now)
   ]);
 
-  return jsonResponse({
+  return jsonResponse(deliveryGrantResponse(normalized, {
+    delivery_locality: zone.locality,
+    delivery_day: zone.delivery_day,
+    order_cutoff: zone.order_cutoff,
+    route_starts_at: routeSlot.starts_at,
+    route_ends_at: routeSlot.ends_at,
+    delivery_fee_amount: zone.delivery_fee_amount
+  }, expiresAt), 201);
+}
+
+function deliveryGrantResponse(normalizedAddress, grant, expiresAt) {
+  return {
     verified: true,
-    normalizedAddress: normalized,
+    normalizedAddress,
     route: {
-      locality: zone.locality,
-      deliveryDay: zone.delivery_day,
-      orderCutoff: zone.order_cutoff,
-      scheduledStart: routeSlot.starts_at,
-      scheduledEnd: routeSlot.ends_at,
-      deliveryFeeAmount: zone.delivery_fee_amount,
+      locality: grant.delivery_locality,
+      deliveryDay: grant.delivery_day,
+      orderCutoff: grant.order_cutoff,
+      scheduledStart: grant.route_starts_at,
+      scheduledEnd: grant.route_ends_at,
+      deliveryFeeAmount: grant.delivery_fee_amount,
       currency: "usd"
     },
-    expiresAt
-  }, 201);
+    expiresAt: Number(expiresAt)
+  };
 }
 
 export async function createAgeGrant(request, env) {
   const now = Date.now();
   const commerce = await requireCommerce(env, now, now + SESSION_TTL_MS);
   const flow = await requireFlow(request, env, now);
+  await requirePurchasingMember(flow, env, now);
+  const deliveryGrant = await env.DB.prepare(`
+    SELECT id, payload_cipher, payload_iv, payload_key_version
+    FROM verification_grants
+    WHERE flow_id = ? AND kind = 'delivery' AND status = 'verified' AND expires_at > ?
+    ORDER BY verified_at DESC, rowid DESC LIMIT 1
+  `).bind(flow.id, now + SESSION_TTL_MS).first();
+  if (!deliveryGrant?.payload_cipher || !deliveryGrant?.payload_iv) {
+    throw httpError(428, "delivery_verification_required", "Verify the named recipient and delivery address before identity verification.");
+  }
+  const verifiedDelivery = JSON.parse(await decryptText(
+    deliveryGrant.payload_cipher,
+    deliveryGrant.payload_iv,
+    piiKeyForVersion(env, deliveryGrant.payload_key_version),
+    grantAad(flow.id, deliveryGrant.id, "delivery")
+  ));
+  const expectedRecipientName = String(verifiedDelivery.recipientName || "").trim().replace(/\s+/g, " ");
+  if (expectedRecipientName.length < 2) throw httpError(428, "delivery_verification_required", "Verify the named recipient before identity verification.");
+  const subjectBinding = await hmac(
+    `age-subject:${flow.id}:${deliveryGrant.id}:${expectedRecipientName.toLowerCase()}`,
+    env.CHECKOUT_HMAC_KEY
+  );
   const pending = await env.DB.prepare(`
     SELECT provider_ref, expires_at FROM verification_grants
     WHERE flow_id = ? AND kind = 'age' AND status = 'pending' AND expires_at > ?
@@ -465,6 +593,8 @@ export async function createAgeGrant(request, env) {
     body: JSON.stringify({
       flowReference: flow.id,
       state: stateToken,
+      expectedRecipientName,
+      subjectBinding,
       returnUrl: `${publicOrigin}/?verification=complete#shop`,
       cancelUrl: `${publicOrigin}/?verification=cancelled#shop`,
       webhookUrl: `${publicOrigin}${API_PREFIX}/webhooks/age-verification`
@@ -492,8 +622,8 @@ export async function createAgeGrant(request, env) {
     env.DB.prepare(`
       INSERT INTO verification_grants (
         id, flow_id, kind, provider, provider_ref, callback_state_hash, status,
-        payload_key_version, payload_cipher, payload_iv, expires_at
-      ) VALUES (?, ?, 'age', ?, ?, ?, 'pending', ?, ?, ?, ?)
+        payload_key_version, payload_cipher, payload_iv, expires_at, delivery_grant_id, subject_binding_digest
+      ) VALUES (?, ?, 'age', ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
     `).bind(
       grantId,
       flow.id,
@@ -503,7 +633,9 @@ export async function createAgeGrant(request, env) {
       Number(env.PII_KEY_VERSION || 1),
       encryptedIntent.cipher,
       encryptedIntent.iv,
-      expiresAt
+      expiresAt,
+      deliveryGrant.id,
+      subjectBinding
     )
   ]);
   return jsonResponse({ url: providerUrl, expiresAt }, 201);
@@ -527,7 +659,8 @@ export async function handleAgeWebhook(request, env) {
   const providerRef = boundedProviderRef(event.providerRef);
   const stateHash = await sha256(String(event.state || ""));
   const grant = await env.DB.prepare(`
-    SELECT grant.id, grant.flow_id, grant.expires_at, flow.created_at AS flow_created_at, flow.expires_at AS flow_expires_at
+    SELECT grant.id, grant.flow_id, grant.expires_at, grant.subject_binding_digest,
+      flow.created_at AS flow_created_at, flow.expires_at AS flow_expires_at
     FROM verification_grants grant JOIN checkout_flows flow ON flow.id = grant.flow_id
     WHERE grant.kind = 'age' AND grant.provider = ? AND grant.provider_ref = ? AND grant.callback_state_hash = ?
   `).bind(env.AGE_VERIFICATION_PROVIDER, providerRef, stateHash).first();
@@ -542,7 +675,10 @@ export async function handleAgeWebhook(request, env) {
   const verifiedExpiry = timestampEvidenceValid
     ? Math.min(providerExpiresAt, Number(grant.flow_expires_at || 0))
     : Number(grant.expires_at);
-  const verified = event.status === "verified" && event.over21 === true && timestampEvidenceValid
+  const subjectEvidenceValid = event.subjectMatch === true
+    && typeof event.subjectBinding === "string"
+    && event.subjectBinding === grant.subject_binding_digest;
+  const verified = event.status === "verified" && event.over21 === true && subjectEvidenceValid && timestampEvidenceValid
     && Number(grant.expires_at) > now && verifiedExpiry > now + SESSION_TTL_MS;
   await env.DB.prepare(`
     UPDATE verification_grants
@@ -562,13 +698,13 @@ export async function handleAgeWebhook(request, env) {
 export async function checkoutFlowStatus(request, env) {
   const now = Date.now();
   const flow = await requireFlow(request, env, now);
+  if (flow.status === "active") await requirePurchasingMember(flow, env, now);
   const grants = await env.DB.prepare(`
     SELECT grant.id, grant.kind, grant.status, grant.expires_at,
       grant.payload_cipher, grant.payload_iv, grant.payload_key_version,
-      zone.locality, zone.delivery_day, zone.order_cutoff, zone.delivery_fee_amount,
+      grant.delivery_locality AS locality, grant.delivery_day, grant.order_cutoff, grant.delivery_fee_amount,
       slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at
     FROM verification_grants grant
-    LEFT JOIN delivery_zones zone ON zone.id = grant.zone_id
     LEFT JOIN delivery_route_slots slot ON slot.id = grant.route_slot_id
     WHERE grant.flow_id = ? AND grant.status IN ('pending', 'verified', 'failed', 'expired')
     ORDER BY grant.rowid DESC
@@ -631,6 +767,7 @@ export async function storefrontCheckoutContext(request, env, now = Date.now()) 
 export async function createPaymentSession(request, env) {
   const now = Date.now();
   const flow = await requireFlow(request, env, now);
+  if (flow.status === "active") await requirePurchasingMember(flow, env, now);
   const idempotencyKey = request.headers.get("Idempotency-Key") || "";
   if (!/^[A-Za-z0-9._:-]{16,200}$/.test(idempotencyKey)) throw httpError(400, "idempotency_key_required", "Refresh your cart and try again.");
   const cart = validateCart(await readJson(request));
@@ -715,8 +852,17 @@ export async function createPaymentSession(request, env) {
   )) throw httpError(409, "checkout_attempt_changed", "The checkout details changed. Start again.");
 
   if (!attempt) {
+    const otherMemberAttempt = await env.DB.prepare(`
+      SELECT id FROM checkout_attempts
+      WHERE member_id = ? AND status IN ('creating', 'created')
+      LIMIT 1
+    `).bind(flow.member_id).first();
+    if (otherMemberAttempt) {
+      throw httpError(409, "member_checkout_active", "This membership already has a payment checkout in progress. Resume it or wait for payment reconciliation to finish.");
+    }
     attempt = {
       id: crypto.randomUUID(),
+      member_id: flow.member_id,
       flow_id: flow.id,
       age_grant_id: grants.age.id,
       delivery_grant_id: grants.delivery.id,
@@ -731,14 +877,14 @@ export async function createPaymentSession(request, env) {
     };
     const statements = [env.DB.prepare(`
       INSERT INTO checkout_attempts (
-        id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, route_slot_id, retail_location_id,
+        id, member_id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, route_slot_id, retail_location_id,
         idempotency_hash, request_fingerprint, promotion_id, promotion_code, promotion_coupon_ref,
         promotion_config_digest, recurring_consent_at, subscription_terms_version, payment_provider, status, mode,
         subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
         privacy_policy_version, terms_version, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, ?, 0, ?, 'usd', ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, ?, 0, ?, 'usd', ?, ?, ?, ?, ?)
     `).bind(
-      attempt.id, flow.id, grants.age.id, grants.delivery.id, grants.delivery.zone_id, grants.delivery.route_slot_id, grants.delivery.retail_location_id,
+      attempt.id, flow.member_id, flow.id, grants.age.id, grants.delivery.id, grants.delivery.zone_id, grants.delivery.route_slot_id, grants.delivery.retail_location_id,
       idempotencyHash, fingerprint, promotion?.id || null, promotion?.code || null, promotion?.stripeCouponRef || null,
       promotion?.configurationDigest || null, cart.mode === "subscription" ? now : null, cart.subscriptionTermsVersion,
       env.PAYMENT_PROVIDER, cart.mode, subtotalAmount, discountAmount,
@@ -778,6 +924,9 @@ export async function createPaymentSession(request, env) {
       }
       if (/route_capacity_unavailable/i.test(message)) {
         throw httpError(409, "route_capacity_unavailable", "That attended route just filled. Verify the delivery address again for another route.");
+      }
+      if (/uq_checkout_member_payable|checkout_attempts\.member_id/i.test(message)) {
+        throw httpError(409, "member_checkout_active", "This membership already has a payment checkout in progress. Resume it or wait for payment reconciliation to finish.");
       }
       if (!/checkout_attempts\.flow_id|uq_checkout_flow/i.test(message)) throw error;
       const winningAttempt = await findReservedCheckoutAttempt(flow.id, env, now);
@@ -3150,15 +3299,19 @@ async function updateRenewalExceptionFromCharge(event, env, status, paymentRef, 
 
 async function requireVerifiedGrants(flowId, env, grantValidThrough, operationalThrough) {
   const grants = await env.DB.prepare(`
-    SELECT grant.*, zone.delivery_fee_amount, zone.subscription_delivery_price_ref, zone.retail_location_id
+    SELECT grant.*
     FROM verification_grants grant
-    LEFT JOIN delivery_zones zone ON zone.id = grant.zone_id
     WHERE grant.flow_id = ? AND grant.status = 'verified' AND grant.expires_at > ?
     ORDER BY grant.verified_at DESC, grant.rowid DESC
   `).bind(flowId, grantValidThrough).all();
   const age = (grants.results || []).find((grant) => grant.kind === "age");
   const delivery = (grants.results || []).find((grant) => grant.kind === "delivery");
-  if (!age || !delivery || !delivery.zone_id || !delivery.route_slot_id || !delivery.payload_cipher) {
+  if (
+    !age || !delivery || !delivery.zone_id || !delivery.route_slot_id || !delivery.payload_cipher ||
+    age.delivery_grant_id !== delivery.id ||
+    !Number.isSafeInteger(Number(delivery.delivery_fee_amount)) || Number(delivery.delivery_fee_amount) < 0 ||
+    !delivery.retail_location_id
+  ) {
     throw httpError(428, "verification_required", "Complete address and identity verification before checkout.");
   }
   if (age.provider !== env.AGE_VERIFICATION_PROVIDER || delivery.provider !== env.DELIVERY_VERIFICATION_PROVIDER) {
@@ -3400,6 +3553,23 @@ async function requireFlow(request, env, now, allowedStatuses = ["active", "chec
   if (!flow) throw httpError(401, "checkout_flow_expired", "Your checkout session expired. Start again.");
   await env.DB.prepare("UPDATE checkout_flows SET last_seen_at = ? WHERE id = ?").bind(now, flow.id).run();
   return flow;
+}
+
+async function requirePurchasingMember(flow, env, now) {
+  if (!flow?.member_id) {
+    throw httpError(403, "member_invite_required", "Open checkout from your current Snus List member invite.");
+  }
+  const member = await env.DB.prepare(`
+    SELECT member.id, member.email_lookup_hmac, member.lookup_key_version
+    FROM waitlist_members member, site_settings settings
+    WHERE member.id = ? AND member.status = 'active' AND member.confirmed_at IS NOT NULL
+      AND member.consent_version = settings.marketing_consent_version AND settings.id = 1
+    LIMIT 1
+  `).bind(flow.member_id).first();
+  if (!member) {
+    throw httpError(403, "member_access_inactive", "This Snus List membership is not active for checkout.");
+  }
+  return member;
 }
 
 function normalizeProviderAddress(value) {

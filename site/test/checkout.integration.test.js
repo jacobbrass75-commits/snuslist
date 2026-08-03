@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../worker/index.js";
-import { encryptText, hmacText, sha256 } from "../worker/lib.js";
+import { encryptText, hmac, hmacText, sha256 } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
 import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../worker/provider-readiness.js";
@@ -95,6 +95,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     DELIVERY_VERIFICATION_PROVIDER_ENDPOINT: "https://address.example.test/verify",
     DELIVERY_VERIFICATION_PROVIDER_SECRET: "address-provider-secret",
     PII_ENCRYPTION_KEY: encodedKey,
+    PII_LOOKUP_HMAC_KEY: encodedKey,
     PII_KEY_VERSION: "1",
     CHECKOUT_HMAC_KEY: encodedKey,
     RATE_LIMIT_HMAC_KEY: encodedKey,
@@ -115,6 +116,26 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     TURNSTILE_SITE_KEY: "turnstile-site-key",
     TURNSTILE_SECRET_KEY: "turnstile-secret-key"
   };
+  const memberInvite = await hmac("checkout-member-invite", encodedKey);
+  const memberInviteHmac = await hmac(`member-invite:${memberInvite}`, encodedKey);
+  const memberEmailHmac = await hmac("ada@example.com", encodedKey);
+  const marketingConsentVersion = native.prepare("SELECT marketing_consent_version FROM site_settings WHERE id = 1").get().marketing_consent_version;
+  native.prepare(`
+    INSERT INTO waitlist_members (
+      id, email_lookup_hmac, lookup_key_version, pii_aad_version, pii_key_version,
+      email_cipher, email_iv, postal_code, lanes_json, cadence,
+      invite_code_hmac, invite_campaign_id, invite_issued_at, invite_expires_at,
+      age_attested_at, consent_version, consent_at, unsubscribe_token_hash,
+      confirmed_at, status, created_at, updated_at
+    ) VALUES (
+      'member_checkout', ?, 1, 1, 1, 'cipher', 'iv', '80202', '["mint"]', 'drops',
+      ?, 'checkout-test-campaign', ?, ?, ?, ?, ?, 'unsubscribe-checkout-member',
+      ?, 'active', ?, ?
+    )
+  `).run(
+    memberEmailHmac, memberInviteHmac, now, now + 7 * 24 * 60 * 60 * 1000,
+    now, marketingConsentVersion, now, now, now, now
+  );
   const providerState = { emails: [], addressVerified: "false" };
   const originalFetch = globalThis.fetch;
   const originalDateNow = Date.now;
@@ -314,8 +335,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   assert.equal(wrongHostBotCheck.status, 400);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_flows").get().count, 0);
+  const missingMemberInvite = await callApi(worker, env, "/api/v1/checkout/flows", {
+    method: "POST", body: { turnstileToken: "valid-no-member-invite" }
+  });
+  assert.equal(missingMemberInvite.status, 403);
+  assert.equal((await missingMemberInvite.json()).error, "member_invite_required");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_flows").get().count, 0);
   const flowResponse = await callApi(worker, env, "/api/v1/checkout/flows", {
-    method: "POST", body: { turnstileToken: "valid-checkout" }
+    method: "POST", body: { turnstileToken: "valid-checkout", memberInvite }
   });
   assert.equal(flowResponse.status, 201);
   const flowPayload = await flowResponse.json();
@@ -323,6 +350,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
   assert.match(cookie, /^__Host-snus_flow=/);
   const flowId = cookie.split("=", 2)[1].split(".", 1)[0];
+  assert.equal(native.prepare("SELECT member_id FROM checkout_flows WHERE id = ?").get(flowId).member_id, "member_checkout");
   const reusedBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", {
     method: "POST", body: { turnstileToken: "valid-checkout" }
   });
@@ -330,10 +358,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal((await reusedBotCheck.json()).error, "bot_check_failed");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_flows").get().count, 1);
   const otherFlowResponse = await callApi(worker, env, "/api/v1/checkout/flows", {
-    method: "POST", body: { turnstileToken: "valid-checkout-2" }
+    method: "POST", body: { turnstileToken: "valid-checkout-2", memberInvite }
   });
-  assert.equal(otherFlowResponse.status, 201);
-  const otherCookie = otherFlowResponse.headers.get("set-cookie").split(";", 1)[0];
+  assert.equal(otherFlowResponse.status, 409);
+  assert.equal((await otherFlowResponse.json()).error, "member_flow_active");
 
   const deliveryInput = {
     recipientName: "Ada Lovelace",
@@ -349,6 +377,13 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     privacyPolicyVersion: "privacy-2026-08-02",
     termsVersion: "terms-2026-08-02"
   };
+  const mismatchedMemberEmail = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
+    method: "POST",
+    cookie,
+    body: { ...deliveryInput, email: "someone-else@example.com" }
+  });
+  assert.equal(mismatchedMemberEmail.status, 403);
+  assert.equal((await mismatchedMemberEmail.json()).error, "member_email_mismatch");
   const malformedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
     method: "POST",
     cookie,
@@ -372,6 +407,57 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.deepEqual(delivery.normalizedAddress, {
     line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US"
   });
+  assert.equal(providerState.addressCalls, 2);
+  const reusedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
+    method: "POST",
+    cookie,
+    body: {
+      ...deliveryInput,
+      recipientName: "  Ada   Lovelace ",
+      email: "ADA@EXAMPLE.COM",
+      phone: "(303) 555-0199",
+      line1: "  123   Main Street  "
+    }
+  });
+  assert.equal(reusedDeliveryResponse.status, 200, await reusedDeliveryResponse.clone().text());
+  assert.deepEqual(await reusedDeliveryResponse.json(), delivery);
+  assert.equal(providerState.addressCalls, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM verification_grants WHERE flow_id = ? AND kind = 'delivery'").get(flowId).count, 1);
+
+  for (let attempt = 3; attempt <= 5; attempt += 1) {
+    const editedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
+      method: "POST",
+      cookie,
+      body: { ...deliveryInput, phone: `303-555-01${String(attempt).padStart(2, "0")}` }
+    });
+    assert.equal(editedDeliveryResponse.status, 201, await editedDeliveryResponse.clone().text());
+  }
+  const restoredDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
+    method: "POST",
+    cookie,
+    body: deliveryInput
+  });
+  assert.equal(restoredDeliveryResponse.status, 201, await restoredDeliveryResponse.clone().text());
+  assert.equal(providerState.addressCalls, 6);
+  const budgetedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
+    method: "POST",
+    cookie,
+    body: { ...deliveryInput, phone: "303-555-0198" }
+  });
+  assert.equal(budgetedDeliveryResponse.status, 429);
+  assert.equal((await budgetedDeliveryResponse.json()).error, "delivery_verification_limit");
+  assert.equal(providerState.addressCalls, 6);
+  assert.equal(native.prepare("SELECT delivery_provider_attempts FROM checkout_flows WHERE id = ?").get(flowId).delivery_provider_attempts, 6);
+  const deliveryGrantSnapshot = native.prepare(`
+    SELECT delivery_fee_amount, subscription_delivery_price_ref, retail_location_id
+    FROM verification_grants WHERE kind = 'delivery' AND flow_id = ? AND status = 'verified'
+  `).get(flowId);
+  assert.deepEqual({ ...deliveryGrantSnapshot }, {
+    delivery_fee_amount: 500,
+    subscription_delivery_price_ref: "price_deliveryMonthly",
+    retail_location_id: "location_1"
+  });
+  native.prepare("UPDATE delivery_zones SET delivery_fee_amount = 900 WHERE id = 'zone_1'").run();
 
   const checkoutIntent = {
     mode: "one_time",
@@ -398,6 +484,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     state: providerState.ageState,
     status: "verified",
     over21: true,
+    subjectMatch: true,
+    subjectBinding: providerState.ageSubjectBinding,
     verifiedAt: now,
     expiresAt: now + 60 * 60 * 1000
   });
@@ -413,6 +501,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const verifiedFlow = await flowStatus.json();
   assert.equal(verifiedFlow.flowStatus, "active");
   assert.equal(verifiedFlow.delivery.status, "verified");
+  assert.equal(verifiedFlow.delivery.route.deliveryFeeAmount, 500);
   assert.deepEqual(verifiedFlow.delivery.normalizedAddress, delivery.normalizedAddress);
   assert.equal(verifiedFlow.age.status, "verified");
   assert.deepEqual(verifiedFlow.checkoutIntent, checkoutIntent);
@@ -544,7 +633,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(new Set(providerState.sessionBodies).size, 1);
   const providerSessionsBeforeFullRoute = providerState.sessionBodies.length;
   const fullRouteGrant = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
-    method: "POST", cookie: otherCookie, body: deliveryInput
+    method: "POST", cookie, body: deliveryInput
   });
   assert.equal(fullRouteGrant.status, 503);
   assert.equal((await fullRouteGrant.json()).error, "checkout_unavailable");
@@ -563,10 +652,6 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(ownerStorefront.products.length, 1);
   assert.equal(ownerStorefront.products[0].maxQuantity, 2);
 
-  const otherStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET", cookie: otherCookie });
-  const otherStorefront = await otherStorefrontResponse.json();
-  assert.equal(otherStorefront.commerce.available, false);
-  assert.deepEqual(otherStorefront.products, []);
   const anonymousStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
   const anonymousStorefront = await anonymousStorefrontResponse.json();
   assert.equal(anonymousStorefront.commerce.available, false);
@@ -663,7 +748,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(appliedPromotion.promotion_code, "BOGO-RARE-MINT");
   assert.equal(appliedPromotion.discount_amount, 1000);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations WHERE status = 'consumed'").get().count, 2);
-  assert.equal(native.prepare("SELECT payload_cipher FROM verification_grants WHERE kind = 'delivery'").get().payload_cipher, null);
+  assert.equal(native.prepare("SELECT payload_cipher FROM verification_grants WHERE kind = 'delivery' AND status = 'consumed'").get().payload_cipher, null);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM fulfillment_claims").get().count, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE status = 'sent'").get().count, 2);
   assert.deepEqual(
@@ -2013,9 +2098,10 @@ function providerFetch(state, now) {
       });
     }
     if (target === "https://address.example.test/verify") {
+      state.addressCalls = Number(state.addressCalls || 0) + 1;
       return Response.json({
         verified: state.addressVerified ?? true,
-        reference: "address_ref_123",
+        reference: `address_ref_${state.addressCalls}`,
         expiresAt: now + 60 * 60 * 1000,
         normalizedAddress: { line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US" }
       });
@@ -2023,6 +2109,8 @@ function providerFetch(state, now) {
     if (target === "https://age.example.test/sessions") {
       const request = JSON.parse(options.body);
       state.ageState = request.state;
+      state.ageSubjectBinding = request.subjectBinding;
+      assert.equal(request.expectedRecipientName, "Ada Lovelace");
       return Response.json({ url: "https://age.example.test/verify/session_123", reference: "age_ref_123", expiresAt: now + 20 * 60 * 1000 });
     }
     if (target === "https://email.example.test/send") {

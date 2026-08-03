@@ -248,7 +248,16 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(emails[1].nicotineWarning, "WARNING: This product contains nicotine. Nicotine is an addictive chemical.");
   assert.equal(emails[1].campaignId, "drop-2026-08-03-01");
   assert.equal(emails[1].email, "ada@example.com");
-  assert.equal(emails[1].launchUrl, `${ORIGIN}/#shop`);
+  assert.match(emails[1].launchUrl, /^https:\/\/shop\.example\.com\/#invite=[a-f0-9]{64}$/);
+  assert.equal(new URL(emails[1].launchUrl).search, "");
+  assert.ok(Number(emails[1].memberInviteExpiresAt) > Date.now());
+  const issuedInvite = native.prepare(`
+    SELECT invite_code_hmac, invite_campaign_id, invite_issued_at, invite_expires_at
+    FROM waitlist_members WHERE id = ?
+  `).get(member.id);
+  assert.match(issuedInvite.invite_code_hmac, /^[a-f0-9]{64}$/);
+  assert.equal(issuedInvite.invite_campaign_id, "drop-2026-08-03-01");
+  assert.ok(Number(issuedInvite.invite_expires_at) > Number(issuedInvite.invite_issued_at));
   assert.match(emails[1].unsubscribeUrl, /^https:\/\/shop\.example\.com\/api\/v1\/waitlist\/unsubscribe\?token=/);
 
   const duplicate = await worker.fetch(campaignRequest(), env, testContext(pendingTasks));
@@ -280,7 +289,16 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
   const unsubscribe = await worker.fetch(waitlistActionRequest(emails[1].unsubscribeUrl), env, testContext(pendingTasks));
   assert.equal(unsubscribe.status, 303);
-  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "unsubscribed");
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, invite_code_hmac, invite_campaign_id, invite_issued_at, invite_expires_at
+    FROM waitlist_members WHERE id = ?
+  `).get(member.id) }, {
+    status: "unsubscribed",
+    invite_code_hmac: null,
+    invite_campaign_id: null,
+    invite_issued_at: null,
+    invite_expires_at: null
+  });
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(queuedBeforeUnsubscribe).count, 0);
 
   const staleAfterUnsubscribe = crypto.randomUUID();
@@ -294,6 +312,60 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   await processWaitlistOutbox(env, staleAfterUnsubscribe);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(staleAfterUnsubscribe).count, 0);
   assert.equal(emails.length, 2);
+});
+
+test("an active member can authenticate a consent refresh without losing the capped place", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const emails = [];
+  const pendingTasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = emailProvider(emails);
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const joined = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  assert.equal(joined.status, 202);
+  await Promise.all(pendingTasks.splice(0));
+  const firstConfirmation = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext(pendingTasks));
+  assert.equal(firstConfirmation.status, 303);
+  const memberId = native.prepare("SELECT id FROM waitlist_members").get().id;
+  native.prepare("UPDATE site_settings SET marketing_consent_version = 'waitlist-2026-08-03' WHERE id = 1").run();
+
+  const requested = await worker.fetch(waitlistSignupRequest({ consentVersion: "waitlist-2026-08-03" }), env, testContext(pendingTasks));
+  assert.equal(requested.status, 202);
+  await Promise.all(pendingTasks.splice(0));
+  assert.equal(emails.length, 2);
+  assert.equal(emails[1].reconsent, true);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, consent_version, pending_consent_version FROM waitlist_members WHERE id = ?
+  `).get(memberId) }, {
+    status: "active",
+    consent_version: "waitlist-2026-08-02",
+    pending_consent_version: "waitlist-2026-08-03"
+  });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members WHERE status = 'active'").get().count, 1);
+
+  const confirmed = await worker.fetch(waitlistActionRequest(emails[1].confirmationUrl), env, testContext(pendingTasks));
+  assert.equal(confirmed.status, 303);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, consent_version, pending_consent_version, confirmation_token_hash
+    FROM waitlist_members WHERE id = ?
+  `).get(memberId) }, {
+    status: "active",
+    consent_version: "waitlist-2026-08-03",
+    pending_consent_version: null,
+    confirmation_token_hash: null
+  });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ? AND kind = 'reconsented'").get(memberId).count, 1);
 });
 
 test("maintenance decrypts a pending waitlist outbox item with its previous PII key version", async (context) => {
@@ -400,6 +472,7 @@ function waitlistEnv(db) {
     PII_KEY_VERSION: "2",
     PII_LOOKUP_HMAC_KEY: CURRENT_KEY,
     PII_LOOKUP_HMAC_KEY_V1: PREVIOUS_KEY,
+    CHECKOUT_HMAC_KEY: CURRENT_KEY,
     RATE_LIMIT_HMAC_KEY: CURRENT_KEY,
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
@@ -452,7 +525,7 @@ function waitlistSignupRequest(overrides = {}) {
     body: JSON.stringify({
       email: "ada@example.com",
       firstName: "Ada",
-      postalCode: "80202",
+      postalCode: "80302",
       lanes: ["mint"],
       cadence: "drops",
       ageAttested: true,

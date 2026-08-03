@@ -204,6 +204,20 @@
       "when": 1785758000000,
       "tag": "0028_subscription_precharge_capacity",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1785760000000,
+      "tag": "0029_private_member_checkout",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1785761000000,
+      "tag": "0030_bound_member_consent_and_grants",
+      "breakpoints": true
     }
   ]
 }

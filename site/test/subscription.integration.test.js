@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../worker/index.js";
-import { hmacText } from "../worker/lib.js";
+import { hmac, hmacText } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
 import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../worker/provider-readiness.js";
@@ -42,6 +42,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     DELIVERY_VERIFICATION_PROVIDER_ENDPOINT: "https://address.example.test/verify",
     DELIVERY_VERIFICATION_PROVIDER_SECRET: "address-provider-secret",
     PII_ENCRYPTION_KEY: encodedKey,
+    PII_LOOKUP_HMAC_KEY: encodedKey,
     PII_KEY_VERSION: "1",
     CHECKOUT_HMAC_KEY: encodedKey,
     RATE_LIMIT_HMAC_KEY: encodedKey,
@@ -62,6 +63,24 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     SOURCE_RETAIL_LOCATION_ID: "location_1",
     DELIVERY_EMPLOYEE_REFS: "driver-monthly-1"
   };
+  const memberInvite = await hmac("subscription-member-invite", encodedKey);
+  const marketingConsentVersion = native.prepare("SELECT marketing_consent_version FROM site_settings WHERE id = 1").get().marketing_consent_version;
+  native.prepare(`
+    INSERT INTO waitlist_members (
+      id, email_lookup_hmac, lookup_key_version, pii_aad_version, pii_key_version,
+      email_cipher, email_iv, postal_code, lanes_json, cadence,
+      invite_code_hmac, invite_campaign_id, invite_issued_at, invite_expires_at,
+      age_attested_at, consent_version, consent_at, unsubscribe_token_hash,
+      confirmed_at, status, created_at, updated_at
+    ) VALUES (
+      'member_subscription', ?, 1, 1, 1, 'cipher', 'iv', '80202', '["mint"]', 'monthly',
+      ?, 'subscription-test-campaign', ?, ?, ?, ?, ?, 'unsubscribe-subscription-member',
+      ?, 'active', ?, ?
+    )
+  `).run(
+    await hmac("ada@example.com", encodedKey), await hmac(`member-invite:${memberInvite}`, encodedKey),
+    now, now + 7 * 24 * 60 * 60 * 1000, now, marketingConsentVersion, now, now, now, now
+  );
   const providerState = {
     emails: [], invoiceReads: 0, failedInvoiceReads: 0, guardCalls: [], pauseCalls: [],
     finalizeCalls: 0, payCalls: 0, renewalInvoiceStatus: "draft", pauseShouldFail: false,
@@ -112,7 +131,10 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     termsVersion: SUBSCRIPTION_TERMS_VERSION
   });
 
-  const flowResponse = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: { turnstileToken: "turnstile-subscription-token" } });
+  const flowResponse = await callApi(worker, env, "/api/v1/checkout/flows", {
+    method: "POST",
+    body: { turnstileToken: "turnstile-subscription-token", memberInvite }
+  });
   assert.equal(flowResponse.status, 201);
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
 
@@ -152,6 +174,8 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     state: providerState.ageState,
     status: "verified",
     over21: true,
+    subjectMatch: true,
+    subjectBinding: providerState.ageSubjectBinding,
     verifiedAt: now,
     expiresAt: now + 60 * 60 * 1000
   });
@@ -1038,6 +1062,8 @@ function subscriptionProviderFetch(state, now) {
     if (target === "https://age.example.test/sessions") {
       const request = JSON.parse(options.body);
       state.ageState = request.state;
+      state.ageSubjectBinding = request.subjectBinding;
+      assert.equal(request.expectedRecipientName, "Ada Lovelace");
       return Response.json({
         url: "https://age.example.test/verify/session_monthly123",
         reference: "age_ref_subscription123",

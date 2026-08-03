@@ -198,7 +198,7 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "checkout-flow", 20, 15 * 60 * 1000);
     const input = await readJson(request);
     await verifyTurnstile(input?.turnstileToken, request, env, "checkout_flow");
-    return createCheckoutFlow(request, env);
+    return createCheckoutFlow(input, env);
   }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/delivery-grants`) {
     assertSameOrigin(request);
@@ -450,7 +450,7 @@ async function joinWaitlist(request, env, ctx) {
   const emailLookupHmac = lookupPairs.find((pair) => pair.version === piiKeyVersion).digest;
   const lookupPlaceholders = lookupPairs.map(() => "?").join(",");
   const existingLookup = await env.DB.prepare(`
-    SELECT id, email_lookup_hmac, lookup_key_version, status FROM waitlist_members
+    SELECT id, email_lookup_hmac, lookup_key_version, status, consent_version FROM waitlist_members
     WHERE email_lookup_hmac IN (${lookupPlaceholders})
     ORDER BY CASE WHEN email_lookup_hmac = ? THEN 0 ELSE 1 END LIMIT 1
   `).bind(...lookupPairs.map((pair) => pair.digest), emailLookupHmac).first();
@@ -460,10 +460,48 @@ async function joinWaitlist(request, env, ctx) {
       WHERE id = ? AND email_lookup_hmac = ?
     `).bind(emailLookupHmac, piiKeyVersion, now, existingLookup.id, existingLookup.email_lookup_hmac).run();
   }
-  // An address match does not prove that this requester controls the already
-  // confirmed mailbox. Preserve active profile, consent, and preferences until
-  // a future email-authenticated management flow exists.
-  if (existingLookup?.status === "active") return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
+  if (existingLookup?.status === "active") {
+    if (existingLookup.consent_version === settings.marketing_consent_version) {
+      return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
+    }
+    const confirmationTokenHash = await sha256(confirmationToken);
+    const updated = await env.DB.prepare(`
+      UPDATE waitlist_members
+      SET confirmation_token_hash = ?, confirmation_expires_at = ?,
+        pending_consent_version = ?, pending_consent_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'active' AND consent_version != ?
+      RETURNING id
+    `).bind(
+      confirmationTokenHash, now + 24 * 60 * 60 * 1000,
+      settings.marketing_consent_version, now, now,
+      existingLookup.id, settings.marketing_consent_version
+    ).first();
+    if (!updated) return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
+    const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
+    const confirmationUrl = `${publicOrigin}${API_PREFIX}/waitlist/confirm?token=${encodeURIComponent(confirmationToken)}`;
+    const outboxId = crypto.randomUUID();
+    const encryptedPayload = await encryptText(
+      JSON.stringify({
+        email: data.email,
+        firstName: data.firstName,
+        confirmationUrl,
+        unsubscribeUrl: null,
+        reconsent: true
+      }),
+      piiEncryptionKey,
+      `waitlist-outbox:${outboxId}`
+    );
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM waitlist_outbox WHERE member_id = ? AND status IN ('pending', 'failed')").bind(existingLookup.id),
+      env.DB.prepare(`
+        INSERT INTO waitlist_outbox (
+          id, member_id, kind, payload_cipher, payload_iv, pii_key_version, status, attempts, next_attempt_at, created_at
+        ) VALUES (?, ?, 'confirmation', ?, ?, ?, 'pending', 0, ?, ?)
+      `).bind(outboxId, existingLookup.id, encryptedPayload.cipher, encryptedPayload.iv, piiKeyVersion, now, now)
+    ]);
+    ctx.waitUntil(processWaitlistOutbox(env, outboxId));
+    return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
+  }
   const targetMemberId = existingLookup?.id || memberId;
   const [encryptedEmail, encryptedFirstName, encryptedUnsubscribeToken, confirmationTokenHash, unsubscribeTokenHash] = await Promise.all([
     encryptText(data.email, piiEncryptionKey, `waitlist-member:${targetMemberId}:email`),
@@ -595,6 +633,24 @@ async function confirmWaitlist(token, env) {
     RETURNING id, consent_version
   `).bind(now, now, tokenHash, now).first();
   if (!member) {
+    const reconsented = await env.DB.prepare(`
+      UPDATE waitlist_members
+      SET consent_version = pending_consent_version, consent_at = pending_consent_at,
+        pending_consent_version = NULL, pending_consent_at = NULL,
+        confirmation_token_hash = NULL, confirmation_expires_at = NULL,
+        invite_code_hmac = NULL, invite_campaign_id = NULL, invite_issued_at = NULL, invite_expires_at = NULL,
+        updated_at = ?
+      WHERE confirmation_token_hash = ? AND status = 'active' AND confirmation_expires_at > ?
+        AND pending_consent_version = (SELECT marketing_consent_version FROM site_settings WHERE id = 1)
+      RETURNING id, consent_version
+    `).bind(now, tokenHash, now).first();
+    if (reconsented) {
+      await env.DB.prepare("INSERT INTO waitlist_events (id, member_id, kind, consent_version, occurred_at) VALUES (?, ?, 'reconsented', ?, ?)")
+        .bind(crypto.randomUUID(), reconsented.id, reconsented.consent_version, now).run();
+      return redirectWithWaitlistStatus(env, "confirmed");
+    }
+  }
+  if (!member) {
     const validPending = await env.DB.prepare(`
       SELECT 1 AS valid FROM waitlist_members
       WHERE confirmation_token_hash = ? AND status = 'pending' AND confirmation_expires_at > ?
@@ -612,7 +668,10 @@ async function unsubscribeWaitlist(token, env) {
   const tokenHash = await sha256(token);
   const member = await env.DB.prepare(`
     UPDATE waitlist_members
-    SET status = 'unsubscribed', unsubscribed_at = ?, retention_delete_at = ?, updated_at = ?
+    SET status = 'unsubscribed', unsubscribed_at = ?, retention_delete_at = ?, updated_at = ?,
+      invite_code_hmac = NULL, invite_campaign_id = NULL, invite_issued_at = NULL, invite_expires_at = NULL,
+      pending_consent_version = NULL, pending_consent_at = NULL,
+      confirmation_token_hash = NULL, confirmation_expires_at = NULL
     WHERE unsubscribe_token_hash = ? AND status IN ('pending', 'active')
     RETURNING id, consent_version
   `).bind(now, now + 30 * 24 * 60 * 60 * 1000, now, tokenHash).first();
@@ -744,6 +803,17 @@ async function runMaintenance(env, ctx) {
         `).bind(now, now),
       env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'pending' AND confirmation_expires_at <= ?").bind(now),
       env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'unsubscribed' AND retention_delete_at <= ?").bind(now),
+      env.DB.prepare(`
+        UPDATE waitlist_members
+        SET invite_code_hmac = NULL, invite_campaign_id = NULL, invite_issued_at = NULL, invite_expires_at = NULL, updated_at = ?
+        WHERE invite_expires_at IS NOT NULL AND invite_expires_at <= ?
+      `).bind(now, now),
+      env.DB.prepare(`
+        UPDATE waitlist_members
+        SET pending_consent_version = NULL, pending_consent_at = NULL,
+          confirmation_token_hash = NULL, confirmation_expires_at = NULL, updated_at = ?
+        WHERE status = 'active' AND confirmation_expires_at IS NOT NULL AND confirmation_expires_at <= ?
+      `).bind(now, now),
       env.DB.prepare("DELETE FROM waitlist_outbox WHERE status IN ('sent', 'failed') AND created_at <= ?").bind(now - 30 * 24 * 60 * 60 * 1000),
       env.DB.prepare("UPDATE waitlist_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
       env.DB.prepare("UPDATE commerce_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),

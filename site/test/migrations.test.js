@@ -38,7 +38,7 @@ test("the hosted Drizzle journal covers every checked-in migration in order", ()
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 29);
+  assert.equal(migrations.length, 31);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 41);
@@ -49,6 +49,9 @@ test("all D1 migrations apply cleanly with integrity and foreign keys intact", (
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_order_status_token_hash' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_payment_events_due'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_subscriptions_manage_token_expiry'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_invite_code_hmac'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_member_payable'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_member_active'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'inventory_lot_receipts'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_slot_transitions'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'provider_probe_results'").get()?.ok, 1);
@@ -147,13 +150,16 @@ test("provider recovery migration quarantines every unresolved legacy creating c
       provider_customer_ref = 'cus_legacyKnown123'
     WHERE id = 'checkout_legacy_known_session'
   `);
-  assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), [
+  assert.deepEqual(applyD1Migrations(database, {
+    after: "0017_delivery_audit_attribution.sql",
+    through: "0029_private_member_checkout.sql"
+  }), [
     "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql",
     "0020_waitlist_club_hard_cap.sql", "0021_payment_recovery_and_order_access.sql",
     "0022_subscription_manage_token_lifecycle.sql", "0023_delivery_route_capacity.sql",
     "0024_inventory_custody_ledger.sql", "0025_inventory_receipts_and_route_lifecycle.sql",
     "0026_provider_runtime_probe.sql", "0027_emergency_commerce_pause.sql",
-    "0028_subscription_precharge_capacity.sql"
+    "0028_subscription_precharge_capacity.sql", "0029_private_member_checkout.sql"
   ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
@@ -279,7 +285,8 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0021_payment_recovery_and_order_access.sql", "0022_subscription_manage_token_lifecycle.sql",
     "0023_delivery_route_capacity.sql", "0024_inventory_custody_ledger.sql",
     "0025_inventory_receipts_and_route_lifecycle.sql", "0026_provider_runtime_probe.sql",
-    "0027_emergency_commerce_pause.sql", "0028_subscription_precharge_capacity.sql"
+    "0027_emergency_commerce_pause.sql", "0028_subscription_precharge_capacity.sql",
+    "0029_private_member_checkout.sql", "0030_bound_member_consent_and_grants.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at
@@ -550,7 +557,8 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
     INSERT INTO compliance_controls VALUES ('tax_configuration', 1, 'CO', 'evidence_tax', 1, 9999999999999, 1, 1);
     INSERT INTO compliance_controls VALUES ('age_verification', 1, 'CO', 'evidence_age', 1, 9999999999999, 1, 1);
     INSERT INTO compliance_controls VALUES ('service_zone', 1, 'CO', 'evidence_zone', 1, 9999999999999, 1, 1);
-    INSERT INTO checkout_flows VALUES ('11111111-1111-4111-8111-111111111111', 'cookie_hash_1', 'active', 1, 1, 9999999999999);
+    INSERT INTO checkout_flows (id, member_id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
+    VALUES ('11111111-1111-4111-8111-111111111111', NULL, 'cookie_hash_1', 'active', 1, 1, 9999999999999);
     INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, verified_at, expires_at)
       VALUES ('age_1', '11111111-1111-4111-8111-111111111111', 'age', 'age-provider', 'age_ref_1', 'verified', 1, 9999999999999);
     INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, zone_id, verified_at, expires_at)
@@ -774,6 +782,28 @@ test("attended route slots enforce capacity, driver separation, and immutable ho
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM delivery_route_reservations WHERE status = 'held'").get().count, 0);
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  database.close();
+});
+
+test("member-binding migration refuses unresolved anonymous payable checkout", () => {
+  const { native: database } = createMigratedD1({ through: "0029_private_member_checkout.sql" });
+  seedCheckoutInvariantBase(database);
+  seedCheckoutFlow(database, "anonymous_payable");
+  insertCheckoutAttempt(database, {
+    id: "checkout_anonymous_payable",
+    suffix: "anonymous_payable",
+    mode: "one_time",
+    subtotalAmount: 1000,
+    discountAmount: 0,
+    deliveryAmount: 500,
+    taxAmount: 0,
+    totalAmount: 1500
+  });
+  assert.throws(
+    () => applyD1Migrations(database, { after: "0029_private_member_checkout.sql" }),
+    /CHECK constraint failed|_0030_anonymous_payable_guard/
+  );
+  assert.equal(database.prepare("SELECT status FROM checkout_attempts WHERE id = 'checkout_anonymous_payable'").get().status, "creating");
   database.close();
 });
 

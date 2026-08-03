@@ -392,6 +392,24 @@
   }
 
   .planned-collection__notice strong { color: var(--cream); }
+  .planned-collection__disclosure {
+    max-width: 70ch;
+    margin: 0 0 28px;
+    color: rgb(241 238 229 / 68%);
+    font-size: 0.75rem;
+    line-height: 1.65;
+  }
+  .planned-collection__disclosure summary {
+    min-height: 44px;
+    color: var(--cream);
+    cursor: pointer;
+    font: 700 0.67rem/1.4 var(--mono);
+    letter-spacing: 0.04em;
+    text-decoration: underline;
+    text-underline-offset: 5px;
+  }
+  .planned-collection__disclosure p { margin: 8px 0 0; }
+  .planned-collection__disclosure strong { color: var(--cream); }
   .planned-collection__subhead { margin: clamp(70px, 9vw, 118px) 0 30px; padding-bottom: 28px; border-bottom: 1px solid rgb(241 238 229 / 14%); }
   .planned-collection__subhead h3 { margin: 0; font: 400 clamp(2rem, 4vw, 4.2rem)/0.94 var(--display); letter-spacing: -0.04em; }
   .planned-collection__subhead > p { max-width: 58ch; margin: 0; color: rgb(241 238 229 / 58%); font-size: 0.78rem; line-height: 1.7; }
@@ -407,7 +425,20 @@
   }
 
   .planned-collection__grid > li { min-width: 0; background: #0b1a16; }
-  .planned-card { display: grid; grid-template-columns: minmax(130px, 0.82fr) minmax(0, 1.18fr); min-height: 286px; height: 100%; }
+  .planned-card { position: relative; display: grid; grid-template-columns: minmax(130px, 0.82fr) minmax(0, 1.18fr); min-height: 286px; height: 100%; }
+  .planned-card::before {
+    content: "Research only · not stocked";
+    position: absolute;
+    z-index: 2;
+    top: 12px;
+    left: 12px;
+    padding: 7px 9px;
+    color: var(--ink);
+    background: var(--chartreuse);
+    font: 800 0.48rem/1.2 var(--mono);
+    letter-spacing: 0.045em;
+    text-transform: uppercase;
+  }
 
   .planned-card__visual {
     position: relative;

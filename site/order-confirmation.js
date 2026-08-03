@@ -271,7 +271,7 @@ function renderReceipt(status) {
   const disputed = state === "disputed";
   const heading = estimate ? "Checkout estimate — not a receipt" : disputed ? "Recorded charge — payment disputed" : "Server-confirmed receipt";
   const rows = [
-    ...(status.mode === "subscription" ? [{ label: "Plan", value: "Every 30 days" }] : []),
+    ...(status.mode === "subscription" ? [{ label: "Plan", value: "Once per calendar month" }] : []),
     ...items.map((item) => ({
       label: `${escapeHtml(item.display_name)} &times; ${Number(item.quantity)}`,
       value: formatMoney(Number(item.unit_amount) * Number(item.quantity), totals.currency),

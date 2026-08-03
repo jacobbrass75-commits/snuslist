@@ -21,7 +21,7 @@ test("waitlist validation normalizes minimal customer data", () => {
   const result = validateWaitlist({
     email: "  FRIEND@Example.com ",
     firstName: " Sam ",
-    postalCode: "80202",
+    postalCode: "80302",
     lanes: ["mint", "mint", "citrus"],
     cadence: "drops",
     ageAttested: true,
@@ -33,7 +33,7 @@ test("waitlist validation normalizes minimal customer data", () => {
   assert.deepEqual(result.lanes, ["mint", "citrus"]);
 });
 
-test("waitlist rejects non-Colorado-looking ZIPs and stale consent", () => {
+test("waitlist rejects non-Boulder-area ZIPs and stale consent", () => {
   assert.throws(() => validateWaitlist({
     email: "friend@example.com",
     postalCode: "10001",
@@ -42,10 +42,10 @@ test("waitlist rejects non-Colorado-looking ZIPs and stale consent", () => {
     ageAttested: true,
     marketingConsent: true,
     consentVersion
-  }, consentVersion), /Colorado ZIP/);
+  }, consentVersion), /Boulder-area ZIP/);
   assert.throws(() => validateWaitlist({
     email: "friend@example.com",
-    postalCode: "80202",
+    postalCode: "80302",
     lanes: [],
     cadence: "drops",
     ageAttested: true,

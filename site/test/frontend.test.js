@@ -14,9 +14,10 @@ const index = readFileSync(resolve(root, "index.html"), "utf8");
 test("storefront metadata has durable absolute sharing references and app identity", () => {
   assert.match(index, /<link rel="canonical" href="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/" \/>/);
   assert.match(index, /<meta property="og:url" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/" \/>/);
-  assert.match(index, /<meta property="og:image" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/og\.jpg" \/>/);
-  assert.match(index, /<meta property="og:image:width" content="1200" \/>/);
-  assert.match(index, /<meta property="og:image:height" content="628" \/>/);
+  assert.match(index, /<meta property="og:image" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/og-v2\.png" \/>/);
+  assert.match(index, /<meta property="og:image:type" content="image\/png" \/>/);
+  assert.match(index, /<meta property="og:image:width" content="1731" \/>/);
+  assert.match(index, /<meta property="og:image:height" content="909" \/>/);
   assert.match(index, /<meta name="twitter:image:alt"/);
   assert.match(index, /<link rel="icon" type="image\/png" sizes="32x32" href="\.\/favicon-32\.png" \/>/);
   assert.match(index, /<link rel="manifest" href="\.\/site\.webmanifest" \/>/);
@@ -26,7 +27,7 @@ test("storefront metadata has durable absolute sharing references and app identi
   assert.equal(manifest.theme_color, "#0b1714");
   assert.equal(manifest.icons[0].src, "/icon-192.png");
   assert.equal(manifest.icons[1].src, "/icon-512.png");
-  for (const asset of ["favicon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "og.jpg"]) {
+  for (const asset of ["favicon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "og-v2.png"]) {
     assert.ok(existsSync(resolve(root, "public", asset)), `missing optimized identity asset ${asset}`);
   }
   assert.equal(readFileSync(resolve(root, "public", "robots.txt"), "utf8"), "User-agent: *\nDisallow: /\n");
@@ -40,14 +41,14 @@ test("customer-facing identity, Boulder map, and 100-person cap are explicit", (
   assert.match(index, /The Snus List stops at 100 people/);
   assert.doesNotMatch([index, app, story, worker].join("\n"), /\bSnooze (?:Supply|List)\b/i);
   assert.match(index, /100 places total—never more/);
+  assert.match(index, /Boulder-area ZIP/);
   assert.match(app, /Boulder, not statewide\./);
-  assert.match(story, /BOULDER<small>ACTIVE DELIVERY AREA<\/small>/);
+  assert.match(story, /BOULDER<small>PLANNED SERVICE AREA<\/small>/);
   assert.match(story, /ELDORA<small>LANDMARK ONLY<\/small>/);
   assert.match(story, /VAIL<small>LANDMARK ONLY<\/small>/);
   assert.match(story, /Colorado landmark · no delivery/);
   assert.doesNotMatch(story, />DEN<|>FOCO<|>GOLDEN</);
   assert.match(story, /container\.querySelector\("\.sw-static-fallback"\)\?\.remove\(\)/);
-  assert.match(story, /fetchpriority="high"/);
   assert.match(readFileSync(resolve(root, "styles.css"), "utf8"), /\.product-card:hover \.product-card__image \{ transform: rotate\(-7deg\); \}/);
   assert.match(worker, /const CLUB_CAPACITY = 100/);
   assert.match(worker, /full: waitlist\.full/);
@@ -105,6 +106,12 @@ test("customer callbacks persist visibly and subscription credentials are fragme
   assert.match(subscription, /fragment\.get\("token"\)/);
   assert.doesNotMatch(subscription, /fragment\.get\("token"\) \|\| query\.get\("token"\)/);
   assert.match(subscription, /if \(queryCredential\)[\s\S]*sessionStorage\.removeItem\(storageKey\)[\s\S]*return "";/);
+  assert.match(app, /hash\.startsWith\("#invite="\)/);
+  assert.match(app, /sessionStore\.setItem\("snus-member-invite", invite\)/);
+  assert.match(app, /memberInvite: state\.memberInvite/);
+  assert.doesNotMatch(app, /searchParams\.get\("invite"\)/);
+  assert.match(app, /function hasMemberCheckoutAccess\(\)[\s\S]*state\.memberInvite \|\| state\.checkout\.flowReady/);
+  assert.match(app, /if \(!state\.memberInvite && state\.commerceAvailable\)[\s\S]*hydrateExistingFlow\(\)/);
 });
 
 test("customer support has an API-independent public configuration fallback", () => {
@@ -310,6 +317,46 @@ test("story exits before the shop and closed list actions remain explainable", (
   assert.match(app, /Availability updates are currently closed in this private preview\./);
 });
 
+test("story art is rights-safe, generic, and does not promote research product photography", () => {
+  const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
+  assert.doesNotMatch(story, /PRODUCT_TINS|product-reference\//);
+  assert.doesNotMatch(story, /Sweden-picked|STHLM|SEP 03|SKIP · PAUSE|NORDIC/);
+  assert.match(story, /SUPPLY \/ \$\{number\}/);
+  assert.match(story, /MINT STUDY/);
+  assert.match(story, /PLANNED SERVICE AREA/);
+});
+
+test("checkout requires a private member capability and never restores a stale verified address over edits", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const commerce = readFileSync(resolve(root, "worker", "commerce.js"), "utf8");
+  assert.match(app, /Member invite required/);
+  assert.match(app, /Member drop link required/);
+  assert.match(app, /Drop preview · current member invite required/);
+  assert.match(app, /event\.target\.matches\('\[name="recipientName"\][^']+\[name="postalCode"\]'\)/);
+  assert.match(app, /deliveryInputDirty = true/);
+  assert.match(app, /const preserveDeliveryDraft = state\.checkout\.deliveryInputDirty/);
+  assert.match(app, /deliveryVerified = preserveDeliveryDraft \? false/);
+  assert.match(app, /deliveryInputDirty = false/);
+  assert.match(commerce, /member_invite_required/);
+  assert.match(commerce, /member_email_mismatch/);
+  assert.match(commerce, /uq_checkout_member_payable/);
+  assert.match(commerce, /uq_checkout_member_active/);
+  assert.match(commerce, /member_id = \? AND status IN \('creating', 'created'\)/);
+  assert.match(commerce, /subjectMatch === true/);
+  assert.match(commerce, /age\.delivery_grant_id !== delivery\.id/);
+  assert.doesNotMatch(commerce, /SELECT grant\.\*, zone\.delivery_fee_amount/);
+});
+
+test("monthly authorization follows calendar-month language and exact route pricing", () => {
+  const surfaces = ["app.js", "index.html", "terms.html", "subscription.html", "subscription.js", "order-confirmation.js"]
+    .map((file) => readFileSync(resolve(root, file), "utf8"))
+    .join("\n");
+  assert.doesNotMatch(surfaces, /every 30 days/i);
+  assert.match(surfaces, /once per calendar month/i);
+  assert.match(index, /exact recurring delivery fee shown above/);
+  assert.match(readFileSync(resolve(root, "app.js"), "utf8"), /recurringConsent\.disabled = state\.checkout\.busy \|\| !state\.checkout\.deliveryVerified/);
+});
+
 test("required nicotine warning and policy approval gate are present", () => {
   const controls = readFileSync(resolve(root, "worker", "lib.js"), "utf8");
   assert.match(index, /WARNING: This product contains nicotine\. Nicotine is an addictive chemical\./);
@@ -395,10 +442,10 @@ test("every displayed pouch uses an exact cited product package image", () => {
     assert.ok(worker.includes(product.distributorSku), `missing server SKU mapping for ${product.displayName}`);
     assert.ok(worker.includes(`"${product.displayName}"`), `missing server identity mapping for ${product.displayName}`);
   }
-  for (const [, name] of story.matchAll(/"\.\/product-reference\/([a-z0-9-]+\.webp)"/g)) {
-    assert.ok(existsSync(resolve(root, "public", "product-reference", name)), `story references missing product photo ${name}`);
-  }
+  assert.doesNotMatch(story, /product-reference\//);
   assert.equal(new Set([...index.matchAll(/href="https:\/\/snusme\.io\/(?:ca\/)?[^"#]+\.html"/g)].map((match) => match[0])).size, 15);
+  assert.equal((index.match(/View source on SnusMe/g) || []).length, 15);
+  assert.match(readFileSync(resolve(root, "styles.css"), "utf8"), /Research only · not stocked/);
   assert.doesNotMatch(`${index}\n${story}`, /BIRCH MINT|JUNIPER|DARK ROAST|NORTH STAR|HOUSE PICK/);
   assert.match(worker, /packageImageForCatalogRow/);
   assert.match(worker, /display_name[^}]+reference\[0\]/s);

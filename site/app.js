@@ -2,6 +2,7 @@ import { formatRouteWindow } from "./checkout-route-window.js";
 
 const config = window.SNUS_CONFIG || { apiBase: "/api/v1" };
 const sessionStore = createSessionStore();
+const memberInvite = captureMemberInvite();
 
 const story = {
   brand: { name: "Snus Supply", href: "#world" },
@@ -18,8 +19,8 @@ const story = {
       scroll: 1.35,
       linger: 0.2,
       eyebrow: "A Colorado availability list",
-      title: "Sweden-picked. Colorado-dropped.",
-      body: "A private, adults-only service built around verified products and scheduled, attended delivery to approved Boulder addresses.",
+      title: "Rare finds. Boulder-delivered.",
+      body: "A founding, adults-only service built around verified products and scheduled, attended delivery to approved Boulder addresses.",
       tags: ["Adults 21+", "Boulder delivery", "Attended handoff"],
       cta: {
         primary: { label: "Join The Snus List", href: "#list", action: "open-list" },
@@ -32,10 +33,10 @@ const story = {
       navLabel: "The List",
       accent: "#8da9a2",
       art: { type: "vault" },
-      eyebrow: "Low-key by design",
-      title: "100 people. That’s the whole club.",
-      body: "The Snus List is capped at 100 total places, including confirmation requests. Join for verified drop and Boulder service-area updates—never to reserve a product.",
-      tags: ["100 people maximum", "No purchase required", "Unsubscribe anytime"],
+      eyebrow: "A founding Boulder pilot",
+      title: "100 locals. That’s the whole club.",
+      body: "The hard cap keeps drop communication, support, and attended Boulder delivery manageable. Confirmed members receive private purchase access when a verified route opens.",
+      tags: ["100 members maximum", "Member purchase access", "Unsubscribe anytime"],
       cta: { primary: { label: "Join the list", href: "#list", action: "open-list" } }
     },
     {
@@ -58,7 +59,7 @@ const story = {
       art: { type: "route" },
       eyebrow: "Boulder delivery only",
       title: "Boulder, not statewide.",
-      body: "We currently deliver only to approved addresses around Boulder and CU Boulder. Eldora and Vail are shown as Colorado landmarks, not service areas. No shipping or unattended drop-offs.",
+      body: "When verified routes open, delivery is limited to approved addresses around Boulder and CU Boulder. Eldora and Vail are Colorado landmarks, not service areas. No shipping or unattended drop-offs.",
       tags: ["Boulder addresses only", "Eldora + Vail landmarks", "ID at handoff"],
       cta: { primary: { label: "Check Boulder eligibility", href: "#shop" } }
     },
@@ -92,6 +93,7 @@ const state = {
   waitlistCapacity: 100,
   waitlistRemaining: null,
   consentVersion: "waitlist-2026-08-02",
+  memberInvite,
   storefrontLoaded: false,
   storefrontLoading: false,
   privacyPolicyVersion: null,
@@ -106,6 +108,7 @@ const state = {
     busy: false,
     flowReady: false,
     deliveryVerified: false,
+    deliveryInputDirty: false,
     addressConfirmed: false,
     normalizedAddress: null,
     ageVerified: false,
@@ -198,6 +201,9 @@ async function loadStorefront() {
     if (payload.waitlist?.turnstileSiteKey || payload.commerce?.turnstileSiteKey) {
       setupTurnstile(payload.waitlist?.turnstileSiteKey || payload.commerce?.turnstileSiteKey);
     }
+    if (!state.memberInvite && state.commerceAvailable) {
+      try { await hydrateExistingFlow(); } catch { /* Catalog remains viewable while flow recovery is unavailable. */ }
+    }
     state.storefrontLoaded = true;
     renderCatalog(payload.commerce?.message);
   } catch (error) {
@@ -227,7 +233,7 @@ function renderSiteStatus() {
     ? "Availability is temporarily unavailable; no live order can start."
     : state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
   document.getElementById("monthly-faq-copy").textContent = state.subscriptions.available
-    ? `Yes, for products showing a monthly price. Renewal is every ${state.subscriptions.cadenceDays} days, requires separate consent, and can be managed from the secure link sent after purchase.`
+    ? "Yes, for products showing a monthly price. Billing recurs once per calendar month, requires separate consent after the exact route fee is shown, and can be managed from the secure link sent after purchase."
     : "Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.";
   document.querySelectorAll("[data-open-list]").forEach((button) => {
     if (!(button instanceof HTMLButtonElement)) return;
@@ -271,9 +277,11 @@ function renderCatalog(message = "", options = {}) {
   const status = document.getElementById("catalog-status");
   const hasVerifiedProducts = state.products.length > 0;
   status.textContent = state.commerceAvailable
-    ? hasVerifiedProducts ? "Checkout available" : "No verified stock"
+    ? hasVerifiedProducts
+      ? hasMemberCheckoutAccess() ? "Member checkout open" : "Drop preview · current member invite required"
+      : "No verified stock"
     : "Checkout is off";
-  status.classList.toggle("is-live", state.commerceAvailable && hasVerifiedProducts);
+  status.classList.toggle("is-live", state.commerceAvailable && hasVerifiedProducts && hasMemberCheckoutAccess());
 
   if (!state.products.length) {
     catalog.innerHTML = `
@@ -297,11 +305,11 @@ function renderCatalog(message = "", options = {}) {
         <small>${escapeHtml(product.countryOfManufacture)} | ${escapeHtml(product.format)}</small>
         <h3>${escapeHtml(product.displayName)}</h3>
         <p>${escapeHtml(product.strengthLabel)} | ${escapeHtml(product.pouchCountLabel)} | ${escapeHtml(product.flavor)}</p>
-        ${product.subscription ? `<p class="product-card__monthly">Monthly: ${formatMoney(product.subscription.unitAmount, product.subscription.currency)} every ${Number(product.subscription.cadenceDays)} days</p>` : ""}
+        ${product.subscription ? `<p class="product-card__monthly">Monthly: ${formatMoney(product.subscription.unitAmount, product.subscription.currency)} per calendar month</p>` : ""}
         ${product.offer ? `<div class="product-card__offer"><strong>BOGO</strong><span>${escapeHtml(product.offer.label)} &middot; add exactly ${Number(product.offer.requiredQuantity)}</span></div>` : ""}
         <div class="product-card__foot">
           <span class="product-card__price">${formatMoney(product.unitAmount, product.currency)} <small>per can</small></span>
-          <button class="product-card__add" type="button" data-add-product="${escapeAttribute(product.sku)}" data-max-quantity="${Number(product.maxQuantity || 0)}" ${state.commerceAvailable ? "" : "disabled"}>Add to cart</button>
+          <button class="product-card__add" type="button" data-add-product="${escapeAttribute(product.sku)}" data-max-quantity="${Number(product.maxQuantity || 0)}" ${state.commerceAvailable && hasMemberCheckoutAccess() ? "" : "disabled"}>${hasMemberCheckoutAccess() ? "Add to cart" : "Member drop link required"}</button>
         </div>
       </div>
     </article>
@@ -384,7 +392,7 @@ function setupWaitlist() {
     }
 
     if (!form.checkValidity()) {
-      error.textContent = "Enter a valid email and five-digit Colorado ZIP, then confirm age and email consent.";
+      error.textContent = "Enter a valid email and five-digit Boulder-area ZIP beginning with 803, then confirm age and email consent.";
       form.reportValidity();
       return;
     }
@@ -636,12 +644,20 @@ function setupCart() {
     event.preventDefault();
     handleCheckout();
   });
-  checkoutForm.addEventListener("input", () => {
-    if (state.checkout.deliveryVerified) {
+  checkoutForm.addEventListener("input", (event) => {
+    if (!event.target.matches('[name="recipientName"], [name="email"], [name="phone"], [name="line1"], [name="line2"], [name="city"], [name="postalCode"]')) return;
+    state.checkout.deliveryInputDirty = true;
+    if (state.purchase.mode === "subscription" && state.purchase.recurringConsent) {
+      state.purchase.recurringConsent = false;
+      sessionStore.removeItem("snus-purchase-choice");
+      sessionStore.removeItem("snus-checkout-key");
+    }
+    if (state.checkout.deliveryVerified || state.checkout.normalizedAddress || state.checkout.route) {
       state.checkout.deliveryVerified = false;
       state.checkout.addressConfirmed = false;
       state.checkout.normalizedAddress = null;
       state.checkout.route = null;
+      document.getElementById("checkout-note").textContent = "Delivery details changed. Verify the address and review the route price again before payment.";
       renderCart();
     }
   });
@@ -659,7 +675,7 @@ function setupCart() {
       state.purchase.termsVersion = state.subscriptions.termsVersion;
       state.purchase.recurringConsent = false;
       recurringConsent.checked = false;
-      document.getElementById("checkout-note").textContent = "Review and accept the monthly renewal authorization to continue.";
+      document.getElementById("checkout-note").textContent = "Verify the delivery address to see the exact monthly route fee, then review the recurring authorization.";
     } else {
       clearPurchaseChoice();
       document.getElementById("checkout-note").textContent = "Delivery and tax are confirmed after address verification.";
@@ -667,12 +683,18 @@ function setupCart() {
     renderCart();
   });
   recurringConsent.addEventListener("change", () => {
+    if (recurringConsent.checked && (!state.checkout.deliveryVerified || !state.checkout.route)) {
+      recurringConsent.checked = false;
+      document.getElementById("checkout-note").textContent = "Verify the delivery address before authorizing monthly charges.";
+      renderCart();
+      return;
+    }
     state.purchase.recurringConsent = state.purchase.mode === "subscription" && recurringConsent.checked;
     sessionStore.removeItem("snus-checkout-key");
     if (state.purchase.recurringConsent) persistPurchaseChoiceForReturn();
     else sessionStore.removeItem("snus-purchase-choice");
     document.getElementById("checkout-note").textContent = state.purchase.recurringConsent
-      ? "Monthly renewal authorized. Verify the delivery address to continue."
+      ? "Monthly renewal authorized with the verified route fee shown above. Continue when ready."
       : "Review and accept the monthly renewal authorization to continue.";
     renderCart();
   });
@@ -726,7 +748,7 @@ function renderCart() {
       </div>`;
     }
     const price = monthlyMode ? product.subscription : product;
-    const cadence = monthlyMode ? ` every ${Number(product.subscription.cadenceDays)} days` : "";
+    const cadence = monthlyMode ? " per calendar month" : "";
     return `<div class="route-line-item">
       <strong>${escapeHtml(product.displayName)}</strong>
       <span>${formatMoney(price.unitAmount, price.currency)} &times; ${quantity} = ${formatMoney(Number(price.unitAmount) * quantity, price.currency)}${cadence}</span>
@@ -761,26 +783,31 @@ function renderCart() {
   monthlyInput.checked = monthlyMode;
   monthlyInput.disabled = state.checkout.busy;
   monthlyPrice.textContent = subscriptionDetails.eligible
-    ? `${formatMoney(subscriptionDetails.subtotal, subscriptionDetails.currency)} for these items every ${subscriptionDetails.cadenceDays} days, plus delivery and tax`
+    ? `${formatMoney(subscriptionDetails.subtotal, subscriptionDetails.currency)} item subtotal per calendar month; the exact recurring delivery fee appears after address verification`
     : "Monthly pricing is not available for this cart.";
   recurringPanel.hidden = !monthlyMode;
   recurringConsent.checked = monthlyMode && state.purchase.recurringConsent;
-  recurringConsent.disabled = state.checkout.busy;
+  recurringConsent.disabled = state.checkout.busy || !state.checkout.deliveryVerified || !state.checkout.route;
   recurringConsent.required = monthlyMode;
   document.getElementById("recurring-summary").textContent = monthlyMode
-    ? `These items renew for ${formatMoney(subscriptionDetails.subtotal, subscriptionDetails.currency)} every ${subscriptionDetails.cadenceDays} days. The route delivery fee and applicable tax are added to each renewal. Cancel before the next charge from your secure management link.`
+    ? state.checkout.deliveryVerified && state.checkout.route
+      ? `Monthly item subtotal: ${formatMoney(subscriptionDetails.subtotal, subscriptionDetails.currency)}. Monthly delivery fee: ${formatMoney(state.checkout.route.deliveryFeeAmount, state.checkout.route.currency)}. Applicable tax is calculated before each charge. Manage or cancel before the next charge from your secure link.`
+      : "Verify the delivery address first. The exact monthly delivery fee will appear here before you authorize recurring charges."
     : "";
 
   const checkoutPanel = document.getElementById("checkout-panel");
   checkoutPanel.hidden = count === 0 || !state.commerceAvailable;
-  if (!checkoutPanel.hidden && state.checkout.turnstileRequired && !state.checkout.flowReady) {
+  if (!checkoutPanel.hidden && hasMemberCheckoutAccess() && state.checkout.turnstileRequired && !state.checkout.flowReady) {
     renderCheckoutTurnstile();
   }
   const checkoutButton = document.getElementById("checkout-button");
-  checkoutButton.disabled = count === 0 || !state.commerceAvailable || state.checkout.busy ||
-    (monthlyMode && !state.purchase.recurringConsent) ||
+  checkoutButton.disabled = count === 0 || !state.commerceAvailable || !hasMemberCheckoutAccess() || state.checkout.busy ||
+    (monthlyMode && state.checkout.deliveryVerified && !state.purchase.recurringConsent) ||
     (state.checkout.turnstileRequired && !state.checkout.flowReady && !state.checkout.turnstileToken);
   checkoutButton.textContent = checkoutButtonLabel();
+  if (!hasMemberCheckoutAccess() && !state.checkout.busy) {
+    document.getElementById("checkout-note").textContent = "Private checkout opens from a current Snus List drop invite.";
+  }
   const checkoutForm = document.getElementById("checkout-details-form");
   checkoutForm.setAttribute("aria-busy", String(state.checkout.busy));
   checkoutForm.inert = state.checkout.busy;
@@ -815,9 +842,9 @@ function syncCatalogControls() {
     const quantity = state.cart.get(product.sku) || 0;
     const maximum = Number(product.maxQuantity || 12);
     const atMaximum = quantity >= maximum;
-    button.disabled = !state.commerceAvailable || atMaximum;
-    button.textContent = atMaximum ? `Maximum ${maximum}` : quantity > 0 ? `Add another · ${quantity} in cart` : "Add to cart";
-    button.title = atMaximum ? `Maximum ${maximum} cans available for this product.` : "";
+    button.disabled = !state.commerceAvailable || !hasMemberCheckoutAccess() || atMaximum;
+    button.textContent = !hasMemberCheckoutAccess() ? "Member drop link required" : atMaximum ? `Maximum ${maximum}` : quantity > 0 ? `Add another · ${quantity} in cart` : "Add to cart";
+    button.title = !hasMemberCheckoutAccess() ? "Private purchasing opens from a current Snus List drop email." : atMaximum ? `Maximum ${maximum} cans available for this product.` : "";
   });
 }
 
@@ -825,7 +852,11 @@ async function handleCheckout() {
   const note = document.getElementById("checkout-note");
   const items = [...state.cart.entries()].map(([sku, quantity]) => ({ sku, quantity }));
   if (!items.length || !state.commerceAvailable || state.checkout.busy) return;
-  if (state.purchase.mode === "subscription" && !state.purchase.recurringConsent) {
+  if (!hasMemberCheckoutAccess()) {
+    note.textContent = "Private member checkout opens from a current Snus List drop invite.";
+    return;
+  }
+  if (state.purchase.mode === "subscription" && state.checkout.deliveryVerified && !state.purchase.recurringConsent) {
     note.textContent = "Review and accept the monthly renewal authorization to continue.";
     document.getElementById("recurring-consent").focus();
     return;
@@ -861,7 +892,10 @@ async function handleCheckout() {
       }
       const flow = await apiFetch("/checkout/flows", {
         method: "POST",
-        body: JSON.stringify({ turnstileToken: state.checkout.turnstileToken || null })
+        body: JSON.stringify({
+          turnstileToken: state.checkout.turnstileToken || null,
+          memberInvite: state.memberInvite
+        })
       });
       attemptedFlowCreation = true;
       state.checkout.flowReady = true;
@@ -886,6 +920,7 @@ async function handleCheckout() {
         throw userError("Delivery details changed during verification. Review them and verify the address again.");
       }
       state.checkout.deliveryVerified = grant.verified === true;
+      state.checkout.deliveryInputDirty = false;
       state.checkout.addressConfirmed = false;
       state.checkout.normalizedAddress = grant.normalizedAddress || null;
       state.checkout.route = grant.route || null;
@@ -950,12 +985,14 @@ function checkoutDeliveryPayload(form) {
 async function hydrateExistingFlow() {
   try {
     const status = await apiFetch("/checkout/status", { method: "GET" });
+    const preserveDeliveryDraft = state.checkout.deliveryInputDirty;
     state.checkout.flowReady = true;
-    state.checkout.deliveryVerified = status.delivery?.status === "verified";
-    state.checkout.normalizedAddress = status.delivery?.normalizedAddress || state.checkout.normalizedAddress;
+    state.checkout.deliveryVerified = preserveDeliveryDraft ? false : status.delivery?.status === "verified";
+    state.checkout.addressConfirmed = preserveDeliveryDraft ? false : state.checkout.addressConfirmed;
+    state.checkout.normalizedAddress = preserveDeliveryDraft ? null : status.delivery?.normalizedAddress || state.checkout.normalizedAddress;
     state.checkout.ageVerified = status.age?.status === "verified";
     state.checkout.ageStatus = status.age?.status || null;
-    state.checkout.route = status.delivery?.route || state.checkout.route;
+    state.checkout.route = preserveDeliveryDraft ? null : status.delivery?.route || state.checkout.route;
     state.checkout.paymentState = status.payment?.state || "not_started";
     restoreCheckoutIntent(status.checkoutIntent);
     return status;
@@ -1156,17 +1193,22 @@ function renderCheckoutProgress() {
 
 function checkoutButtonLabel() {
   if (!state.commerceAvailable) return "Checkout unavailable";
+  if (!hasMemberCheckoutAccess()) return "Member invite required";
   if (state.checkout.busy) return "Checking securely...";
   if (state.checkout.paymentState === "reconciling") return "Check payment status";
   if (state.checkout.returnState === "cancelled" && state.checkout.paymentState === "resumable") return "Return to secure payment";
   if (["failed", "unknown"].includes(state.checkout.returnState)) return "Review payment status";
   if (state.checkout.paymentState === "preparing") return "Check payment status";
-  if (state.purchase.mode === "subscription" && !state.purchase.recurringConsent) return "Accept monthly terms to continue";
+  if (state.purchase.mode === "subscription" && state.checkout.deliveryVerified && !state.purchase.recurringConsent) return "Review monthly price & authorize";
   if (state.checkout.ageVerified) return state.purchase.mode === "subscription" ? "Continue to monthly payment" : "Continue to secure payment";
   if (state.checkout.ageStatus === "pending") return "Check verification status";
   if (state.checkout.deliveryVerified && !state.checkout.addressConfirmed) return "Confirm address & verify 21+";
   if (state.checkout.deliveryVerified) return "Continue to 21+ verification";
   return "Verify address & continue";
+}
+
+function hasMemberCheckoutAccess() {
+  return Boolean(state.memberInvite || state.checkout.flowReady);
 }
 
 function checkoutIdempotencyKey(items) {
@@ -1283,6 +1325,7 @@ function persistCart() {
 function resetCheckoutState({ preservePurchase = false } = {}) {
   state.checkout.flowReady = false;
   state.checkout.deliveryVerified = false;
+  state.checkout.deliveryInputDirty = false;
   state.checkout.addressConfirmed = false;
   state.checkout.normalizedAddress = null;
   state.checkout.ageVerified = false;
@@ -1390,6 +1433,23 @@ function createSessionStore() {
       try { window.sessionStorage.removeItem(key); } catch { /* The in-memory copy is already cleared. */ }
     }
   };
+}
+
+function captureMemberInvite() {
+  const hash = String(window.location.hash || "");
+  if (hash.startsWith("#invite=")) {
+    const invite = hash.slice("#invite=".length).trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(invite)) sessionStore.setItem("snus-member-invite", invite);
+    else sessionStore.removeItem("snus-member-invite");
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}#shop`);
+    window.requestAnimationFrame(() => document.getElementById("shop")?.scrollIntoView({ block: "start" }));
+  }
+  const stored = String(sessionStore.getItem("snus-member-invite") || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(stored)) {
+    sessionStore.removeItem("snus-member-invite");
+    return null;
+  }
+  return stored;
 }
 
 function openDialog(dialog) {
