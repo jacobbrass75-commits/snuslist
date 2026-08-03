@@ -563,9 +563,11 @@ export async function checkoutFlowStatus(request, env) {
   const grants = await env.DB.prepare(`
     SELECT grant.id, grant.kind, grant.status, grant.expires_at,
       grant.payload_cipher, grant.payload_iv, grant.payload_key_version,
-      zone.locality, zone.delivery_day, zone.order_cutoff, zone.delivery_fee_amount
+      zone.locality, zone.delivery_day, zone.order_cutoff, zone.delivery_fee_amount,
+      slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at
     FROM verification_grants grant
     LEFT JOIN delivery_zones zone ON zone.id = grant.zone_id
+    LEFT JOIN delivery_route_slots slot ON slot.id = grant.route_slot_id
     WHERE grant.flow_id = ? AND grant.status IN ('pending', 'verified', 'failed', 'expired')
     ORDER BY grant.rowid DESC
   `).bind(flow.id).all();
@@ -3478,6 +3480,8 @@ function publicGrantStatus(grant, now) {
         locality: grant.locality,
         deliveryDay: grant.delivery_day,
         orderCutoff: grant.order_cutoff,
+        scheduledStart: grant.route_starts_at,
+        scheduledEnd: grant.route_ends_at,
         deliveryFeeAmount: grant.delivery_fee_amount,
         currency: "usd"
       }

@@ -1,3 +1,5 @@
+import { formatRouteWindow } from "./checkout-route-window.js";
+
 const config = window.SNUS_CONFIG || { apiBase: "/api/v1" };
 const sessionStore = createSessionStore();
 
@@ -782,8 +784,11 @@ function renderCart() {
   checkoutForm.inert = state.checkout.busy;
   const route = document.getElementById("checkout-route");
   route.classList.toggle("is-verified", state.checkout.deliveryVerified);
+  const exactRouteWindow = state.checkout.route
+    ? formatRouteWindow(state.checkout.route.scheduledStart, state.checkout.route.scheduledEnd)
+    : "";
   route.textContent = state.checkout.route
-    ? `${state.checkout.route.locality || "Colorado route"} \u00b7 ${state.checkout.route.deliveryDay || "Route scheduling follows"} \u00b7 ${formatMoney(state.checkout.route.deliveryFeeAmount, state.checkout.route.currency)} delivery${state.checkout.route.orderCutoff ? ` \u00b7 Order cutoff ${state.checkout.route.orderCutoff}` : ""}`
+    ? `${state.checkout.route.locality || "Colorado route"} \u00b7 ${exactRouteWindow || state.checkout.route.deliveryDay || "Route scheduling follows"} \u00b7 ${formatMoney(state.checkout.route.deliveryFeeAmount, state.checkout.route.currency)} delivery${state.checkout.route.orderCutoff ? ` \u00b7 Order cutoff ${state.checkout.route.orderCutoff}` : ""}`
     : "Delivery fee and route are confirmed after address verification.";
   const addressReview = document.getElementById("checkout-address-review");
   const normalizedAddress = state.checkout.normalizedAddress;

@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { buildPolicyManifest } from "../scripts/policy-digest.mjs";
+import { formatRouteWindow } from "../checkout-route-window.js";
 import { financialTerminalView, resolveCheckoutSession, resolveStatusAccess } from "../order-status-state.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -117,6 +118,25 @@ test("delivery verification freezes mutable fields and rejects stale provider re
   assert.match(checkout, /deliveryFingerprint !== JSON\.stringify\(checkoutDeliveryPayload\(form\)\)/);
   assert.match(checkout, /Delivery details changed during verification/);
   assert.ok(checkout.indexOf("deliveryFingerprint !==") < checkout.indexOf("state.checkout.deliveryVerified ="));
+});
+
+test("checkout shows the exact attended Denver route window before payment", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  assert.match(app, /formatRouteWindow\(state\.checkout\.route\.scheduledStart, state\.checkout\.route\.scheduledEnd\)/);
+  assert.match(app, /exactRouteWindow \|\| state\.checkout\.route\.deliveryDay/);
+  assert.equal(
+    formatRouteWindow(Date.parse("2026-08-07T23:00:00Z"), Date.parse("2026-08-08T02:00:00Z")),
+    "Friday, August 7 \u00b7 5:00 PM MDT\u20138:00 PM MDT"
+  );
+  assert.equal(
+    formatRouteWindow(Date.parse("2026-08-08T05:30:00Z"), Date.parse("2026-08-08T08:30:00Z")),
+    "Friday, August 7 at 11:30 PM MDT\u2013Saturday, August 8 at 2:30 AM MDT"
+  );
+  assert.equal(
+    formatRouteWindow(Date.parse("2026-11-01T07:30:00Z"), Date.parse("2026-11-01T09:30:00Z")),
+    "Sunday, November 1 \u00b7 1:30 AM MDT\u20132:30 AM MST"
+  );
+  assert.equal(formatRouteWindow("invalid", Date.now()), "");
 });
 
 test("order confirmation keeps estimates nonfinal and status capabilities out of URLs", () => {

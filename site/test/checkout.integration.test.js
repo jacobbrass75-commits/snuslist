@@ -367,6 +367,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const delivery = await deliveryResponse.json();
   assert.equal(delivery.verified, true);
   assert.equal(delivery.route.deliveryFeeAmount, 500);
+  assert.equal(delivery.route.scheduledStart, now + 2 * 24 * 60 * 60 * 1000);
+  assert.equal(delivery.route.scheduledEnd, now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000);
   assert.deepEqual(delivery.normalizedAddress, {
     line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US"
   });
@@ -420,6 +422,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     locality: "Denver",
     deliveryDay: "Friday",
     orderCutoff: "Thursday 5 PM",
+    scheduledStart: now + 2 * 24 * 60 * 60 * 1000,
+    scheduledEnd: now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000,
     deliveryFeeAmount: 500,
     currency: "usd"
   });
