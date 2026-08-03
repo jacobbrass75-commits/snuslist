@@ -17,7 +17,7 @@ Run the complete verification pipeline with:
 npm run verify
 ```
 
-The build writes a Sites-compatible package to `dist/`, including `dist/server/index.js`, `dist/.openai/hosting.json`, and `dist/.openai/drizzle/`.
+The build writes a Cloudflare/Sites-compatible package to `dist/`, with browser assets under `dist/client/`, the Worker at `dist/server/index.js`, and migrations under `dist/.openai/drizzle/`.
 
 ## Architecture
 
