@@ -669,8 +669,14 @@ async function submitCampaign(dryRun) {
 }
 
 async function loadOrder(orderId) {
+  const restoreQueueFocus = orderList.contains(document.activeElement);
   state.selectedOrderId = orderId;
   renderOrders();
+  if (restoreQueueFocus) {
+    const replacement = [...orderList.querySelectorAll("[data-order-id]")]
+      .find((button) => button.dataset.orderId === orderId);
+    replacement?.focus({ preventScroll: true });
+  }
   detailPanel.innerHTML = '<div class="ops-loading">Decrypting the selected order...</div>';
   try {
     const order = await opsFetch(`/internal/orders/${encodeURIComponent(orderId)}`);

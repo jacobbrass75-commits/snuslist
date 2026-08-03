@@ -28,7 +28,8 @@ The durable `site_settings.commerce_paused` latch defaults to paused and blocks 
 ## 1. Business and licensing
 
 - Record the operating entity, trade name, physical retail location, support contact, and responsible operator.
-- Obtain Colorado tobacco/nicotine retail licensing, the delivery permit, and every required city or county license.
+- Obtain the Colorado cigarette, tobacco product, or nicotine product retailer license, a retail sales-tax license, the delivery permit, and every required home-rule city or county approval. Confirm the exact Boulder requirements with the local licensing authority. Start with the Colorado Department of Revenue's current [retailer guidance](https://tax.colorado.gov/tobacco-products-retailers), then retain the actual approvals as evidence.
+- Buy only from an appropriately licensed Colorado distributor with documented excise-tax treatment. If the business first receives or imports nicotine products into Colorado, or otherwise meets the distributor definition, obtain written tax advice and any required distributor license before receiving stock; the Department of Revenue's current [nicotine-products guidance](https://tax.colorado.gov/nicotine-products-distributors) is the operational starting point.
 - Retain written commercial-use permission for every product photo, or replace the research-board images with manufacturer/distributor-authorized media before public launch.
 - Have Colorado tobacco counsel review the exact delivery model, employee requirements, age checks, records, promotions, returns, and subscription proposal.
 - Confirm tax registration and exact product/delivery tax configuration with a tax adviser.
@@ -39,7 +40,7 @@ Final counsel-approved Terms, Privacy Notice, delivery/refusal/refund rules, sup
 
 After counsel approves both pages, mark their release metadata `final`, assign non-preview versions, run `npm run policy:digest`, and store the printed `policy-sha256:...` value as the `final_policies.evidence_ref`. Set `POLICY_DOCUMENT_DIGEST` to the 64-character digest only. After deployment, fetch `/policy-release.json` and verify its status, document versions, digest, and evidence reference match the approved record before changing either runtime switch.
 
-The private build intentionally ships `noindex,nofollow` and a disallow-all `robots.txt`. Its Sites preview hostname still contains the deprecated prototype word `snooze`; never advertise or publicly launch on that hostname. Before an authorized public launch, attach a Snus-branded customer domain, update every canonical/Open Graph/Twitter origin to that exact domain, replace both indexing blocks, add the public sitemap, and verify the resulting source through an external crawler before announcing the URL.
+The private build intentionally ships `noindex,nofollow`, a response-level `X-Robots-Tag`, and a disallow-all `robots.txt`. Its Sites preview hostname still contains the deprecated prototype word `snooze`; never advertise or publicly launch on that hostname. Before an authorized public launch, attach a Snus-branded customer domain, update every canonical/Open Graph/Twitter origin to that exact domain, remove all three indexing blocks, add the public sitemap, and verify the resulting source through an external crawler before announcing the URL.
 
 ## 2. Product and supply chain
 
@@ -77,9 +78,10 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 ## 4. Identity and delivery
 
 - Select an age/identity provider and document its grant, expiry, retry, manual-review, privacy, and failure behavior.
+- Make the production identity flow inspect a valid government-issued photo ID before every online purchase. This deliberately exceeds the federal under-30 photo-ID floor and must be validated against the FDA's current [Tobacco 21 retailer guidance](https://www.fda.gov/tobacco-products/retail-sales-tobacco-products/tobacco-21) before launch.
 - Bind each short-lived age grant and delivery-zone grant to an HttpOnly checkout-flow cookie.
 - Collect the street address only during the verified checkout flow, encrypt it at rest, and never trust a browser-supplied zone result.
-- Deliver only by eligible adults 21+ working for the licensed operator; no shipping, third-party couriers, events, or unattended drops.
+- Deliver only by an owner or employee age 21+ working for the licensed operator; no shipping, third-party couriers, events, or unattended drops. Require the recipient's valid government-issued photo ID again at handoff, as reflected in Colorado's enacted [nicotine-product delivery requirements](https://leg.colorado.gov/bills/hb20-1001).
 - At handoff, record order received time, invoice/order number, delivery time, ID type checked, verified delivery address, employee, and result.
 - Keep controls, retail and delivery permits, catalog authority reviews, delivery zones, and lot expiry valid through the server's 14-day operating horizon; never schedule a delivery beyond that checked horizon.
 - The hosted age adapter must accept the server flow reference, opaque state, return/cancel URLs, and webhook URL. Its webhook must use `t=<unix>,v1=<hex HMAC-SHA256>` over `timestamp.raw_body`, echo the state, and return a non-PII provider reference, `over21`, verification time, and expiry.
@@ -119,12 +121,13 @@ Promotions and recurring orders are implemented behind separate launch controls.
 1. Back up D1, apply every reviewed migration to staging, and verify the migration guards before changing any live schema. Migration `0028_subscription_precharge_capacity.sql` must refuse any legacy `active`, `paused`, or `past_due` subscription; reconcile or stop those provider subscriptions before retrying. Deploy the compatible Worker and migration together, and never roll the Worker back alone while provider subscriptions remain `keep_as_draft`.
 2. Configure staging secrets and seed only verified test records.
 3. Run `npm audit`, `npm run verify`, migration integrity checks, and API negative-path tests.
-4. Run the migrated-database integration tests through address and age grants, one-time and explicitly consented monthly Stripe sessions, signed initial and renewal fulfillment, duplicate webhook handling, billing-portal creation, route-desk scheduling, attended handoff, and public order status.
-5. Complete sandbox end-to-end tests for the selected email, anti-bot, identity, delivery, tax, and payment providers.
-6. Review all policy pages and remove `noindex` only when the public operation is authorized.
-7. Configure the platform scheduled handler every minute or use an authenticated maintenance call; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed. Bounded batches intentionally spread a 100-member private drop over several invocations.
-8. Confirm the production Worker is on Workers Paid before setting `WORKERS_PAID_PLAN_CONFIRMED=true`; the application stays fail-closed on the 50-query D1 Free limit.
-9. Document secret rotation and rollback, identify the route-desk operators who can engage the durable checkout pause immediately, and identify the deployment administrator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED`.
-10. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, invoice-backed lots, and evidenced attended route slots. Never seed fictional production inventory or capacity.
-11. Enable required D1 compliance controls with evidence and expiry dates.
-12. After the owner go/no-go, record restart approval, clear the durable checkout pause through the controlled database procedure, enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, route-capacity, and delivery records.
+4. Run `npm run release:check`. It must report `ready` before any public deployment; this static check supplements rather than replaces the route desk, owner launch card, licenses, provider evidence, and legal review. Confirm `config.js` contains the same durable public mailbox as hosted `SUPPORT_EMAIL`, then simulate a storefront API outage and verify that support remains visible on the storefront, order-status page, and subscription-management page.
+5. Run the migrated-database integration tests through address and age grants, one-time and explicitly consented monthly Stripe sessions, signed initial and renewal fulfillment, duplicate webhook handling, billing-portal creation, route-desk scheduling, attended handoff, and public order status.
+6. Complete sandbox end-to-end tests for the selected email, anti-bot, identity, delivery, tax, and payment providers.
+7. Review all policy pages and remove `noindex` only when the public operation is authorized.
+8. Configure the platform scheduled handler every minute or use an authenticated maintenance call; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed. Bounded batches intentionally spread a 100-member private drop over several invocations.
+9. Confirm the production Worker is on Workers Paid before setting `WORKERS_PAID_PLAN_CONFIRMED=true`; the application stays fail-closed on the 50-query D1 Free limit.
+10. Document secret rotation and rollback, identify the route-desk operators who can engage the durable checkout pause immediately, and identify the deployment administrator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED`.
+11. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, invoice-backed lots, and evidenced attended route slots. Never seed fictional production inventory or capacity.
+12. Enable required D1 compliance controls with evidence and expiry dates.
+13. After the owner go/no-go, record restart approval, clear the durable checkout pause through the controlled database procedure, enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, route-capacity, and delivery records.

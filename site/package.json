@@ -6,10 +6,11 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "node scripts/policy-digest.mjs --write-worker && vite build && node scripts/prepare-dist.mjs && node scripts/policy-digest.mjs --write-dist",
-    "check": "node scripts/policy-digest.mjs --check-worker && node --check scripts/product-source-audit.mjs && node --check app.js && node --check checkout-route-window.js && node --check ops.js && node --check subscription.js && node --check order-confirmation.js && node --check scroll-world.js && node --check worker/index.js && node --check worker/commerce.js && node --check worker/operations.js && node --check worker/notifications.js && node --check worker/offers.js && node --check worker/subscriptions.js && node --check worker/provider-readiness.js && node --check worker/lib.js && node --check worker/policy-release.js && node --check worker/payments/index.js && node --check worker/payments/stripe.js",
+    "check": "node scripts/policy-digest.mjs --check-worker && node --check scripts/product-source-audit.mjs && node --check scripts/release-readiness.mjs && node --check app.js && node --check checkout-route-window.js && node --check ops.js && node --check subscription.js && node --check order-confirmation.js && node --check scroll-world.js && node --check worker/index.js && node --check worker/commerce.js && node --check worker/operations.js && node --check worker/notifications.js && node --check worker/offers.js && node --check worker/subscriptions.js && node --check worker/provider-readiness.js && node --check worker/lib.js && node --check worker/policy-release.js && node --check worker/payments/index.js && node --check worker/payments/stripe.js",
     "policy:digest": "node scripts/policy-digest.mjs",
     "policy:sync": "node scripts/policy-digest.mjs --write-worker",
     "product:audit": "node scripts/product-source-audit.mjs",
+    "release:check": "node scripts/release-readiness.mjs",
     "test": "node --test",
     "verify": "npm run check && npm test && npm run build",
     "preview": "vite preview --host 0.0.0.0"

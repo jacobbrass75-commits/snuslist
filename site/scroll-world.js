@@ -84,6 +84,7 @@
     const track = element("div", "sw-track");
 
     [sky, progress, topbar, stage, copyLayer, route, hint, track].forEach((node) => container.appendChild(node));
+    container.querySelector(".sw-static-fallback")?.remove();
 
     segments.forEach((segment) => {
       const scene = element("div", "sw-scene");
@@ -422,9 +423,9 @@
     "77 WATERMELON": "./product-reference/77-watermelon.webp"
   };
 
-  function tin(label, number, tone, detail) {
+  function tin(label, number, tone, detail, priority = false) {
     const source = PRODUCT_TINS[label];
-    if (source) return `<div class="tin tin--photo tin--${tone}"><img src="${source}" alt="" width="560" height="560" loading="lazy" decoding="async"></div>`;
+    if (source) return `<div class="tin tin--photo tin--${tone}"><img src="${source}" alt="" width="560" height="560" loading="${priority ? "eager" : "lazy"}" decoding="async"${priority ? ' fetchpriority="high"' : ""}></div>`;
     return `<div class="tin tin--${tone}"><div class="tin__rim"></div><div class="tin__face"><small>NORDIC / ${number}</small><strong>${label}</strong><span>${detail}</span></div></div>`;
   }
 
@@ -436,7 +437,7 @@
       <div class="fjord"></div><div class="pier"></div>
       <div class="cargo-crate"><i></i><span>STHLM<br>→ DEN</span></div>
       <div class="route-arc"><i></i><b></b></div>
-      ${tin("HELWIT MINT", "HLW1030", "mint", "SLIM · 3.5 MG")}
+      ${tin("HELWIT MINT", "HLW1030", "mint", "SLIM · 3.5 MG", true)}
       <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Small-batch finds.<br>Close-to-home drops.</strong></div>
     `,
     vault: `

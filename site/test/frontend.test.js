@@ -46,8 +46,15 @@ test("customer-facing identity, Boulder map, and 100-person cap are explicit", (
   assert.match(story, /VAIL<small>LANDMARK ONLY<\/small>/);
   assert.match(story, /Colorado landmark · no delivery/);
   assert.doesNotMatch(story, />DEN<|>FOCO<|>GOLDEN</);
+  assert.match(story, /container\.querySelector\("\.sw-static-fallback"\)\?\.remove\(\)/);
+  assert.match(story, /fetchpriority="high"/);
+  assert.match(readFileSync(resolve(root, "styles.css"), "utf8"), /\.product-card:hover \.product-card__image \{ transform: rotate\(-7deg\); \}/);
   assert.match(worker, /const CLUB_CAPACITY = 100/);
   assert.match(worker, /full: waitlist\.full/);
+  assert.match(index, /<details class="source-shelf">/);
+  assert.doesNotMatch(index, /<details class="source-shelf" open>/);
+  assert.match(index, /Explore 15 exact products under review\./);
+  assert.match(index, /Research only · not for sale/);
 });
 
 test("every customer surface uses the Snus brand", () => {
@@ -98,6 +105,17 @@ test("customer callbacks persist visibly and subscription credentials are fragme
   assert.match(subscription, /fragment\.get\("token"\)/);
   assert.doesNotMatch(subscription, /fragment\.get\("token"\) \|\| query\.get\("token"\)/);
   assert.match(subscription, /if \(queryCredential\)[\s\S]*sessionStorage\.removeItem\(storageKey\)[\s\S]*return "";/);
+});
+
+test("customer support has an API-independent public configuration fallback", () => {
+  const config = readFileSync(resolve(root, "config.js"), "utf8");
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const subscription = readFileSync(resolve(root, "subscription.js"), "utf8");
+  const confirmation = readFileSync(resolve(root, "order-confirmation.js"), "utf8");
+  assert.match(config, /supportEmail:\s*""/);
+  assert.match(app, /showFooterSupportContact\(config\.supportEmail\)/);
+  assert.match(subscription, /showSupportContact\(config\.supportEmail\)/);
+  assert.match(confirmation, /showSupportContact\(config\.supportEmail\)/);
 });
 
 test("third-party new-tab links isolate the opener and referrer", () => {
@@ -335,6 +353,8 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(ops, /startsAtLocal: values\.get\("startsAt"\)/);
   assert.match(ops, /endsAtLocal: values\.get\("endsAt"\)/);
   assert.match(ops, /cutoffAtLocal: values\.get\("cutoffAt"\)/);
+  assert.match(ops, /const restoreQueueFocus = orderList\.contains\(document\.activeElement\)/);
+  assert.match(ops, /replacement\?\.focus\(\{ preventScroll: true \}\)/);
   assert.match(ops, /timeZone: "America\/Denver"/);
   assert.match(ops, /timeZone: "America\/Denver",\s*year: "numeric"/);
 });

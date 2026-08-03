@@ -46,6 +46,7 @@ const supportLink = document.getElementById("order-support-link");
 let polling = false;
 let lastFinancialAnnouncement = "";
 
+showSupportContact(config.supportEmail);
 restoreSupportContact();
 hydrateSupportContact();
 

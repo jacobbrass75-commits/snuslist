@@ -14,6 +14,7 @@ const supportLink = document.getElementById("subscription-support-link");
 document.getElementById("subscription-retry").addEventListener("click", loadSubscription);
 document.getElementById("subscription-refresh").addEventListener("click", loadSubscription);
 portalButton.addEventListener("click", openPortal);
+showSupportContact(config.supportEmail);
 restoreSupportContact();
 hydrateSupportContact();
 

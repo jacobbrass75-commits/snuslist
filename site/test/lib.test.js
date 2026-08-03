@@ -11,7 +11,8 @@ import {
   validateDeliveryDetails,
   validatePostalCode,
   validateWaitlist,
-  verifyTimedSignature
+  verifyTimedSignature,
+  withStaticAssetHeaders
 } from "../worker/lib.js";
 
 const consentVersion = "waitlist-2026-08-02";
@@ -138,4 +139,40 @@ test("security headers deny framing and browser capabilities", () => {
   assert.equal(headers["X-Frame-Options"], "DENY");
   assert.match(headers["Content-Security-Policy"], /frame-ancestors 'none'/);
   assert.match(headers["Permissions-Policy"], /payment=\(\)/);
+});
+
+test("static responses cache hashed builds aggressively and release documents defensively", () => {
+  const buildAsset = withStaticAssetHeaders(
+    new Response("compiled", { headers: { ETag: '"asset-v1"' } }),
+    new URL("https://shop.example.com/assets/main-CP7jBL30.js")
+  );
+  assert.equal(buildAsset.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+  assert.equal(buildAsset.headers.get("ETag"), '"asset-v1"');
+  assert.equal(buildAsset.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains");
+
+  const revalidatedBuildAsset = withStaticAssetHeaders(
+    new Response(null, { status: 304, headers: { ETag: '"asset-v1"' } }),
+    new URL("https://shop.example.com/assets/main-CP7jBL30.js")
+  );
+  assert.equal(revalidatedBuildAsset.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+  assert.equal(revalidatedBuildAsset.headers.get("ETag"), '"asset-v1"');
+
+  const productImage = withStaticAssetHeaders(
+    new Response("image"),
+    new URL("https://shop.example.com/product-reference/helwit-mint.webp")
+  );
+  assert.equal(productImage.headers.get("Cache-Control"), "public, max-age=86400, stale-while-revalidate=604800");
+
+  const storefront = withStaticAssetHeaders(
+    new Response("<html></html>"),
+    new URL("https://shop.example.com/")
+  );
+  assert.equal(storefront.headers.get("Cache-Control"), "no-cache");
+  assert.equal(storefront.headers.get("X-Robots-Tag"), "noindex, nofollow, noarchive");
+
+  const missing = withStaticAssetHeaders(
+    new Response("missing", { status: 404 }),
+    new URL("https://shop.example.com/not-found.html")
+  );
+  assert.equal(missing.headers.get("Cache-Control"), "no-store");
 });

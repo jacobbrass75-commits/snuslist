@@ -73,6 +73,21 @@ export function withSecurityHeaders(response, requestUrl) {
   return secured;
 }
 
+export function withStaticAssetHeaders(response, requestUrl) {
+  const secured = withSecurityHeaders(response, requestUrl);
+  const path = requestUrl.pathname;
+  const immutableBuildAsset = /^\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.(?:css|js)$/i.test(path);
+  const versionedMedia = /\.(?:avif|gif|ico|jpe?g|png|webp|woff2?)$/i.test(path);
+
+  if (response.status >= 400) secured.headers.set("Cache-Control", "no-store");
+  else if (immutableBuildAsset) secured.headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  else if (versionedMedia) secured.headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+  else secured.headers.set("Cache-Control", "no-cache");
+
+  secured.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+  return secured;
+}
+
 export function assertSameOrigin(request) {
   const fetchSite = request.headers.get("Sec-Fetch-Site");
   if (fetchSite === "cross-site") throw httpError(403, "cross_site_request", "Request rejected.");

@@ -82,7 +82,6 @@ const story = {
 
 const world = document.getElementById("world");
 window.mountScrollWorld(world, story);
-world.querySelector(".sw-static-fallback")?.remove();
 
 const state = {
   products: [],
@@ -134,6 +133,8 @@ setupWaitlist();
 setupDeliveryCheck();
 setupCart();
 document.getElementById("copyright-year").textContent = String(new Date().getFullYear());
+showFooterSupportContact(config.supportEmail);
+showFooterSupportContact(sessionStore.getItem("snus-support-email"));
 loadStorefront();
 
 const callbackStatus = new URLSearchParams(window.location.search).get("waitlist");
@@ -159,21 +160,22 @@ async function loadStorefront() {
   state.storefrontLoading = true;
   try {
     const payload = await apiFetch("/storefront", { method: "GET" });
-    const supportEmail = String(payload.support?.email || "").trim();
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) {
-      sessionStore.setItem("snus-support-email", supportEmail);
-      const footerSupport = document.getElementById("footer-support");
-      const footerSupportLink = document.getElementById("footer-support-link");
-      footerSupportLink.textContent = supportEmail;
-      footerSupportLink.href = `mailto:${supportEmail}`;
-      footerSupport.hidden = false;
-    }
+    showFooterSupportContact(payload.support?.email);
     state.products = Array.isArray(payload.products) ? payload.products : [];
+    let cartAdjusted = false;
     for (const [sku, quantity] of state.cart) {
       const product = state.products.find((item) => item.sku === sku);
-      if (!product || quantity > Number(product.maxQuantity || 0)) state.cart.delete(sku);
+      const maximum = Number(product?.maxQuantity || 0);
+      if (!product || maximum < 1) {
+        state.cart.delete(sku);
+        cartAdjusted = true;
+      } else if (quantity > maximum) {
+        state.cart.set(sku, maximum);
+        cartAdjusted = true;
+      }
     }
     persistCart();
+    if (cartAdjusted) announceCartAdjustment();
     state.commerceAvailable = payload.commerce?.available === true;
     state.waitlistOpen = payload.waitlist?.open === true;
     state.waitlistStatus = state.waitlistOpen ? "open" : payload.waitlist?.full === true ? "full" : "closed";
@@ -1425,6 +1427,23 @@ function showCustomerStatus(title, copy) {
   document.getElementById("customer-status-copy").textContent = copy;
   customerStatusBanner.hidden = false;
   window.requestAnimationFrame(() => customerStatusBanner.focus({ preventScroll: true }));
+}
+
+function showFooterSupportContact(value) {
+  const supportEmail = String(value || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) return;
+  const footerSupport = document.getElementById("footer-support");
+  const footerSupportLink = document.getElementById("footer-support-link");
+  footerSupportLink.textContent = supportEmail;
+  footerSupportLink.href = `mailto:${supportEmail}`;
+  footerSupport.hidden = false;
+  sessionStore.setItem("snus-support-email", supportEmail);
+}
+
+function announceCartAdjustment() {
+  const present = () => showToast("Your saved cart was updated to match current verified availability.");
+  if (ageGate.open) ageGate.addEventListener("close", present, { once: true });
+  else present();
 }
 
 function cleanWaitlistParameter() {

@@ -15,7 +15,7 @@ import {
   sha256,
   validatePostalCode,
   validateWaitlist,
-  withSecurityHeaders
+  withStaticAssetHeaders
 } from "./lib.js";
 import {
   checkoutFlowStatus,
@@ -51,7 +51,7 @@ export default {
     try {
       if (url.pathname.startsWith(API_PREFIX)) return await routeApi(request, env, ctx, url);
       if (!env.ASSETS) return jsonResponse({ error: "assets_unavailable" }, 503);
-      return withSecurityHeaders(await env.ASSETS.fetch(request), url);
+      return withStaticAssetHeaders(await env.ASSETS.fetch(request), url);
     } catch (error) {
       const status = Number(error?.status) || 500;
       if (status >= 500) console.error("request_failed", error?.code || error?.message || error);
