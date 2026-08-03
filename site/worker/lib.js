@@ -11,6 +11,7 @@ export const REQUIRED_COMMERCE_CONTROLS = [
   "state_retail_license",
   "delivery_permit",
   "exact_sku_catalog",
+  "product_media_rights",
   "tax_configuration",
   "age_verification",
   "service_zone",

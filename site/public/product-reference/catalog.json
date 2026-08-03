@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "auditedAt": "2026-08-03",
+  "sourceRetailer": {
+    "name": "SnusMe",
+    "baseUrl": "https://snusme.io/",
+    "affiliated": false
+  },
+  "usage": {
+    "status": "research_only",
+    "commercialRights": "not_documented",
+    "launchRequirement": "Replace with manufacturer/distributor-authorized media or retain written commercial-use permission before public sales."
+  },
+  "products": [
+    {
+      "displayName": "77 Watermelon Ice Strong",
+      "distributorSku": "773020",
+      "sourcePageUrl": "https://snusme.io/77-watermelon-ice-strong.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/77WatermelonIce_Snusme_New.jpg",
+      "sourceImageSha256": "ddd9d0eb947a5649523ee7860524614a9f628fb5314afbb39cde89486a48f98f",
+      "localAsset": "/product-reference/77-watermelon.webp",
+      "localAssetSha256": "6444a4ce441c92e9886de8e8570cc7370228202a10c1bc2a4f887f42865bb43a"
+    },
+    {
+      "displayName": "HELWIT Mint",
+      "distributorSku": "HLW1030",
+      "sourcePageUrl": "https://snusme.io/helwit-mint-slim-all-white.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/HELWITMint_snusme_s.jpg",
+      "sourceImageSha256": "9ee7a1974c5affe01c698ca0c1df6d4f7bac074c5211d3cf2689962226b05636",
+      "localAsset": "/product-reference/helwit-mint.webp",
+      "localAssetSha256": "32d3c683686b74e6ea69d402d8f3b333c885b8aedc74d57f871ed586c88d4e9d"
+    },
+    {
+      "displayName": "DUNC Ice Slim",
+      "distributorSku": "DC1011",
+      "sourcePageUrl": "https://snusme.io/dunc-ice-slim.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/DuncIce_Snusme.jpg",
+      "sourceImageSha256": "0180c7f501311071b62f7ff5416ed014857cf9f67b77621a0ca28751b107671b",
+      "localAsset": "/product-reference/dunc-ice.webp",
+      "localAssetSha256": "08a7955cf592ea3615b031d31a8650b2fcb85a8674385ab009895e5a0a1500f6"
+    },
+    {
+      "displayName": "XQS Tropical Strong",
+      "distributorSku": "3082",
+      "sourcePageUrl": "https://snusme.io/xqs-tropical-strong-limited-edition.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/XqsTropicalStrong_Snusme_2026.jpg",
+      "sourceImageSha256": "b0d9875a7741fbc5897ebed41d91f6ea176dd8fc41a410a9ba01b6f855e34a8f",
+      "localAsset": "/product-reference/xqs-tropical.webp",
+      "localAssetSha256": "d37550b6f985c1bf8bcdf9231a3022a37950a1c0fc5b1b584a654ebfb86c9adb"
+    },
+    {
+      "displayName": "GOAT Double Apple #16",
+      "distributorSku": "2305190",
+      "sourcePageUrl": "https://snusme.io/goat-double-apple-16.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/GoatDoubleApple16_Snusme.jpg",
+      "sourceImageSha256": "14e4a4c4112ab814e6688e5ea4ba0388dd76dcd2a971d041757d6d5543547718",
+      "localAsset": "/product-reference/goat-double-apple.webp",
+      "localAssetSha256": "b86b1be0b1e7eadd7a9fc1615ffb7dc65ed185f4b0285b98deabf83ed23f5d1b"
+    },
+    {
+      "displayName": "ON! Licorice 3",
+      "distributorSku": "9097",
+      "sourcePageUrl": "https://snusme.io/ca/on-licorice-3.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/onlicorice3mg_snusme_s.jpg",
+      "sourceImageSha256": "d21dc1d71e805b5ae4ce9c50b279bcbaedfa9cb44eea045131b535b36d462f09",
+      "localAsset": "/product-reference/on-licorice.webp",
+      "localAssetSha256": "940795a27725905e8603e9f29b08c84eaae61acb75df49d36807ed04a163fdaa"
+    },
+    {
+      "displayName": "Glitch Frozen Cherry Cola",
+      "distributorSku": "961060",
+      "sourcePageUrl": "https://snusme.io/glitch-frozen-cherry-cola.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/GlitchFrozenCherryCola2_snusme.jpg",
+      "sourceImageSha256": "182999273aeb7493e48fbce299ea09a2d7894108c20dc982c140e2b96f53d44d",
+      "localAsset": "/product-reference/glitch-cherry-cola.webp",
+      "localAssetSha256": "a02bd3e5445c1588f7ffad258a7cd0985f930a8a4bd189434905c2bb9bcf498a"
+    },
+    {
+      "displayName": "DOSH Cola 16mg",
+      "distributorSku": "697140",
+      "sourcePageUrl": "https://snusme.io/dosh-cola-16mg.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/DoshCola16mg_Snusme.jpg",
+      "sourceImageSha256": "64a3078c76cc8d9edff7996bfd0a30d13be671cc9cbe8c95ffb56e20bddeb3d1",
+      "localAsset": "/product-reference/dosh-cola.webp",
+      "localAssetSha256": "3c9307bb35d6f1d36b6e56d73b719b663dcea67616fa09262a6deec857d0d815"
+    },
+    {
+      "displayName": "DOSH Citrus 16mg",
+      "distributorSku": "697139",
+      "sourcePageUrl": "https://snusme.io/dosh-citrus-16mg.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/DoshCitrus16mg_Snusme.jpg",
+      "sourceImageSha256": "05254694b401b9f0c1e9b488d5881c8b34cac10e74e8cb1d4989b07259008190",
+      "localAsset": "/product-reference/dosh-citrus.webp",
+      "localAssetSha256": "5e765b4054d10c5f669f33f0b679c7284193788586181980bb3170e41c9f6899"
+    },
+    {
+      "displayName": "LOOP Fresh Peppermint Hyper Strong",
+      "distributorSku": "SMD17251",
+      "sourcePageUrl": "https://snusme.io/loop-fresh-peppermint-hyper-strong.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/LoopFreshPeppermintHyperStrong_Snusme.jpg",
+      "sourceImageSha256": "8f704c4e7e31c04093c54c06e0667d7853a0638738d4b7f0d9483d2047ad88d4",
+      "localAsset": "/product-reference/loop-peppermint.webp",
+      "localAssetSha256": "03bf6f2447eb10bea717742cd14791949abc6bbd128133ad9dcb2002912f99e8"
+    },
+    {
+      "displayName": "ICE Freeze XL Extreme",
+      "distributorSku": "ICE1122",
+      "sourcePageUrl": "https://snusme.io/ice-freeze-xl-extreme.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/IceFreezeXlExtreme_Snusme.jpg",
+      "sourceImageSha256": "096a52bff6a79a82a12b83382bd21e0857c43c12f699ca7d232ef1b463018d2e",
+      "localAsset": "/product-reference/ice-freeze-xl.webp",
+      "localAssetSha256": "1586e5ac940500adc3368b5439a99d81008ab83334ba27d3befe908d0eea6317"
+    },
+    {
+      "displayName": "RUSH Grape Ice Extreme",
+      "distributorSku": "971280",
+      "sourcePageUrl": "https://snusme.io/rush-grape-ice-extreme.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/RushGrapeIceExtreme_Snusme_2026.jpg",
+      "sourceImageSha256": "7d1522d2996f4fbab35161558ba93ec33dbc7e5bbbbec1a370b3c37b476a23ce",
+      "localAsset": "/product-reference/rush-grape-ice.webp",
+      "localAssetSha256": "3a28395478078918fbe8ebacc72d1eaa8002d08c7d4e655f18b4d32e020e8a22"
+    },
+    {
+      "displayName": "CUBA White Grape",
+      "distributorSku": "331194",
+      "sourcePageUrl": "https://snusme.io/cuba-white-grape.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/CubaWhiteGrape_Snusme.jpg",
+      "sourceImageSha256": "027697b81bbae99b73d7964ac1099f33887a550d93bef6f1692867ff8eb209d0",
+      "localAsset": "/product-reference/cuba-white-grape.webp",
+      "localAssetSha256": "1169cb5b6c925c1408fd9135c35635ed5804398af7323a7b259d9eb81c79d14c"
+    },
+    {
+      "displayName": "HELWIT Banana Extra Strong",
+      "distributorSku": "HLWSE20",
+      "sourcePageUrl": "https://snusme.io/helwit-banana-extra-strong.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/helwitbananaextrastrongslimallwhite_snusme.jpg",
+      "sourceImageSha256": "d19a53706c0ab61a77662bb500b7b6f91a50e8e33202418afdcdceaf80445962",
+      "localAsset": "/product-reference/helwit-banana.webp",
+      "localAssetSha256": "392586ba0b3ba845c1a8eb5344baa62a0978c31f686322ffddac8980fdc6caed"
+    },
+    {
+      "displayName": "GOAT Cool Mint #12",
+      "distributorSku": "2305090",
+      "sourcePageUrl": "https://snusme.io/goat-cool-mint-12.html",
+      "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/GoatCoolMint12_snusme.jpg",
+      "sourceImageSha256": "4bac8330d6e3a4f5bfae70f28461c3a718245788d9eebc88e9685212f35e5f8a",
+      "localAsset": "/product-reference/goat-cool-mint.webp",
+      "localAssetSha256": "8f43b46952d36c00d7c3bcfb94bab99324b6797f6a9527d35710984a0563a497"
+    }
+  ]
+}

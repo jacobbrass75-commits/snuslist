@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,15 +77,36 @@ test("required nicotine warning and policy approval gate are present", () => {
   const controls = readFileSync(resolve(root, "worker", "lib.js"), "utf8");
   assert.match(index, /WARNING: This product contains nicotine\. Nicotine is an addictive chemical\./);
   assert.match(controls, /"final_policies"/);
+  assert.match(controls, /"product_media_rights"/);
   assert.doesNotMatch(index, /\bmild\b/i);
 });
 
 test("every displayed pouch uses an exact cited product package image", () => {
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
   const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  const manifest = JSON.parse(readFileSync(resolve(root, "public", "product-reference", "catalog.json"), "utf8"));
+  assert.equal(manifest.schemaVersion, 1);
+  assert.equal(manifest.auditedAt, "2026-08-03");
+  assert.equal(manifest.usage.status, "research_only");
+  assert.equal(manifest.usage.commercialRights, "not_documented");
+  assert.equal(manifest.products.length, 15);
+  assert.equal(new Set(manifest.products.map((product) => product.distributorSku)).size, 15);
+  assert.equal(new Set(manifest.products.map((product) => product.sourcePageUrl)).size, 15);
+  assert.equal(new Set(manifest.products.map((product) => product.localAsset)).size, 15);
   const references = [...index.matchAll(/src="\.\/product-reference\/([a-z0-9-]+\.webp)"/g)].map((match) => match[1]);
   assert.equal(new Set(references).size, 15);
   for (const name of new Set(references)) assert.ok(existsSync(resolve(root, "public", "product-reference", name)), `missing product photo ${name}`);
+  for (const product of manifest.products) {
+    assert.match(product.sourceImageSha256, /^[a-f0-9]{64}$/);
+    assert.match(product.localAssetSha256, /^[a-f0-9]{64}$/);
+    const asset = resolve(root, "public", product.localAsset.replace(/^\//, ""));
+    assert.ok(existsSync(asset), `manifest references missing ${product.localAsset}`);
+    assert.equal(createHash("sha256").update(readFileSync(asset)).digest("hex"), product.localAssetSha256);
+    assert.ok(index.includes(`href="${product.sourcePageUrl}"`), `missing source link for ${product.displayName}`);
+    assert.ok(index.includes(`src=".${product.localAsset}"`), `missing research image for ${product.displayName}`);
+    assert.ok(worker.includes(product.distributorSku), `missing server SKU mapping for ${product.displayName}`);
+    assert.ok(worker.includes(`"${product.displayName}"`), `missing server identity mapping for ${product.displayName}`);
+  }
   for (const [, name] of story.matchAll(/"\.\/product-reference\/([a-z0-9-]+\.webp)"/g)) {
     assert.ok(existsSync(resolve(root, "public", "product-reference", name)), `story references missing product photo ${name}`);
   }
@@ -93,6 +115,7 @@ test("every displayed pouch uses an exact cited product package image", () => {
   assert.match(worker, /packageImageForCatalogRow/);
   assert.match(worker, /display_name[^}]+reference\[0\]/s);
   assert.match(index, /Exact product photography from the cited SnusMe listings/);
+  assert.match(index, /product-reference\/catalog\.json/);
 });
 
 test("policy release metadata fingerprints the exact coordinated draft bundle", () => {

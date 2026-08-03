@@ -46,6 +46,8 @@ The private build intentionally ships `noindex,nofollow` and a disallow-all `rob
 
 Evidence maps to `exact_sku_catalog`; catalog rows and inventory lots remain inactive until reviewed.
 
+Commercial product-photo rights map separately to `product_media_rights`. Its dated evidence must identify each active SKU and authorized asset or license record. The research-only SnusMe manifest is provenance evidence, not permission, and cannot satisfy this control.
+
 ## 3. Payments
 
 - Obtain written approval from the selected processor for the fully disclosed nicotine business and delivery model.

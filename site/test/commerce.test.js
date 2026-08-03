@@ -123,6 +123,14 @@ test("commerce requires final policies, every control, an active route, and sale
   const missingControlEnv = configuredEnv({ controls: REQUIRED_COMMERCE_CONTROLS.slice(1).map((control) => ({ control, evidence_ref: `evidence_${control}` })) });
   assert.equal((await getCommerceState(missingControlEnv, missingControlEnv.now)).reason, "controls");
 
+  const missingMediaRightsEnv = configuredEnv({
+    controls: REQUIRED_COMMERCE_CONTROLS.filter((control) => control !== "product_media_rights").map((control) => ({
+      control,
+      evidence_ref: control === "final_policies" ? `policy-sha256:${"a".repeat(64)}` : `evidence_${control}`
+    }))
+  });
+  assert.equal((await getCommerceState(missingMediaRightsEnv, missingMediaRightsEnv.now)).reason, "controls");
+
   const missingBusinessContact = configuredEnv({ SUPPORT_EMAIL: "" });
   assert.equal((await getCommerceState(missingBusinessContact, missingBusinessContact.now)).reason, "adapter_configuration");
 

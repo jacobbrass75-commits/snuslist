@@ -501,7 +501,7 @@ function seedSubscriptionCommerce(database, now) {
       'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
   `).run(now - 1000, through, now, now);
   const controls = [
-    "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog",
+    "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog", "product_media_rights",
     "tax_configuration", "age_verification", "service_zone", "notification_delivery", "subscription_approval"
   ];
   const insertControl = database.prepare(`
