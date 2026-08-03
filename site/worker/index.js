@@ -27,12 +27,14 @@ import {
   getSubscriptionState,
   handleAgeWebhook,
   handleStripeWebhook,
+  createOrderStatusAccess,
   orderStatus,
   expireAbandonedCreatingCheckouts,
+  processDueStripeEvents,
   reconcileExpiredStripeCheckouts,
   storefrontCheckoutContext
 } from "./commerce.js";
-import { createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listOperationsOrders, retryOperationsCheckoutRecovery, retryOperationsNotification, transitionDelivery } from "./operations.js";
+import { createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listOperationsOrders, manageOperationsOrderStatusAccess, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, transitionDelivery } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
@@ -60,7 +62,7 @@ export default {
     }
   },
   async scheduled(_controller, env, ctx) {
-    ctx.waitUntil(runMaintenance(env));
+    ctx.waitUntil(runMaintenance(env, ctx));
   }
 };
 
@@ -93,7 +95,7 @@ async function routeApi(request, env, ctx, url) {
     const supplied = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
     const [suppliedHash, expectedHash] = await Promise.all([sha256(supplied), sha256(env.MAINTENANCE_TOKEN)]);
     if (!supplied || suppliedHash !== expectedHash) throw httpError(401, "maintenance_unauthorized", "Unauthorized.");
-    const maintenance = await runMaintenance(env);
+    const maintenance = await runMaintenance(env, ctx);
     return jsonResponse({ ok: true, skipped: maintenance?.skipped === true });
   }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/readiness`) {
@@ -117,6 +119,12 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return retryOperationsCheckoutRecovery(request, env, checkoutRecoveryMatch[1]);
   }
+  const paymentEventRecoveryMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/payment-events/(evt_[A-Za-z0-9]+)/retry$`));
+  if (request.method === "POST" && paymentEventRecoveryMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return retryOperationsPaymentEvent(request, env, paymentEventRecoveryMatch[1], ctx);
+  }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/orders`) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return listOperationsOrders(request, env, url);
@@ -125,6 +133,12 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "GET" && operationsOrderMatch) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return getOperationsOrder(request, env, operationsOrderMatch[1]);
+  }
+  const orderStatusAccessMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/orders/([0-9a-f-]{36})/status-access$`, "i"));
+  if (request.method === "POST" && orderStatusAccessMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return manageOperationsOrderStatusAccess(request, env, orderStatusAccessMatch[1], ctx);
   }
   const deliveryTransitionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/deliveries/([0-9a-f-]{36})/transitions$`, "i"));
   if (request.method === "POST" && deliveryTransitionMatch) {
@@ -161,6 +175,11 @@ async function routeApi(request, env, ctx, url) {
     assertSameOrigin(request);
     await enforceRateLimit(request, env, "order-status", 60, 15 * 60 * 1000);
     return orderStatus(request, env, url);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/orders/status-access`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "order-status-access", 10, 15 * 60 * 1000);
+    return createOrderStatusAccess(request, env);
   }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/subscriptions/status`) {
     assertSameOrigin(request);
@@ -623,7 +642,7 @@ async function verifyTurnstile(token, request, env) {
   if (!result.success) throw httpError(400, "bot_check_failed", "The anti-bot check failed. Try again.");
 }
 
-async function runMaintenance(env) {
+async function runMaintenance(env, ctx) {
   requireDatabase(env);
   const now = Date.now();
   const lease = await env.DB.prepare(`
@@ -635,6 +654,7 @@ async function runMaintenance(env) {
     `).bind(now, now, now - 15 * 60 * 1000).run();
   if (Number(lease.meta?.changes || 0) !== 1) return { skipped: true };
   try {
+      await processDueStripeEvents(env, ctx, 4);
       const reconciliation = await reconcileExpiredStripeCheckouts(env, now);
       await expireAbandonedCreatingCheckouts(env, now);
       await redactExpiredCommercePii(env, now);
@@ -653,6 +673,11 @@ async function runMaintenance(env) {
       env.DB.prepare("UPDATE waitlist_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
       env.DB.prepare("UPDATE commerce_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
       env.DB.prepare("DELETE FROM commerce_outbox WHERE status IN ('sent', 'failed') AND created_at <= ?").bind(now - 30 * 24 * 60 * 60 * 1000),
+      env.DB.prepare("DELETE FROM order_status_tokens WHERE expires_at <= ? OR revoked_at IS NOT NULL").bind(now),
+      env.DB.prepare(`
+        UPDATE payment_events SET payload_cipher = NULL, payload_iv = NULL, pii_key_version = NULL, payload_delete_at = NULL
+        WHERE status IN ('processed', 'ignored') AND payload_delete_at <= ?
+      `).bind(now),
       env.DB.prepare("DELETE FROM rate_limits WHERE updated_at < ?").bind(now - 24 * 60 * 60 * 1000)
     ]);
     const due = await env.DB.prepare(`

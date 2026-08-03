@@ -460,6 +460,16 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(earlyRefund.status, 503);
   assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_earlypartial123'").get().status, "failed");
 
+  const pendingOrderResponse = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
+  assert.equal(pendingOrderResponse.status, 200);
+  const pendingOrder = await pendingOrderResponse.json();
+  assert.equal(pendingOrder.referenceType, "checkout");
+  assert.equal(pendingOrder.financialState, "estimate");
+  assert.equal(pendingOrder.totals.taxAmount, null);
+  assert.equal(pendingOrder.totals.chargedAmount, null);
+  assert.equal(pendingOrder.totals.totalAmount, null);
+  assert.ok(Number(pendingOrder.totals.estimatedBeforeTaxAmount) > 0);
+
   const stripeEvent = JSON.stringify({
     id: "evt_checkout123",
     type: "checkout.session.completed",
@@ -483,6 +493,11 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     body: stripeEvent
   }), env, testContext());
   assert.equal(duplicateWebhook.status, 200);
+  const finalOrderResponse = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
+  const finalOrder = await finalOrderResponse.json();
+  assert.equal(finalOrder.financialState, "final");
+  assert.equal(finalOrder.totals.taxAmount, 220);
+  assert.equal(finalOrder.totals.chargedAmount, 1720);
   const recoveredEarlyRefund = await signedStripeRequest(worker, env, earlyRefundEvent);
   assert.equal(recoveredEarlyRefund.status, 200, await recoveredEarlyRefund.clone().text());
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 1);
@@ -504,6 +519,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(customerConfirmation.email, "ada@example.com");
   assert.equal(customerConfirmation.items.reduce((sum, item) => sum + Number(item.quantity), 0), 2);
   assert.equal(customerConfirmation.totals.totalAmount, 1720);
+  const emailStatusUrl = new URL(customerConfirmation.statusUrl);
+  const emailStatusToken = new URLSearchParams(emailStatusUrl.hash.slice(1)).get("token");
+  assert.equal(emailStatusUrl.origin, ORIGIN);
+  assert.match(emailStatusToken, /^ost_[A-Za-z0-9_-]{40,100}$/);
   const operatorAlert = providerState.emails.find((email) => email.template === "snooze-operator-new-order");
   assert.equal(operatorAlert.email, "operations@example.com");
   assert.equal(operatorAlert.serviceZip, "80202");
@@ -512,12 +531,51 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(orderResponse.status, 200);
   const order = await orderResponse.json();
   assert.equal(order.paymentStatus, "confirmed");
+  assert.equal(order.referenceType, "order");
+  assert.equal(order.financialState, "refunded");
   assert.equal(order.orderStatus, "paid_pending_review");
   assert.equal(order.supportEmail, "support@snoozesupply.co");
   assert.equal(order.deliveryStatus, "pending");
   assert.equal(order.totals.discountAmount, 1000);
   assert.equal(order.totals.totalAmount, 1720);
+  assert.equal(order.totals.chargedAmount, 1720);
+  assert.equal(order.totals.netPaidAmount, 1620);
   assert.equal(order.items.reduce((sum, item) => sum + Number(item.quantity), 0), 2);
+
+  const missingFlowStatusAccess = await callApi(worker, env, "/api/v1/orders/status-access", {
+    method: "POST",
+    body: { sessionId: "cs_test_checkout123" }
+  });
+  assert.equal(missingFlowStatusAccess.status, 401);
+  const mismatchedStatusAccess = await callApi(worker, env, "/api/v1/orders/status-access", {
+    method: "POST",
+    cookie,
+    body: { sessionId: "cs_test_someoneelse123" }
+  });
+  assert.equal(mismatchedStatusAccess.status, 409);
+  const statusAccessResponse = await callApi(worker, env, "/api/v1/orders/status-access", {
+    method: "POST",
+    cookie,
+    body: { sessionId: "cs_test_checkout123" }
+  });
+  assert.equal(statusAccessResponse.status, 200, await statusAccessResponse.clone().text());
+  const firstBrowserStatusToken = (await statusAccessResponse.json()).token;
+  assert.match(firstBrowserStatusToken, /^ost_[A-Za-z0-9_-]{40,100}$/);
+  assert.notEqual(firstBrowserStatusToken, emailStatusToken);
+  const rotatedStatusAccessResponse = await callApi(worker, env, "/api/v1/orders/status-access", {
+    method: "POST",
+    cookie,
+    body: { sessionId: "cs_test_checkout123" }
+  });
+  assert.equal(rotatedStatusAccessResponse.status, 200, await rotatedStatusAccessResponse.clone().text());
+  const browserStatusToken = (await rotatedStatusAccessResponse.json()).token;
+  assert.notEqual(browserStatusToken, firstBrowserStatusToken);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM order_status_tokens WHERE purpose = 'browser' AND revoked_at IS NULL").get().count, 1);
+  const rotatedBrowserStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${firstBrowserStatusToken}` }
+  });
+  assert.equal(rotatedBrowserStatus.status, 401);
 
   const unauthorizedOperations = await callApi(worker, env, "/api/v1/internal/orders", { method: "GET" });
   assert.equal(unauthorizedOperations.status, 401);
@@ -605,6 +663,109 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   );
   const deliveredOrderResponse = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
   assert.equal((await deliveredOrderResponse.json()).orderStatus, "delivered");
+
+  native.prepare("UPDATE checkout_flows SET expires_at = ?").run(Date.now() - 1);
+  const expiredFlowStatus = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
+  assert.equal(expiredFlowStatus.status, 401);
+  const browserTokenStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${browserStatusToken}` }
+  });
+  assert.equal(browserTokenStatus.status, 200, await browserTokenStatus.clone().text());
+  const durableStatus = await browserTokenStatus.json();
+  assert.deepEqual(Object.keys(durableStatus).sort(), [
+    "deliveryDay", "deliveryStatus", "financialState", "items", "mode", "orderStatus",
+    "paymentStatus", "reference", "referenceType", "scheduledAt", "supportEmail", "totals"
+  ]);
+  assert.equal(durableStatus.reference, order.reference);
+  assert.equal(durableStatus.orderStatus, "delivered");
+  assert.doesNotMatch(JSON.stringify(durableStatus), /ada@example\.com|123 Main Street|pi_checkout123|cs_test_checkout123/i);
+  const emailTokenStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${emailStatusToken}` }
+  });
+  assert.equal(emailTokenStatus.status, 200);
+  native.prepare("UPDATE order_status_tokens SET expires_at = ? WHERE token_hash = ?").run(Date.now() - 1, await sha256(emailStatusToken));
+  const expiredTokenStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${emailStatusToken}` }
+  });
+  assert.equal(expiredTokenStatus.status, 401);
+  const randomTokenStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ost_${"x".repeat(43)}` }
+  });
+  assert.equal(randomTokenStatus.status, 401);
+  const reissuedStatusAccess = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/status-access`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: { action: "reissue", purpose: "email" }
+  });
+  assert.equal(reissuedStatusAccess.status, 200, await reissuedStatusAccess.clone().text());
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM order_status_tokens WHERE order_id = ? AND purpose = 'email' AND revoked_at IS NULL").get(orderId).count, 1);
+  const ambiguousReissue = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/status-access`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: { action: "reissue", purpose: "all" }
+  });
+  assert.equal(ambiguousReissue.status, 400);
+  assert.equal((await ambiguousReissue.json()).error, "invalid_status_access_reissue_purpose");
+  native.prepare("UPDATE checkout_flows SET expires_at = ?").run(Date.now() + 60 * 60 * 1000);
+  const originalDb = env.DB;
+  let injectedBrowserRevocation = false;
+  env.DB = {
+    prepare: (...args) => originalDb.prepare(...args),
+    batch: async (statements) => {
+      if (!injectedBrowserRevocation) {
+        injectedBrowserRevocation = true;
+        native.prepare("UPDATE orders SET browser_status_access_disabled_at = ? WHERE id = ?")
+          .run(Date.now(), orderId);
+      }
+      return originalDb.batch(statements);
+    }
+  };
+  const racedBootstrap = await callApi(worker, env, "/api/v1/orders/status-access", {
+    method: "POST",
+    cookie,
+    body: { sessionId: "cs_test_checkout123" }
+  });
+  env.DB = originalDb;
+  assert.equal(racedBootstrap.status, 403, await racedBootstrap.clone().text());
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM order_status_tokens WHERE order_id = ? AND purpose = 'browser' AND revoked_at IS NULL").get(orderId).count, 0);
+
+  const racedBrowserToken = `ost_${"r".repeat(43)}`;
+  native.prepare(`
+    INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+    VALUES ('raced_browser_token', ?, ?, 'browser', ?, ?)
+  `).run(orderId, await sha256(racedBrowserToken), Date.now(), Date.now() + 60 * 60 * 1000);
+  const racedBrowserStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${racedBrowserToken}` }
+  });
+  assert.equal(racedBrowserStatus.status, 401);
+  const revokedAccess = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/status-access`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: { action: "revoke", purpose: "all" }
+  });
+  assert.equal(revokedAccess.status, 200, await revokedAccess.clone().text());
+  assert.equal((await revokedAccess.json()).revoked, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'order.status_access_%'").get(orderId).count, 2);
+  assert.ok(native.prepare("SELECT browser_status_access_disabled_at FROM orders WHERE id = ?").get(orderId).browser_status_access_disabled_at > 0);
+  const revokedFlowStatus = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
+  assert.equal(revokedFlowStatus.status, 403);
+  assert.equal((await revokedFlowStatus.json()).error, "order_status_browser_disabled");
+  const revokedBootstrap = await callApi(worker, env, "/api/v1/orders/status-access", {
+    method: "POST",
+    cookie,
+    body: { sessionId: "cs_test_checkout123" }
+  });
+  assert.equal(revokedBootstrap.status, 403);
+  const revokedTokenStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${browserStatusToken}` }
+  });
+  assert.equal(revokedTokenStatus.status, 401);
 
   const partialRefundEvent = JSON.stringify({
     id: "evt_partialrefund123",
@@ -706,6 +867,72 @@ test("Stripe webhook leases and exhausted attempts remain retryable and escalate
     native.close();
   });
 
+  native.exec(`
+    CREATE TRIGGER fail_durable_event_once
+    BEFORE UPDATE ON payment_events
+    WHEN NEW.event_id = 'evt_durable123' AND NEW.status = 'ignored'
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated_processing_failure');
+    END;
+  `);
+  const durableEvent = JSON.stringify({
+    id: "evt_durable123",
+    type: "customer.created",
+    livemode: false,
+    data: { object: { id: "cus_durable123" } }
+  });
+  const failedDurableIngress = await signedStripeRequest(worker, env, durableEvent);
+  assert.equal(failedDurableIngress.status, 500);
+  const durableInbox = native.prepare("SELECT status, payload_cipher, payload_hash, next_attempt_at FROM payment_events WHERE event_id = 'evt_durable123'").get();
+  assert.equal(durableInbox.status, "failed");
+  assert.ok(durableInbox.payload_cipher.length > 20);
+  assert.doesNotMatch(durableInbox.payload_cipher, /customer\.created|cus_durable123/);
+  assert.equal(durableInbox.payload_hash, await sha256(durableEvent));
+  native.exec("DROP TRIGGER fail_durable_event_once");
+  native.prepare("UPDATE payment_events SET next_attempt_at = ? WHERE event_id = 'evt_durable123'").run(Date.now() - 1);
+  const durableRecovery = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(durableRecovery.status, 200, await durableRecovery.clone().text());
+  assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_durable123'").get().status, "ignored");
+  native.prepare(`
+    UPDATE payment_events
+    SET payload_cipher = NULL, payload_iv = NULL, pii_key_version = NULL, payload_delete_at = NULL
+    WHERE event_id = 'evt_durable123'
+  `).run();
+  const completedRedelivery = await signedStripeRequest(worker, env, durableEvent);
+  assert.equal(completedRedelivery.status, 200, await completedRedelivery.clone().text());
+  assert.equal(native.prepare("SELECT payload_cipher FROM payment_events WHERE event_id = 'evt_durable123'").get().payload_cipher, null);
+
+  native.exec(`
+    CREATE TRIGGER fail_operator_event_once
+    BEFORE UPDATE ON payment_events
+    WHEN NEW.event_id = 'evt_operator123' AND NEW.status = 'ignored'
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated_operator_recovery');
+    END;
+  `);
+  const operatorEvent = JSON.stringify({
+    id: "evt_operator123",
+    type: "customer.updated",
+    livemode: false,
+    data: { object: { id: "cus_operator123" } }
+  });
+  assert.equal((await signedStripeRequest(worker, env, operatorEvent)).status, 500);
+  native.exec("DROP TRIGGER fail_operator_event_once");
+  const unauthorizedReplay = await callApi(worker, env, "/api/v1/internal/payment-events/evt_operator123/retry", { method: "POST", body: {} });
+  assert.equal(unauthorizedReplay.status, 401);
+  const operatorReplay = await callApi(worker, env, "/api/v1/internal/payment-events/evt_operator123/retry", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: {}
+  });
+  assert.equal(operatorReplay.status, 200, await operatorReplay.clone().text());
+  assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_operator123'").get().status, "ignored");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_operator123' AND action = 'payment.webhook_recovery_started'").get().count, 1);
+
   const leaseEvent = JSON.stringify({
     id: "evt_lease123",
     type: "checkout.session.completed",
@@ -721,6 +948,45 @@ test("Stripe webhook leases and exhausted attempts remain retryable and escalate
   assert.equal(leaseResponse.status, 503);
   assert.equal((await leaseResponse.json()).error, "webhook_processing_pending");
   assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_lease123'").get().status, "processing");
+  const activeLeaseReplay = await callApi(worker, env, "/api/v1/internal/payment-events/evt_lease123/retry", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: {}
+  });
+  assert.equal(activeLeaseReplay.status, 409);
+  assert.equal((await activeLeaseReplay.json()).error, "payment_event_processing");
+  assert.equal(native.prepare("SELECT attempts FROM payment_events WHERE event_id = 'evt_lease123'").get().attempts, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_lease123' AND action = 'payment.webhook_recovery_started'").get().count, 0);
+
+  const corruptReceivedAt = Date.now() - 10 * 60 * 1000;
+  native.prepare(`
+    INSERT INTO payment_events (
+      provider, event_id, event_type, object_ref, livemode, payload_hash, status, received_at,
+      attempts, last_attempt_at, payload_cipher, payload_iv, pii_key_version, payload_delete_at
+    ) VALUES ('stripe', 'evt_corruptstale123', 'customer.updated', 'cus_corruptstale123', 0, ?, 'processing', ?, 23, ?, 'corrupt', 'corrupt', 1, ?)
+  `).run("f".repeat(64), corruptReceivedAt, corruptReceivedAt, Date.now() + 60 * 60 * 1000);
+  const corruptRecovery = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(corruptRecovery.status, 200, await corruptRecovery.clone().text());
+  assert.deepEqual({ ...native.prepare("SELECT status, attempts, error_code, next_attempt_at FROM payment_events WHERE event_id = 'evt_corruptstale123'").get() }, {
+    status: "failed",
+    attempts: 24,
+    error_code: "webhook_attempts_exhausted",
+    next_attempt_at: null
+  });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_corruptstale123' AND action = 'payment.webhook_attempts_exhausted'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_corruptstale123'").get().count, 1);
+  const repeatCorruptRecovery = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(repeatCorruptRecovery.status, 200, await repeatCorruptRecovery.clone().text());
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_corruptstale123' AND action = 'payment.webhook_attempts_exhausted'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_corruptstale123'").get().count, 1);
 
   const finalLeaseEvent = JSON.stringify({
     id: "evt_finallease123",
@@ -773,12 +1039,12 @@ test("Stripe webhook leases and exhausted attempts remain retryable and escalate
   assert.equal(exhaustedRow.status, "failed");
   assert.equal(exhaustedRow.attempts, 24);
   assert.equal(exhaustedRow.error_code, "webhook_attempts_exhausted");
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'payment.webhook_attempts_exhausted'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_exhausted123' AND action = 'payment.webhook_attempts_exhausted'").get().count, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_exhausted123'").get().count, 1);
 
   const replay = await signedStripeRequest(worker, env, exhaustedEvent);
   assert.equal(replay.status, 503);
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'payment.webhook_attempts_exhausted'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_exhausted123' AND action = 'payment.webhook_attempts_exhausted'").get().count, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_exhausted123'").get().count, 1);
 
   const legacyPartialEvent = JSON.stringify({
@@ -825,11 +1091,13 @@ test("maintenance converts a paid expiring Checkout into an ops-visible non-rout
   assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "consumed");
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
   const exceptionOrder = native.prepare(`
-    SELECT id, status, provider_payment_ref, subtotal_amount, delivery_amount, tax_amount, total_amount
+    SELECT id, status, provider_payment_ref, payment_amount_authority,
+      subtotal_amount, delivery_amount, tax_amount, total_amount
     FROM orders WHERE checkout_id = ?
   `).get(seeded.checkoutId);
   assert.equal(exceptionOrder.status, "paid_exception");
   assert.equal(exceptionOrder.provider_payment_ref, "pi_paid123");
+  assert.equal(exceptionOrder.payment_amount_authority, "provider_reported");
   assert.deepEqual(
     {
       subtotal_amount: exceptionOrder.subtotal_amount,
@@ -843,6 +1111,22 @@ test("maintenance converts a paid expiring Checkout into an ops-visible non-rout
   assert.equal(exceptionDelivery.status, "cancelled");
   assert.equal(exceptionDelivery.failed_reason, "payment_confirmed_during_expiry_reconciliation");
   assert.equal(native.prepare("SELECT quantity FROM order_items WHERE order_id = ?").get(exceptionOrder.id).quantity, 2);
+  const exceptionNotice = providerState.emails.find((email) => email.template === "snooze-order-paid-exception");
+  assert.equal(exceptionNotice.email, "ada@example.com");
+  assert.match(exceptionNotice.statusUrl, /^https:\/\/shop\.example\.com\/order-confirmation\.html\?ref=SS-[A-F0-9]{12}#token=ost_/);
+  const exceptionStatusToken = new URLSearchParams(new URL(exceptionNotice.statusUrl).hash.slice(1)).get("token");
+  assert.equal(native.prepare("SELECT purpose FROM order_status_tokens WHERE order_id = ?").get(exceptionOrder.id).purpose, "email");
+  const publicExceptionResponse = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${exceptionStatusToken}` }
+  });
+  assert.equal(publicExceptionResponse.status, 200, await publicExceptionResponse.clone().text());
+  const publicException = await publicExceptionResponse.json();
+  assert.equal(publicException.paymentStatus, "paid_exception");
+  assert.equal(publicException.financialState, "exception");
+  assert.equal(publicException.totals.reportedChargedAmount, 2700);
+  assert.equal(publicException.totals.subtotalAmount, null);
+  assert.equal(publicException.items.length, 0);
 
   const ops = await callApi(worker, env, "/api/v1/internal/orders?status=paid_exception", {
     method: "GET",
@@ -905,6 +1189,42 @@ test("maintenance releases stock only after Stripe confirms an unpaid session is
   assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "expired");
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 0);
+});
+
+test("paid exceptions do not label a local fallback total as provider-reported", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 33).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "missingtotal123");
+  const providerState = { emails: [] };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = expiryProviderFetch(providerState, seeded, "paid", { omitAmountTotal: true });
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const maintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(maintenance.status, 200, await maintenance.clone().text());
+  const order = native.prepare("SELECT id, total_amount, payment_amount_authority FROM orders WHERE checkout_id = ?").get(seeded.checkoutId);
+  assert.equal(order.total_amount, 2500);
+  assert.equal(order.payment_amount_authority, "local_fallback");
+  const notice = providerState.emails.find((email) => email.template === "snooze-order-paid-exception");
+  const token = new URLSearchParams(new URL(notice.statusUrl).hash.slice(1)).get("token");
+  const response = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  assert.equal(response.status, 200, await response.clone().text());
+  const status = await response.json();
+  assert.equal(status.financialState, "exception");
+  assert.equal(status.totals.reportedChargedAmount, null);
 });
 
 test("maintenance preserves ambiguous provider sessions and readiness blocks on stale recovery", async (context) => {
@@ -1172,7 +1492,7 @@ async function seedCreatedCheckout(database, encodedKey, now, suffix) {
   return { checkoutId, flowId, sessionId, customerRef: `cus_${suffix}` };
 }
 
-function expiryProviderFetch(state, seeded, paymentState) {
+function expiryProviderFetch(state, seeded, paymentState, options = {}) {
   const session = (status, paymentStatus) => ({
     id: seeded.sessionId,
     client_reference_id: seeded.checkoutId,
@@ -1187,7 +1507,7 @@ function expiryProviderFetch(state, seeded, paymentState) {
     automatic_tax: { enabled: true, status: "complete" },
     currency: "usd",
     amount_subtotal: 2500,
-    amount_total: 2700,
+    amount_total: options.omitAmountTotal ? undefined : 2700,
     total_details: { amount_discount: 0, amount_tax: 200 }
   });
   return async (url, options = {}) => {

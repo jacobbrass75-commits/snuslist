@@ -8,6 +8,7 @@ import {
   jsonResponse,
   piiKeyForVersion,
   policyReleaseVersionsMatch,
+  randomToken,
   readJson,
   sha256
 } from "./lib.js";
@@ -15,6 +16,7 @@ import { paymentAdapter } from "./payments/index.js";
 
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
+const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 export async function subscriptionStatus(request, env) {
   const token = validateManageToken((await readJson(request))?.token);
@@ -296,12 +298,18 @@ async function createRenewalOrder(subscription, renewal, invoice, event, env) {
   const operatorId = crypto.randomUUID();
   const orderReference = publicOrderReference(orderId);
   const operationsUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`;
+  const statusToken = `ost_${randomToken()}`;
+  const statusTokenHash = await sha256(statusToken);
+  const statusTokenId = crypto.randomUUID();
+  const statusTokenExpiresAt = now + ORDER_STATUS_TOKEN_TTL_MS;
+  const statusUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(statusToken)}`;
   const [confirmation, operator] = await Promise.all([
     encryptText(JSON.stringify({
       template: "snooze-order-confirmation", email, recipientName, orderReference,
       items: renewal.items.map((item) => ({ sku: item.sku, name: item.product_name, quantity: item.quantity, unitAmount: item.unit_amount })),
       totals: { subtotalAmount: renewal.subtotalAmount, discountAmount: 0, deliveryAmount: renewal.deliveryAmount, taxAmount: renewal.taxAmount, totalAmount: renewal.totalAmount, currency: "usd" },
       mode: "subscription_renewal", cadenceDays: subscription.cadence_days,
+      statusUrl,
       message: "Your monthly renewal payment is confirmed. Delivery is not scheduled until the route team completes its review."
     }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${confirmationId}`),
     encryptText(JSON.stringify({
@@ -324,9 +332,9 @@ async function createRenewalOrder(subscription, renewal, invoice, event, env) {
         recipient_name_cipher, recipient_name_iv, customer_email_cipher, customer_email_iv,
         customer_phone_cipher, customer_phone_iv, delivery_address_cipher, delivery_address_iv, pii_key_version,
         service_zip, age_verification_ref, source_retail_location_id, status,
-        subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
+        payment_amount_authority, subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
         privacy_policy_version, terms_version, created_at, updated_at, retention_delete_at
-      ) VALUES (?, NULL, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_pending_review', ?, 0, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
+      ) VALUES (?, NULL, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_pending_review', 'provider_reported', ?, 0, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
     `).bind(
       orderId, subscription.id, paymentRef, invoiceRef, nameEncrypted.cipher, nameEncrypted.iv,
       emailEncrypted.cipher, emailEncrypted.iv, phoneEncrypted.cipher, phoneEncrypted.iv,
@@ -335,6 +343,10 @@ async function createRenewalOrder(subscription, renewal, invoice, event, env) {
       renewal.subtotalAmount, renewal.deliveryAmount, renewal.taxAmount, renewal.totalAmount,
       subscription.privacy_policy_version, subscription.terms_version, now, now, now + RETENTION_MS
     ),
+    env.DB.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+      VALUES (?, ?, ?, 'email', ?, ?)
+    `).bind(statusTokenId, orderId, statusTokenHash, now, statusTokenExpiresAt),
     env.DB.prepare(`
       INSERT INTO deliveries (
         id, order_id, invoice_number, order_received_at, status, delivery_address_cipher, delivery_address_iv,
@@ -390,12 +402,42 @@ async function markRenewalPaidException(subscription, invoice, eventId, value, e
     env
   );
   if (pausedState.status !== "paused") throw codedError("subscription_pause_unconfirmed");
-  const outboxId = crypto.randomUUID();
-  const payload = await encryptText(JSON.stringify({
+  const orderId = crypto.randomUUID();
+  const orderReference = publicOrderReference(orderId);
+  const key = piiKeyForVersion(env, subscription.pii_key_version);
+  const [recipientName, email, phone, addressText] = await Promise.all([
+    decryptText(subscription.recipient_name_cipher, subscription.recipient_name_iv, key, `subscription:${subscription.id}:recipient-name`),
+    decryptText(subscription.customer_email_cipher, subscription.customer_email_iv, key, `subscription:${subscription.id}:email`),
+    decryptText(subscription.customer_phone_cipher, subscription.customer_phone_iv, key, `subscription:${subscription.id}:phone`),
+    decryptText(subscription.delivery_address_cipher, subscription.delivery_address_iv, key, `subscription:${subscription.id}:address`)
+  ]);
+  const [nameEncrypted, emailEncrypted, phoneEncrypted, addressEncrypted] = await Promise.all([
+    encryptText(recipientName, env.PII_ENCRYPTION_KEY, `order:${orderId}:recipient-name`),
+    encryptText(email, env.PII_ENCRYPTION_KEY, `order:${orderId}:email`),
+    encryptText(phone, env.PII_ENCRYPTION_KEY, `order:${orderId}:phone`),
+    encryptText(addressText, env.PII_ENCRYPTION_KEY, `order:${orderId}:address`)
+  ]);
+  const operatorOutboxId = crypto.randomUUID();
+  const customerOutboxId = crypto.randomUUID();
+  const statusToken = `ost_${randomToken()}`;
+  const statusTokenId = crypto.randomUUID();
+  const statusTokenExpiresAt = now + ORDER_STATUS_TOKEN_TTL_MS;
+  const statusUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(statusToken)}`;
+  const [operatorPayload, customerPayload] = await Promise.all([
+    encryptText(JSON.stringify({
     template: "snooze-operator-paid-exception", email: env.OPERATIONS_EMAIL,
-    checkoutReference: publicSubscriptionReference(subscription.id), invoiceRef, eventId, code,
+    checkoutReference: publicSubscriptionReference(subscription.id), orderReference, invoiceRef, eventId, code,
     operationsUrl: `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`
-  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
+    }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${operatorOutboxId}`),
+    encryptText(JSON.stringify({
+      template: "snooze-order-paid-exception",
+      email,
+      orderReference,
+      statusUrl,
+      paymentStatus: "paid_exception",
+      message: "Your monthly renewal charge requires manual review. Collection is paused and no delivery is scheduled. Do not pay again; use this secure link for the case status."
+    }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${customerOutboxId}`)
+  ]);
   await env.DB.batch([
     env.DB.prepare(`
       INSERT INTO subscription_renewal_claims (
@@ -404,15 +446,49 @@ async function markRenewalPaidException(subscription, invoice, eventId, value, e
       ) VALUES (?, ?, ?, ?, ?, 'usd', 0, 'paid', 'paid_exception', ?, ?, ?)
       ON CONFLICT(provider_invoice_ref) DO NOTHING
     `).bind(invoiceRef, subscription.id, eventId, paymentRef, amountTotal, code, now, now),
+    env.DB.prepare(`
+      INSERT INTO orders (
+        id, checkout_id, subscription_id, payment_provider, provider_payment_ref, provider_invoice_ref,
+        recipient_name_cipher, recipient_name_iv, customer_email_cipher, customer_email_iv,
+        customer_phone_cipher, customer_phone_iv, delivery_address_cipher, delivery_address_iv, pii_key_version,
+        service_zip, age_verification_ref, source_retail_location_id, status, payment_amount_authority,
+        payment_breakdown_authority,
+        subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
+        privacy_policy_version, terms_version, created_at, updated_at, retention_delete_at
+      ) VALUES (?, NULL, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_exception', 'provider_reported', 'unavailable', ?, 0, 0, 0, ?, 'usd', ?, ?, ?, ?, ?)
+    `).bind(
+      orderId, subscription.id, paymentRef, invoiceRef,
+      nameEncrypted.cipher, nameEncrypted.iv, emailEncrypted.cipher, emailEncrypted.iv,
+      phoneEncrypted.cipher, phoneEncrypted.iv, addressEncrypted.cipher, addressEncrypted.iv,
+      Number(env.PII_KEY_VERSION || 1), subscription.service_zip, subscription.age_verification_ref,
+      subscription.source_retail_location_id, amountTotal, amountTotal,
+      subscription.privacy_policy_version, subscription.terms_version, now, now, now + RETENTION_MS
+    ),
+    env.DB.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+      VALUES (?, ?, ?, 'email', ?, ?)
+    `).bind(statusTokenId, orderId, await sha256(statusToken), now, statusTokenExpiresAt),
+    env.DB.prepare(`
+      INSERT INTO deliveries (
+        id, order_id, invoice_number, order_received_at, status, failed_reason,
+        delivery_address_cipher, delivery_address_iv, pii_key_version, created_at, updated_at, retention_delete_at
+      ) VALUES (?, ?, ?, ?, 'cancelled', ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      crypto.randomUUID(), orderId, orderReference, now, code,
+      addressEncrypted.cipher, addressEncrypted.iv, Number(env.PII_KEY_VERSION || 1), now, now, now + RETENTION_MS
+    ),
     env.DB.prepare("UPDATE subscriptions SET status = 'paused', next_charge_at = NULL, updated_at = ? WHERE id = ?")
       .bind(now, subscription.id),
     env.DB.prepare("UPDATE payment_events SET status = 'processed', processed_at = ?, error_code = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(now, code, eventId),
     env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, 'payment:webhook', 'subscription.renewal_paid_exception', 'subscription', ?, ?, ?)")
-      .bind(crypto.randomUUID(), subscription.id, JSON.stringify({ invoiceRef, eventId, code, collectionPaused: true }), now),
-    outboxInsert(env, outboxId, invoiceRef, "operator_paid_exception", payload, now)
+      .bind(crypto.randomUUID(), subscription.id, JSON.stringify({ invoiceRef, eventId, code, collectionPaused: true, orderId }), now),
+    env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, 'payment:webhook', 'order.paid_exception', 'order', ?, ?, ?)")
+      .bind(crypto.randomUUID(), orderId, JSON.stringify({ subscriptionId: subscription.id, invoiceRef, eventId, code, collectionPaused: true, deliveryStatus: "cancelled" }), now),
+    outboxInsert(env, operatorOutboxId, invoiceRef, "operator_paid_exception", operatorPayload, now),
+    outboxInsert(env, customerOutboxId, orderId, "order_confirmation", customerPayload, now)
   ]);
-  return [outboxId];
+  return [operatorOutboxId, customerOutboxId];
 }
 
 async function findSubscriptionByToken(token, env) {

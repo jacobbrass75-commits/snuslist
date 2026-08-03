@@ -40,6 +40,8 @@ const MAINTENANCE_HEARTBEAT_MAX_AGE_MS = 15 * 60 * 1000;
 const FULFILLMENT_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const PROVIDER_SESSION_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
+const PAYMENT_EVENT_PAYLOAD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 export async function getCommerceState(env, now = Date.now(), requiredThrough = now, reservedCheckoutId = null) {
   const operationalThrough = Math.max(requiredThrough, now + DELIVERY_OPERATING_HORIZON_MS);
@@ -94,6 +96,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
         SELECT pii_key_version FROM waitlist_members WHERE email_cipher IS NOT NULL OR first_name_cipher IS NOT NULL
         UNION SELECT pii_key_version FROM waitlist_outbox WHERE payload_cipher IS NOT NULL
         UNION SELECT pii_key_version FROM commerce_outbox WHERE payload_cipher IS NOT NULL
+        UNION SELECT pii_key_version FROM payment_events WHERE payload_cipher IS NOT NULL
         UNION SELECT pii_key_version FROM orders
           WHERE delivery_address_cipher IS NOT NULL OR customer_email_cipher IS NOT NULL OR recipient_name_cipher IS NOT NULL OR customer_phone_cipher IS NOT NULL
         UNION SELECT pii_key_version FROM deliveries WHERE delivery_address_cipher IS NOT NULL
@@ -1050,25 +1053,64 @@ export async function handleStripeWebhook(request, env, ctx) {
   const expectedLivemode = env.PAYMENT_EXPECT_LIVEMODE === "true";
   if (Boolean(event.livemode) !== expectedLivemode) throw httpError(400, "webhook_livemode_mismatch", "Invalid webhook mode.");
 
-  const insert = await env.DB.prepare(`
-    INSERT INTO payment_events (
-      provider, event_id, event_type, checkout_id, object_ref, livemode, payload_hash, status, received_at, attempts
-    ) VALUES ('stripe', ?, ?, NULL, ?, ?, ?, 'received', ?, 0)
-    ON CONFLICT(provider, event_id) DO NOTHING
-  `).bind(event.id, event.type, object.id, event.livemode ? 1 : 0, payloadHash, Date.now()).run();
-  if (!insert.meta?.changes) {
-    const existing = await env.DB.prepare("SELECT payload_hash, status FROM payment_events WHERE provider = 'stripe' AND event_id = ?").bind(event.id).first();
-    if (existing?.payload_hash !== payloadHash) throw httpError(400, "webhook_payload_conflict", "Conflicting webhook payload.");
-    if (["processed", "ignored"].includes(existing?.status)) return jsonResponse({ received: true });
+  const receivedAt = Date.now();
+  const keyVersion = Number(env.PII_KEY_VERSION);
+  if (!Number.isInteger(keyVersion) || keyVersion < 1) {
+    throw httpError(503, "webhook_recovery_unconfigured", "Webhook recovery is not configured.");
+  }
+  let encryptedPayload;
+  try {
+    encryptedPayload = await encryptText(rawBody, piiKeyForVersion(env, keyVersion), `payment-event:${event.id}`);
+  } catch {
+    throw httpError(503, "webhook_recovery_unconfigured", "Webhook recovery is not configured.");
   }
 
+  const insert = await env.DB.prepare(`
+    INSERT INTO payment_events (
+      provider, event_id, event_type, checkout_id, object_ref, livemode, payload_hash, status, received_at, attempts,
+      payload_cipher, payload_iv, pii_key_version, payload_delete_at, next_attempt_at
+    ) VALUES ('stripe', ?, ?, NULL, ?, ?, ?, 'received', ?, 0, ?, ?, ?, ?, ?)
+    ON CONFLICT(provider, event_id) DO NOTHING
+  `).bind(
+    event.id, event.type, object.id, event.livemode ? 1 : 0, payloadHash, receivedAt,
+    encryptedPayload.cipher, encryptedPayload.iv, keyVersion, receivedAt + PAYMENT_EVENT_PAYLOAD_RETENTION_MS, receivedAt
+  ).run();
+  if (!insert.meta?.changes) {
+    const existing = await env.DB.prepare(`
+      SELECT payload_hash, status, payload_cipher, received_at
+      FROM payment_events WHERE provider = 'stripe' AND event_id = ?
+    `).bind(event.id).first();
+    if (existing?.payload_hash !== payloadHash) throw httpError(400, "webhook_payload_conflict", "Conflicting webhook payload.");
+    if (["processed", "ignored"].includes(existing?.status)) return jsonResponse({ received: true });
+    if (!existing.payload_cipher) {
+      await env.DB.prepare(`
+        UPDATE payment_events SET payload_cipher = ?, payload_iv = ?, pii_key_version = ?, payload_delete_at = ?
+        WHERE provider = 'stripe' AND event_id = ? AND payload_hash = ? AND payload_cipher IS NULL
+          AND status NOT IN ('processed', 'ignored')
+      `).bind(
+        encryptedPayload.cipher, encryptedPayload.iv, keyVersion,
+        Number(existing.received_at) + PAYMENT_EVENT_PAYLOAD_RETENTION_MS, event.id, payloadHash
+      ).run();
+    }
+    await env.DB.prepare(`
+      UPDATE payment_events SET next_attempt_at = ?
+      WHERE provider = 'stripe' AND event_id = ? AND status NOT IN ('processed', 'ignored')
+    `).bind(receivedAt, event.id).run();
+  }
+
+  return processStripeEvent(event, env, ctx);
+}
+
+async function processStripeEvent(event, env, ctx) {
+  const claimAt = Date.now();
   const claim = await env.DB.prepare(`
-    UPDATE payment_events SET status = 'processing', attempts = attempts + 1, last_attempt_at = ?
+    UPDATE payment_events SET status = 'processing', attempts = attempts + 1, last_attempt_at = ?, next_attempt_at = NULL
     WHERE provider = 'stripe' AND event_id = ?
       AND (status IN ('received', 'failed') OR (status = 'processing' AND last_attempt_at < ?))
+      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
       AND attempts < 24
-    RETURNING event_id
-  `).bind(Date.now(), event.id, Date.now() - 5 * 60 * 1000).first();
+    RETURNING event_id, attempts
+  `).bind(claimAt, event.id, claimAt - 5 * 60 * 1000, claimAt).first();
   if (!claim) return rejectUnclaimedPaymentEvent(event, env, ctx);
 
   try {
@@ -1096,10 +1138,201 @@ export async function handleStripeWebhook(request, env, ctx) {
     if (outboxIds.length) ctx?.waitUntil(Promise.all(outboxIds.map((id) => processCommerceOutbox(env, id))));
     return jsonResponse({ received: true });
   } catch (error) {
-    await env.DB.prepare("UPDATE payment_events SET status = 'failed', error_code = ? WHERE provider = 'stripe' AND event_id = ?")
-      .bind(boundedCode(error?.code || "processing_failed"), event.id).run();
+    const delay = Math.min(6 * 60 * 60 * 1000, 30 * 1000 * (2 ** Math.max(0, Number(claim.attempts || 1) - 1)));
+    await env.DB.prepare(`
+      UPDATE payment_events SET status = 'failed', error_code = ?, next_attempt_at = ?
+      WHERE provider = 'stripe' AND event_id = ? AND status = 'processing' AND attempts = ? AND last_attempt_at = ?
+    `).bind(
+      boundedCode(error?.code || "processing_failed"), Date.now() + delay,
+      event.id, Number(claim.attempts), claimAt
+    ).run();
+    if (Number(claim.attempts || 0) >= 24) return rejectUnclaimedPaymentEvent(event, env, ctx);
     throw error;
   }
+}
+
+export async function retryStoredStripeEvent(env, eventId, ctx) {
+  if (!/^evt_[A-Za-z0-9]+$/.test(eventId || "")) throw httpError(400, "invalid_payment_event", "Invalid payment event reference.");
+  const current = await env.DB.prepare(`
+    SELECT status, last_attempt_at FROM payment_events WHERE provider = 'stripe' AND event_id = ?
+  `).bind(eventId).first();
+  if (!current) throw httpError(404, "payment_event_not_found", "Payment event not found.");
+  if (["processed", "ignored"].includes(current.status)) {
+    return { eventId, status: current.status, alreadyComplete: true };
+  }
+  const now = Date.now();
+  const staleBefore = now - 5 * 60 * 1000;
+  if (current.status === "processing" && Number(current.last_attempt_at || 0) >= staleBefore) {
+    throw httpError(409, "payment_event_processing", "This payment event is already being processed.");
+  }
+  const { row, event } = await loadVerifiedStoredStripeEvent(env, eventId);
+  const rearmed = await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE payment_events SET status = 'received', attempts = 0, last_attempt_at = NULL, processed_at = NULL,
+        error_code = NULL, next_attempt_at = ?
+      WHERE provider = 'stripe' AND event_id = ?
+        AND (status IN ('received', 'failed') OR (status = 'processing' AND COALESCE(last_attempt_at, 0) < ?))
+    `).bind(now, eventId, staleBefore),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      SELECT ?, 'operator:route-desk', 'payment.webhook_recovery_started', 'payment_event', ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM payment_events
+        WHERE provider = 'stripe' AND event_id = ? AND status = 'received'
+          AND attempts = 0 AND next_attempt_at = ?
+      )
+    `).bind(crypto.randomUUID(), eventId, JSON.stringify({
+      eventType: row.event_type,
+      objectRef: row.object_ref,
+      priorAttempts: Number(row.attempts || 0),
+      priorErrorCode: row.error_code || null
+    }), now, eventId, now)
+  ]);
+  if (Number(rearmed[0]?.meta?.changes || 0) !== 1) {
+    const raced = await env.DB.prepare("SELECT status FROM payment_events WHERE provider = 'stripe' AND event_id = ?")
+      .bind(eventId).first();
+    if (["processed", "ignored"].includes(raced?.status)) {
+      return { eventId, status: raced.status, alreadyComplete: true };
+    }
+    throw httpError(409, "payment_event_processing", "This payment event is already being processed.");
+  }
+  await processStripeEvent(event, env, ctx);
+  const recovered = await env.DB.prepare("SELECT status, attempts, error_code FROM payment_events WHERE provider = 'stripe' AND event_id = ?")
+    .bind(eventId).first();
+  return {
+    eventId,
+    status: recovered?.status || "unknown",
+    attempts: Number(recovered?.attempts || 0),
+    errorCode: recovered?.error_code || null,
+    alreadyComplete: false
+  };
+}
+
+export async function processDueStripeEvents(env, ctx, limit = 4) {
+  const now = Date.now();
+  const due = await env.DB.prepare(`
+    SELECT event_id, event_type, object_ref, status, attempts, last_attempt_at FROM payment_events
+    WHERE provider = 'stripe' AND payload_cipher IS NOT NULL AND attempts <= 24
+      AND COALESCE(error_code, '') != 'webhook_attempts_exhausted'
+      AND (
+        (status IN ('received', 'failed') AND COALESCE(next_attempt_at, received_at) <= ?)
+        OR (status = 'processing' AND COALESCE(last_attempt_at, received_at) < ?)
+      )
+    ORDER BY COALESCE(next_attempt_at, received_at), received_at LIMIT ?
+  `).bind(now, now - 5 * 60 * 1000, limit).all();
+  let processed = 0;
+  let failures = 0;
+  for (const candidate of due.results || []) {
+    try {
+      const { event } = await loadVerifiedStoredStripeEvent(env, candidate.event_id);
+      await processStripeEvent(event, env, ctx);
+      processed += 1;
+    } catch (error) {
+      failures += 1;
+      await recordStoredPaymentEventRecoveryFailure(env, candidate, error, now, ctx);
+    }
+  }
+  return { processed, failures };
+}
+
+async function recordStoredPaymentEventRecoveryFailure(env, candidate, error, now, ctx) {
+  const nextAttempts = Math.min(24, Number(candidate.attempts || 0) + 1);
+  const terminal = nextAttempts >= 24;
+  const errorCode = terminal ? "webhook_attempts_exhausted" : boundedCode(error?.code || "stored_event_recovery_failed");
+  const staleBefore = now - 5 * 60 * 1000;
+  const statements = [
+    env.DB.prepare(`
+      UPDATE payment_events SET status = 'failed', attempts = CASE WHEN attempts < 24 THEN attempts + 1 ELSE attempts END,
+        error_code = ?, next_attempt_at = ?
+      WHERE provider = 'stripe' AND event_id = ? AND (
+        (status IN ('received', 'failed') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+        OR (status = 'processing' AND last_attempt_at = ? AND last_attempt_at < ?)
+      )
+    `).bind(errorCode, terminal ? null : now + 6 * 60 * 60 * 1000, candidate.event_id, now, candidate.last_attempt_at, staleBefore)
+  ];
+  let alert = null;
+  if (terminal) {
+    alert = await prepareWebhookExhaustionAlert({
+      id: candidate.event_id,
+      type: candidate.event_type,
+      data: { object: { id: candidate.object_ref } }
+    }, { ...candidate, attempts: nextAttempts }, env);
+    statements.push(env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      SELECT ?, 'payment:webhook', 'payment.webhook_attempts_exhausted', 'payment_event', ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM payment_events
+        WHERE provider = 'stripe' AND event_id = ? AND status = 'failed'
+          AND error_code = 'webhook_attempts_exhausted' AND attempts >= 24
+      ) AND NOT EXISTS (
+        SELECT 1 FROM audit_events
+        WHERE action = 'payment.webhook_attempts_exhausted' AND object_type = 'payment_event' AND object_ref = ?
+      )
+    `).bind(
+      crypto.randomUUID(), candidate.event_id, JSON.stringify({
+        eventType: candidate.event_type,
+        objectRef: candidate.object_ref,
+        attempts: 24,
+        recoveryPayloadUnavailable: true
+      }), now, candidate.event_id, candidate.event_id
+    ));
+    if (alert) {
+      statements.push(env.DB.prepare(`
+        INSERT INTO commerce_outbox (
+          id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+          status, attempts, next_attempt_at, created_at
+        )
+        SELECT ?, ?, 'operator_paid_exception', ?, ?, ?, 'pending', 0, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM payment_events
+          WHERE provider = 'stripe' AND event_id = ? AND status = 'failed'
+            AND error_code = 'webhook_attempts_exhausted' AND attempts >= 24
+        )
+        ON CONFLICT(subject_ref, kind) DO NOTHING
+      `).bind(
+        alert.id, alert.subjectRef, alert.payload.cipher, alert.payload.iv,
+        Number(env.PII_KEY_VERSION || 1), now, now, candidate.event_id
+      ));
+    }
+  }
+  const results = await env.DB.batch(statements);
+  if (Number(results[0]?.meta?.changes || 0) !== 1 || !alert) return;
+  const stored = await env.DB.prepare("SELECT id, status FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
+    .bind(alert.subjectRef).first();
+  if (stored?.id && ["pending", "failed"].includes(stored.status)) ctx?.waitUntil(processCommerceOutbox(env, stored.id));
+}
+
+async function loadVerifiedStoredStripeEvent(env, eventId) {
+  const row = await env.DB.prepare(`
+    SELECT event_id, event_type, object_ref, livemode, payload_hash, payload_cipher, payload_iv,
+      pii_key_version, payload_delete_at, status, attempts, error_code
+    FROM payment_events WHERE provider = 'stripe' AND event_id = ?
+  `).bind(eventId).first();
+  if (!row) throw httpError(404, "payment_event_not_found", "Payment event not found.");
+  if (!row.payload_cipher || !row.payload_iv || !row.pii_key_version ||
+    (["processed", "ignored"].includes(row.status) && Number(row.payload_delete_at || 0) <= Date.now())) {
+    throw httpError(409, "payment_event_replay_unavailable", "The verified event payload is no longer available for replay.");
+  }
+  let rawBody;
+  try {
+    rawBody = await decryptText(
+      row.payload_cipher, row.payload_iv, piiKeyForVersion(env, row.pii_key_version), `payment-event:${eventId}`
+    );
+  } catch {
+    throw httpError(409, "payment_event_replay_unavailable", "The verified event payload is no longer available for replay.");
+  }
+  if (await sha256(rawBody) !== row.payload_hash) {
+    throw httpError(409, "payment_event_payload_invalid", "The stored event payload failed integrity validation.");
+  }
+  let event;
+  try { event = JSON.parse(rawBody); } catch { throw httpError(409, "payment_event_payload_invalid", "The stored event payload is invalid."); }
+  if (
+    event.id !== row.event_id || event.type !== row.event_type || event.data?.object?.id !== row.object_ref ||
+    Boolean(event.livemode) !== Boolean(row.livemode) || Boolean(event.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true")
+  ) {
+    throw httpError(409, "payment_event_payload_invalid", "The stored event payload does not match its verified record.");
+  }
+  return { row, event };
 }
 
 async function rejectUnclaimedPaymentEvent(event, env, ctx) {
@@ -1197,48 +1430,174 @@ async function prepareWebhookExhaustionAlert(event, row, env) {
 }
 
 export async function orderStatus(request, env, url) {
-  const flow = await requireFlow(request, env, Date.now(), ["active", "checkout_created", "closed"]);
-  const sessionId = url.searchParams.get("session_id") || "";
-  if (!/^cs_(?:test_|live_)?[A-Za-z0-9]+$/.test(sessionId)) throw httpError(400, "invalid_session", "Invalid order reference.");
-  const order = await env.DB.prepare(`
-    SELECT
-      checkout.id AS checkout_id, checkout.status AS checkout_status, checkout.mode, checkout.subtotal_amount, checkout.discount_amount,
-      checkout.delivery_amount, checkout.tax_amount, checkout.total_amount, checkout.currency, checkout.created_at,
-      orders.id AS order_id, orders.status AS order_status, COALESCE(orders.refunded_amount, 0) AS refunded_amount,
-      deliveries.status AS delivery_status, deliveries.scheduled_at,
-      zone.delivery_day
-    FROM checkout_attempts checkout
-    LEFT JOIN orders ON orders.checkout_id = checkout.id
-    LEFT JOIN deliveries ON deliveries.order_id = orders.id
-    LEFT JOIN delivery_zones zone ON zone.id = checkout.delivery_zone_id
-    WHERE checkout.flow_id = ? AND checkout.payment_provider = 'stripe' AND checkout.provider_session_id = ?
-  `).bind(flow.id, sessionId).first();
+  const now = Date.now();
+  const bearerToken = orderStatusBearerToken(request);
+  let order;
+  if (bearerToken) {
+    const tokenHash = await sha256(bearerToken);
+    order = await env.DB.prepare(`
+      SELECT
+        checkout.id AS checkout_id, checkout.status AS checkout_status, checkout.mode AS checkout_mode,
+        checkout.subtotal_amount AS checkout_subtotal_amount, checkout.discount_amount AS checkout_discount_amount,
+        checkout.delivery_amount AS checkout_delivery_amount, checkout.tax_amount AS checkout_tax_amount,
+        checkout.total_amount AS checkout_total_amount, checkout.currency AS checkout_currency,
+        orders.id AS order_id, orders.status AS order_status, orders.subtotal_amount AS order_subtotal_amount,
+        orders.discount_amount AS order_discount_amount, orders.delivery_amount AS order_delivery_amount,
+        orders.tax_amount AS order_tax_amount, orders.total_amount AS order_total_amount,
+        orders.currency AS order_currency, orders.payment_amount_authority, orders.browser_status_access_disabled_at,
+        COALESCE(orders.refunded_amount, 0) AS refunded_amount,
+        deliveries.status AS delivery_status, deliveries.scheduled_at,
+        zone.delivery_day, token.id AS status_token_id, token.purpose AS status_token_purpose,
+        CASE WHEN checkout.id IS NULL THEN 'subscription_renewal' ELSE checkout.mode END AS mode
+      FROM order_status_tokens token
+      JOIN orders ON orders.id = token.order_id
+      LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
+      LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
+      LEFT JOIN deliveries ON deliveries.order_id = orders.id
+      LEFT JOIN delivery_zones zone ON zone.id = COALESCE(checkout.delivery_zone_id, subscription.delivery_zone_id)
+      WHERE token.token_hash = ? AND token.revoked_at IS NULL AND token.expires_at > ?
+        AND (token.purpose <> 'browser' OR orders.browser_status_access_disabled_at IS NULL)
+    `).bind(tokenHash, now).first();
+    if (order?.status_token_id) {
+      await env.DB.prepare("UPDATE order_status_tokens SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?")
+        .bind(now, order.status_token_id, now).run();
+    }
+  } else {
+    const flow = await requireFlow(request, env, now, ["active", "checkout_created", "closed"]);
+    const sessionId = url.searchParams.get("session_id") || "";
+    if (!/^cs_(?:test_|live_)?[A-Za-z0-9]+$/.test(sessionId)) throw httpError(400, "invalid_session", "Invalid order reference.");
+    order = await env.DB.prepare(`
+      SELECT
+        checkout.id AS checkout_id, checkout.status AS checkout_status, checkout.mode AS checkout_mode,
+        checkout.subtotal_amount AS checkout_subtotal_amount, checkout.discount_amount AS checkout_discount_amount,
+        checkout.delivery_amount AS checkout_delivery_amount, checkout.tax_amount AS checkout_tax_amount,
+        checkout.total_amount AS checkout_total_amount, checkout.currency AS checkout_currency,
+        orders.id AS order_id, orders.status AS order_status, orders.subtotal_amount AS order_subtotal_amount,
+        orders.discount_amount AS order_discount_amount, orders.delivery_amount AS order_delivery_amount,
+        orders.tax_amount AS order_tax_amount, orders.total_amount AS order_total_amount,
+        orders.currency AS order_currency, orders.payment_amount_authority, orders.browser_status_access_disabled_at,
+        COALESCE(orders.refunded_amount, 0) AS refunded_amount,
+        deliveries.status AS delivery_status, deliveries.scheduled_at,
+        zone.delivery_day, checkout.mode AS mode
+      FROM checkout_attempts checkout
+      LEFT JOIN orders ON orders.checkout_id = checkout.id
+      LEFT JOIN deliveries ON deliveries.order_id = orders.id
+      LEFT JOIN delivery_zones zone ON zone.id = checkout.delivery_zone_id
+      WHERE checkout.flow_id = ? AND checkout.payment_provider = 'stripe' AND checkout.provider_session_id = ?
+    `).bind(flow.id, sessionId).first();
+  }
+  if (!order && bearerToken) throw httpError(401, "order_status_unauthorized", "This order-status link is invalid or expired.");
   if (!order) throw httpError(404, "order_not_found", "We could not find that order status.");
-  const lines = await env.DB.prepare(`
-    SELECT line.sku, sku.display_name, line.quantity, line.unit_amount
-    FROM checkout_lines line JOIN catalog_skus sku ON sku.sku = line.sku
-    WHERE line.checkout_id = ? ORDER BY sku.display_name
-  `).bind(order.checkout_id).all();
+  if (!bearerToken && order.order_id && order.browser_status_access_disabled_at) {
+    throw httpError(403, "order_status_browser_disabled", "Browser access for this order was revoked. Use the latest secure email link or contact support.");
+  }
+  const lines = order.order_id
+    ? await env.DB.prepare(`
+        SELECT sku, product_name AS display_name, SUM(quantity) AS quantity, unit_amount
+        FROM order_items WHERE order_id = ? GROUP BY sku, product_name, unit_amount ORDER BY product_name
+      `).bind(order.order_id).all()
+    : await env.DB.prepare(`
+        SELECT line.sku, sku.display_name, line.quantity, line.unit_amount
+        FROM checkout_lines line JOIN catalog_skus sku ON sku.sku = line.sku
+        WHERE line.checkout_id = ? ORDER BY sku.display_name
+      `).bind(order.checkout_id).all();
+  const financialState = publicFinancialState(order);
+  const hasFinalBreakdown = ["final", "refunded", "disputed"].includes(financialState);
+  const isEstimate = financialState === "estimate";
+  const chargedAmount = hasFinalBreakdown ? Number(order.order_total_amount) : null;
+  const reportedChargedAmount = financialState === "exception" && order.order_id && order.payment_amount_authority === "provider_reported"
+    ? Number(order.order_total_amount)
+    : null;
+  const refundedAmount = order.order_id ? Number(order.refunded_amount || 0) : 0;
+  const netBasis = chargedAmount ?? reportedChargedAmount;
   return jsonResponse({
     reference: order.order_id ? publicOrderReference(order.order_id) : publicOrderReference(order.checkout_id),
+    referenceType: order.order_id ? "order" : "checkout",
     mode: order.mode,
-    paymentStatus: publicPaymentStatus(order.checkout_status),
+    paymentStatus: publicOrderPaymentStatus(order),
+    financialState,
     orderStatus: order.order_status,
     deliveryStatus: order.delivery_status,
     scheduledAt: order.scheduled_at,
     deliveryDay: order.delivery_day,
     supportEmail: env.SUPPORT_EMAIL,
     totals: {
-      subtotalAmount: order.subtotal_amount,
-      discountAmount: order.discount_amount,
-      deliveryAmount: order.delivery_amount,
-      taxAmount: order.tax_amount,
-      totalAmount: order.total_amount,
-      refundedAmount: order.refunded_amount,
-      currency: order.currency
+      subtotalAmount: hasFinalBreakdown ? Number(order.order_subtotal_amount) : isEstimate ? Number(order.checkout_subtotal_amount) : null,
+      discountAmount: hasFinalBreakdown ? Number(order.order_discount_amount) : isEstimate ? Number(order.checkout_discount_amount) : null,
+      deliveryAmount: hasFinalBreakdown ? Number(order.order_delivery_amount) : isEstimate ? Number(order.checkout_delivery_amount) : null,
+      taxAmount: hasFinalBreakdown ? Number(order.order_tax_amount) : null,
+      totalAmount: chargedAmount,
+      chargedAmount,
+      reportedChargedAmount,
+      estimatedBeforeTaxAmount: isEstimate ? Number(order.checkout_total_amount) : null,
+      refundedAmount,
+      netPaidAmount: netBasis == null ? null : Math.max(0, netBasis - refundedAmount),
+      currency: order.order_currency || order.checkout_currency || "usd"
     },
-    items: lines.results || []
+    items: financialState === "exception" ? [] : (lines.results || [])
   });
+}
+
+export async function createOrderStatusAccess(request, env) {
+  const now = Date.now();
+  const flow = await requireFlow(request, env, now, ["active", "checkout_created", "closed"]);
+  const input = await readJson(request);
+  const sessionId = String(input?.sessionId || "");
+  if (!/^cs_(?:test_|live_)?[A-Za-z0-9]+$/.test(sessionId)) throw httpError(400, "invalid_session", "Invalid order reference.");
+  const order = await env.DB.prepare(`
+    SELECT orders.id, orders.retention_delete_at, orders.browser_status_access_disabled_at
+    FROM checkout_attempts checkout JOIN orders ON orders.checkout_id = checkout.id
+    WHERE checkout.flow_id = ? AND checkout.payment_provider = 'stripe' AND checkout.provider_session_id = ?
+  `).bind(flow.id, sessionId).first();
+  if (!order) throw httpError(409, "order_not_ready", "The order record is not ready yet.");
+  if (order.browser_status_access_disabled_at) {
+    throw httpError(403, "order_status_browser_disabled", "Browser access for this order was revoked. Use the latest secure email link or contact support.");
+  }
+  const token = `ost_${randomToken()}`;
+  const tokenHash = await sha256(token);
+  const expiresAt = Math.min(now + ORDER_STATUS_TOKEN_TTL_MS, Number(order.retention_delete_at || now + ORDER_STATUS_TOKEN_TTL_MS));
+  if (expiresAt <= now) throw httpError(410, "order_status_expired", "This order is no longer available online.");
+  const issuedResults = await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE order_status_tokens SET revoked_at = ?
+      WHERE order_id = ? AND purpose = 'browser' AND revoked_at IS NULL
+    `).bind(now, order.id),
+    env.DB.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+      SELECT ?, id, ?, 'browser', ?, ? FROM orders
+      WHERE id = ? AND browser_status_access_disabled_at IS NULL
+    `).bind(crypto.randomUUID(), tokenHash, now, expiresAt, order.id)
+  ]);
+  if (Number(issuedResults[1]?.meta?.changes || 0) !== 1) {
+    throw httpError(403, "order_status_browser_disabled", "Browser access for this order was revoked. Use the latest secure email link or contact support.");
+  }
+  return jsonResponse({ token, expiresAt, reference: publicOrderReference(order.id) });
+}
+
+function orderStatusBearerToken(request) {
+  const authorization = String(request.headers.get("Authorization") || "");
+  if (!authorization) return null;
+  const token = authorization.replace(/^Bearer\s+/i, "");
+  if (!/^ost_[A-Za-z0-9_-]{40,100}$/.test(token)) {
+    throw httpError(401, "order_status_unauthorized", "This order-status link is invalid or expired.");
+  }
+  return token;
+}
+
+function publicFinancialState(order) {
+  if (order.checkout_status === "paid_exception" || order.order_status === "paid_exception") return "exception";
+  if (!order.order_id) return "estimate";
+  if (order.checkout_status === "disputed" || order.order_status === "disputed") return "disputed";
+  if (Number(order.refunded_amount || 0) > 0 || order.checkout_status === "refunded" || order.order_status === "refunded") return "refunded";
+  return "final";
+}
+
+function publicOrderPaymentStatus(order) {
+  if (order.checkout_status === "paid_exception" || order.order_status === "paid_exception") return "paid_exception";
+  if (order.checkout_status === "refunded" || order.order_status === "refunded") return "refunded";
+  if (order.checkout_status === "disputed" || order.order_status === "disputed") return "disputed";
+  if (order.order_id) return "confirmed";
+  return publicPaymentStatus(order.checkout_status);
 }
 
 async function fulfillStripeCheckout(event, env) {
@@ -1427,6 +1786,10 @@ async function fulfillStripeCheckout(event, env) {
   const manageToken = isSubscription ? randomToken() : null;
   const manageTokenHash = isSubscription ? await sha256(manageToken) : null;
   const now = Date.now();
+  const statusToken = `ost_${randomToken()}`;
+  const statusTokenHash = await sha256(statusToken);
+  const statusTokenId = crypto.randomUUID();
+  const statusTokenExpiresAt = now + ORDER_STATUS_TOKEN_TTL_MS;
   const customerEmail = session.customer_details?.email || delivery.email;
   const manifest = await env.DB.prepare(`
     SELECT line.sku, sku.display_name, line.quantity, line.unit_amount
@@ -1436,6 +1799,7 @@ async function fulfillStripeCheckout(event, env) {
   const orderReference = publicOrderReference(orderId);
   const operationsUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`;
   const manageUrl = isSubscription ? `${new URL(env.PUBLIC_ORIGIN).origin}/subscription.html#token=${encodeURIComponent(manageToken)}` : null;
+  const statusUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(statusToken)}`;
   const confirmationOutboxId = crypto.randomUUID();
   const operatorOutboxId = crypto.randomUUID();
   const confirmationPayload = {
@@ -1460,6 +1824,7 @@ async function fulfillStripeCheckout(event, env) {
     mode: attempt.mode,
     cadenceDays: isSubscription ? 30 : null,
     manageUrl,
+    statusUrl,
     message: "Payment is confirmed. Delivery is not scheduled until the route team completes its review."
   };
   const operatorPayload = {
@@ -1505,10 +1870,10 @@ async function fulfillStripeCheckout(event, env) {
           customer_email_cipher, customer_email_iv,
           recipient_name_cipher, recipient_name_iv, customer_phone_cipher, customer_phone_iv,
           delivery_address_cipher, delivery_address_iv, pii_key_version,
-          service_zip, age_verification_ref, source_retail_location_id, status,
+          service_zip, age_verification_ref, source_retail_location_id, status, payment_amount_authority,
           subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
           privacy_policy_version, terms_version, created_at, updated_at, retention_delete_at
-        ) VALUES (?, ?, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_pending_review', ?, ?, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_pending_review', 'provider_reported', ?, ?, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
       `).bind(
         orderId, attempt.id, subscriptionId, paymentRef, isSubscription ? invoiceRef : null,
         emailEncrypted.cipher, emailEncrypted.iv,
@@ -1535,6 +1900,10 @@ async function fulfillStripeCheckout(event, env) {
         crypto.randomUUID(), orderId, invoiceNumber, attempt.created_at, addressEncrypted.cipher, addressEncrypted.iv,
         Number(env.PII_KEY_VERSION || 1), now, now, now + RETENTION_MS
       ),
+      env.DB.prepare(`
+        INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+        VALUES (?, ?, ?, 'email', ?, ?)
+      `).bind(statusTokenId, orderId, statusTokenHash, now, statusTokenExpiresAt),
       env.DB.prepare("UPDATE inventory_reservations SET status = 'consumed', consumed_at = ? WHERE checkout_id = ? AND status = 'reserved'")
         .bind(now, attempt.id),
       env.DB.prepare("UPDATE verification_grants SET status = 'consumed', consumed_at = ?, payload_cipher = NULL, payload_iv = NULL WHERE id IN (?, ?) AND status = 'verified'")
@@ -1635,9 +2004,12 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
       WHERE provider = 'stripe' AND event_id = ?
     `).bind(checkoutId, now, existingOrder.status === "paid_exception" ? normalizedCode : "already_materialized", eventId).run();
     if (existingOrder.status !== "paid_exception") return [];
-    const existingOutbox = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
-      .bind(checkoutId).first();
-    return existingOutbox ? [existingOutbox.id] : [];
+    const existingOutboxes = await env.DB.prepare(`
+      SELECT id FROM commerce_outbox
+      WHERE (subject_ref = ? AND kind = 'operator_paid_exception')
+        OR (subject_ref = ? AND kind = 'order_confirmation')
+    `).bind(checkoutId, existingOrder.id).all();
+    return (existingOutboxes.results || []).map((row) => row.id);
   }
 
   await env.DB.prepare("DELETE FROM fulfillment_claims WHERE checkout_id = ? AND claimed_at < ?")
@@ -1719,10 +2091,12 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
     throw codedError("paid_exception_payment_reference_missing");
   }
   const amounts = paidExceptionAmounts(session, attempt);
+  const customerEmail = providerString(session?.customer_details?.email) || providerString(delivery?.email);
   const providerCurrency = String(session?.currency || attempt.currency || "usd").toLowerCase();
   if (providerCurrency !== "usd") {
     return recordUnmaterializedPaidException(
-      attempt, eventId, normalizedCode, env, session, providerPaymentRef, providerInvoiceRef, providerCurrency, amounts, now
+      attempt, eventId, normalizedCode, env, session, providerPaymentRef, providerInvoiceRef,
+      providerCurrency, amounts, customerEmail, now
     );
   }
 
@@ -1734,7 +2108,6 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
     postalCode: attempt.zone_postal_code
   };
   const address = delivery?.address || fallbackAddress;
-  const customerEmail = providerString(session?.customer_details?.email) || providerString(delivery?.email);
   const recipientName = providerString(delivery?.recipientName);
   const customerPhone = providerString(delivery?.phone);
   const [addressEncrypted, recipientEncrypted, emailEncrypted, phoneEncrypted] = await Promise.all([
@@ -1761,8 +2134,23 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
     providerCurrency,
     operationsUrl: `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`
   }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
+  const customerOutboxId = customerEmail ? crypto.randomUUID() : null;
+  const statusToken = customerEmail ? `ost_${randomToken()}` : null;
+  const statusTokenId = customerEmail ? crypto.randomUUID() : null;
+  const statusTokenExpiresAt = Math.min(now + ORDER_STATUS_TOKEN_TTL_MS, now + RETENTION_MS);
+  const statusUrl = statusToken
+    ? `${new URL(env.PUBLIC_ORIGIN).origin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(statusToken)}`
+    : null;
+  const customerPayload = customerOutboxId ? await encryptText(JSON.stringify({
+    template: "snooze-order-paid-exception",
+    email: customerEmail,
+    orderReference,
+    statusUrl,
+    paymentStatus: "paid_exception",
+    message: "A charge was reported, but its totals require review. Do not pay again. Delivery is cancelled unless the operator resolves the exception and contacts you."
+  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${customerOutboxId}`) : null;
   const invoiceNumber = `SS-${orderId.replace(/-/g, "").slice(0, 12).toUpperCase()}`;
-  await env.DB.batch([
+  const statements = [
     env.DB.prepare(`
       UPDATE checkout_attempts SET status = 'paid_exception', provider_payment_ref = ?, updated_at = ?
       WHERE id = ? AND status IN ('creating', 'created', 'expired', 'failed')
@@ -1789,10 +2177,10 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
         customer_email_cipher, customer_email_iv,
         recipient_name_cipher, recipient_name_iv, customer_phone_cipher, customer_phone_iv,
         delivery_address_cipher, delivery_address_iv, pii_key_version,
-        service_zip, age_verification_ref, source_retail_location_id, status,
+        service_zip, age_verification_ref, source_retail_location_id, status, payment_amount_authority,
         subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
         privacy_policy_version, terms_version, created_at, updated_at, retention_delete_at
-      ) VALUES (?, ?, NULL, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_exception', ?, ?, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, NULL, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_exception', ?, ?, ?, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
     `).bind(
       orderId, checkoutId, providerPaymentRef, providerInvoiceRef,
       emailEncrypted?.cipher || null, emailEncrypted?.iv || null,
@@ -1801,7 +2189,7 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
       addressEncrypted.cipher, addressEncrypted.iv, Number(env.PII_KEY_VERSION || 1),
       providerString(address?.postalCode) || attempt.zone_postal_code,
       attempt.age_provider_ref, attempt.retail_location_id,
-      amounts.subtotalAmount, amounts.discountAmount, amounts.deliveryAmount, amounts.taxAmount, amounts.totalAmount,
+      amounts.authority, amounts.subtotalAmount, amounts.discountAmount, amounts.deliveryAmount, amounts.taxAmount, amounts.totalAmount,
       attempt.privacy_policy_version, attempt.terms_version, now, now, now + RETENTION_MS
     ),
     env.DB.prepare(`
@@ -1845,21 +2233,45 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
       ) VALUES (?, ?, 'operator_paid_exception', ?, ?, ?, 'pending', 0, ?, ?)
       ON CONFLICT(subject_ref, kind) DO NOTHING
     `).bind(outboxId, checkoutId, payload.cipher, payload.iv, Number(env.PII_KEY_VERSION || 1), now, now)
-  ]);
-  const stored = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
-    .bind(checkoutId).first();
-  return stored ? [stored.id] : [];
+  ];
+  if (statusToken && statusTokenId && customerOutboxId && customerPayload) {
+    statements.push(
+      env.DB.prepare(`
+        INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+        VALUES (?, ?, ?, 'email', ?, ?)
+      `).bind(statusTokenId, orderId, await sha256(statusToken), now, statusTokenExpiresAt),
+      env.DB.prepare(`
+        INSERT INTO commerce_outbox (
+          id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+          status, attempts, next_attempt_at, created_at
+        ) VALUES (?, ?, 'order_confirmation', ?, ?, ?, 'pending', 0, ?, ?)
+        ON CONFLICT(subject_ref, kind) DO NOTHING
+      `).bind(
+        customerOutboxId, orderId, customerPayload.cipher, customerPayload.iv,
+        Number(env.PII_KEY_VERSION || 1), now, now
+      )
+    );
+  }
+  await env.DB.batch(statements);
+  const stored = await env.DB.prepare(`
+    SELECT id FROM commerce_outbox
+    WHERE (subject_ref = ? AND kind = 'operator_paid_exception')
+      OR (subject_ref = ? AND kind = 'order_confirmation')
+  `).bind(checkoutId, orderId).all();
+  return (stored.results || []).map((row) => row.id);
 }
 
 async function recordUnmaterializedPaidException(
-  attempt, eventId, code, env, session, providerPaymentRef, providerInvoiceRef, providerCurrency, amounts, now
+  attempt, eventId, code, env, session, providerPaymentRef, providerInvoiceRef, providerCurrency, amounts, customerEmail, now
 ) {
-  const existingOutbox = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
-    .bind(attempt.id).first();
-  if (attempt.status === "paid_exception" && existingOutbox) {
+  const existingOutboxes = await env.DB.prepare(`
+    SELECT id, kind FROM commerce_outbox WHERE subject_ref = ?
+      AND kind IN ('operator_paid_exception', 'order_confirmation')
+  `).bind(attempt.id).all();
+  if (attempt.status === "paid_exception" && (existingOutboxes.results || []).some((row) => row.kind === "operator_paid_exception")) {
     await env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(attempt.id, now, code, eventId).run();
-    return [existingOutbox.id];
+    return (existingOutboxes.results || []).map((row) => row.id);
   }
 
   const outboxId = crypto.randomUUID();
@@ -1877,7 +2289,15 @@ async function recordUnmaterializedPaidException(
     operationsUrl: `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`,
     operatorNote: "This paid exception cannot be represented in the USD-only orders table. Review the audit record and Stripe immediately."
   }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
-  await env.DB.batch([
+  const customerOutboxId = customerEmail ? crypto.randomUUID() : null;
+  const customerPayload = customerOutboxId ? await encryptText(JSON.stringify({
+    template: "snooze-order-paid-exception",
+    email: customerEmail,
+    checkoutReference: publicOrderReference(attempt.id),
+    paymentStatus: "paid_exception",
+    message: "A charge was reported in an unexpected currency and requires manual review. Do not pay again or expect delivery. Reply to this notice or contact support with the case reference."
+  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${customerOutboxId}`) : null;
+  const statements = [
     env.DB.prepare(`
       UPDATE checkout_attempts SET status = 'paid_exception', provider_payment_ref = ?, updated_at = ?
       WHERE id = ? AND status IN ('creating', 'created', 'expired', 'failed')
@@ -1917,10 +2337,25 @@ async function recordUnmaterializedPaidException(
       ) VALUES (?, ?, 'operator_paid_exception', ?, ?, ?, 'pending', 0, ?, ?)
       ON CONFLICT(subject_ref, kind) DO NOTHING
     `).bind(outboxId, attempt.id, payload.cipher, payload.iv, Number(env.PII_KEY_VERSION || 1), now, now)
-  ]);
-  const stored = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
-    .bind(attempt.id).first();
-  return stored ? [stored.id] : [];
+  ];
+  if (customerOutboxId && customerPayload) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO commerce_outbox (
+        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+        status, attempts, next_attempt_at, created_at
+      ) VALUES (?, ?, 'order_confirmation', ?, ?, ?, 'pending', 0, ?, ?)
+      ON CONFLICT(subject_ref, kind) DO NOTHING
+    `).bind(
+      customerOutboxId, attempt.id, customerPayload.cipher, customerPayload.iv,
+      Number(env.PII_KEY_VERSION || 1), now, now
+    ));
+  }
+  await env.DB.batch(statements);
+  const stored = await env.DB.prepare(`
+    SELECT id FROM commerce_outbox WHERE subject_ref = ?
+      AND kind IN ('operator_paid_exception', 'order_confirmation')
+  `).bind(attempt.id).all();
+  return (stored.results || []).map((row) => row.id);
 }
 
 async function encryptOptional(value, key, aad) {
@@ -1947,12 +2382,20 @@ function paidExceptionAmounts(session, attempt) {
     const deliveryAmount = expectedDelivery <= raw.amountSubtotal ? expectedDelivery : 0;
     const subtotalAmount = raw.amountSubtotal - deliveryAmount;
     if (raw.amountDiscount <= subtotalAmount) {
-      return { subtotalAmount, discountAmount: raw.amountDiscount, deliveryAmount, taxAmount: raw.amountTax, totalAmount: raw.amountTotal, raw };
+      return { subtotalAmount, discountAmount: raw.amountDiscount, deliveryAmount, taxAmount: raw.amountTax, totalAmount: raw.amountTotal, authority: "provider_reported", raw };
     }
-    return { subtotalAmount: raw.amountSubtotal, discountAmount: raw.amountDiscount, deliveryAmount: 0, taxAmount: raw.amountTax, totalAmount: raw.amountTotal, raw };
+    return { subtotalAmount: raw.amountSubtotal, discountAmount: raw.amountDiscount, deliveryAmount: 0, taxAmount: raw.amountTax, totalAmount: raw.amountTotal, authority: "provider_reported", raw };
   }
   const actualTotal = raw.amountTotal ?? nonnegativeInteger(attempt.total_amount) ?? 0;
-  return { subtotalAmount: actualTotal, discountAmount: 0, deliveryAmount: 0, taxAmount: 0, totalAmount: actualTotal, raw };
+  return {
+    subtotalAmount: actualTotal,
+    discountAmount: 0,
+    deliveryAmount: 0,
+    taxAmount: 0,
+    totalAmount: actualTotal,
+    authority: raw.amountTotal === null ? "local_fallback" : "provider_reported",
+    raw
+  };
 }
 
 function nonnegativeInteger(value) {
@@ -2185,6 +2628,11 @@ async function updateOrderFromCharge(event, env, status) {
     await updateRenewalExceptionFromCharge(event, env, status, paymentRef, exception);
     return;
   }
+  const renewalException = order.subscription_id ? await env.DB.prepare(`
+    SELECT provider_invoice_ref, subscription_id, financial_status, amount_total, refunded_amount
+    FROM subscription_renewal_claims
+    WHERE provider_payment_ref = ? AND subscription_id = ? AND status = 'paid_exception'
+  `).bind(paymentRef, order.subscription_id).first() : null;
   const now = Date.now();
   if (status === "refunded") {
     const amount = Number(charge.amount);
@@ -2193,7 +2641,8 @@ async function updateOrderFromCharge(event, env, status) {
     if (
       charge.currency !== "usd" || !Number.isSafeInteger(amount) || !Number.isSafeInteger(amountRefunded) ||
       amount < 0 || amountRefunded < 0 || amountRefunded > amount || amount !== Number(order.total_amount) ||
-      (charge.refunded === true) !== (amountRefunded === amount)
+      (charge.refunded === true) !== (amountRefunded === amount) ||
+      (renewalException && amount !== Number(renewalException.amount_total))
     ) throw codedError("stripe_charge_refund_amount_invalid");
 
     const previousRefunded = Number(order.refunded_amount || 0);
@@ -2223,6 +2672,31 @@ async function updateOrderFromCharge(event, env, status) {
           now
         )
     ];
+    if (renewalException) {
+      const claimPreviousRefunded = Number(renewalException.refunded_amount || 0);
+      const claimIsStale = amountRefunded < claimPreviousRefunded;
+      if (!claimIsStale) {
+        statements.push(env.DB.prepare(`
+          UPDATE subscription_renewal_claims
+          SET refunded_amount = ?, financial_status = ?, resolved_at = CASE WHEN ? = 1 THEN ? ELSE resolved_at END
+          WHERE provider_invoice_ref = ? AND provider_payment_ref = ? AND subscription_id = ?
+            AND status = 'paid_exception' AND refunded_amount <= ?
+        `).bind(
+          amountRefunded, isFullRefund ? "refunded" : "partially_refunded", isFullRefund ? 1 : 0, now,
+          renewalException.provider_invoice_ref, paymentRef, renewalException.subscription_id, amountRefunded
+        ));
+      }
+      statements.push(env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'payment:webhook', ?, 'subscription', ?, ?, ?)
+      `).bind(
+        crypto.randomUUID(),
+        claimIsStale ? "subscription.renewal_refund_snapshot_ignored" : isFullRefund ? "subscription.renewal_refunded" : "subscription.renewal_partial_refund",
+        renewalException.subscription_id,
+        JSON.stringify({ eventId: event.id, invoiceRef: renewalException.provider_invoice_ref, paymentRef, amount, amountRefunded, previousRefunded: claimPreviousRefunded }),
+        now
+      ));
+    }
     if (!isStale) {
       statements.unshift(
         env.DB.prepare(`
@@ -2258,6 +2732,21 @@ async function updateOrderFromCharge(event, env, status) {
     env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, 'payment:webhook', ?, 'order', ?, ?, ?)")
       .bind(crypto.randomUUID(), "order.disputed", order.id, JSON.stringify({ checkoutId: order.checkout_id || null, subscriptionId: order.subscription_id || null, eventId: event.id, paymentRef }), now)
   ];
+  if (renewalException) {
+    statements.push(
+      env.DB.prepare(`
+        UPDATE subscription_renewal_claims SET financial_status = 'disputed', resolved_at = ?
+        WHERE provider_invoice_ref = ? AND provider_payment_ref = ? AND subscription_id = ? AND status = 'paid_exception'
+      `).bind(now, renewalException.provider_invoice_ref, paymentRef, renewalException.subscription_id),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'payment:webhook', 'subscription.renewal_disputed', 'subscription', ?, ?, ?)
+      `).bind(
+        crypto.randomUUID(), renewalException.subscription_id,
+        JSON.stringify({ eventId: event.id, invoiceRef: renewalException.provider_invoice_ref, paymentRef }), now
+      )
+    );
+  }
   if (order.checkout_id) {
     statements.push(env.DB.prepare("UPDATE checkout_attempts SET status = 'disputed', updated_at = ? WHERE id = ?").bind(now, order.checkout_id));
   }
@@ -2315,9 +2804,14 @@ async function closeStripeDispute(event, env) {
     SELECT id, checkout_id, subscription_id, status
     FROM orders WHERE payment_provider = 'stripe' AND provider_payment_ref = ?
   `).bind(paymentRef).first();
+  const renewalException = await env.DB.prepare(`
+    SELECT provider_invoice_ref, subscription_id
+    FROM subscription_renewal_claims
+    WHERE provider_payment_ref = ? AND status = 'paid_exception'
+  `).bind(paymentRef).first();
   if (order) {
     const nextStatus = dispute.status === "lost" ? "disputed" : "paid_exception";
-    await env.DB.batch([
+    const statements = [
       env.DB.prepare(`
         UPDATE orders SET status = CASE WHEN status = 'refunded' THEN status ELSE ? END, updated_at = ?
         WHERE id = ?
@@ -2334,15 +2828,31 @@ async function closeStripeDispute(event, env) {
         JSON.stringify({ eventId: event.id, disputeId: dispute.id, disputeStatus: dispute.status, paymentRef }),
         now
       )
-    ]);
+    ];
+    if (renewalException) {
+      statements.push(
+        env.DB.prepare(`
+          UPDATE subscription_renewal_claims
+          SET financial_status = 'resolved', resolved_at = ?
+          WHERE provider_invoice_ref = ? AND provider_payment_ref = ? AND status = 'paid_exception'
+        `).bind(now, renewalException.provider_invoice_ref, paymentRef),
+        env.DB.prepare(`
+          INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+          VALUES (?, 'payment:webhook', ?, 'subscription', ?, ?, ?)
+        `).bind(
+          crypto.randomUUID(),
+          dispute.status === "lost" ? "subscription.renewal_dispute_lost" : "subscription.renewal_dispute_financially_reinstated",
+          renewalException.subscription_id,
+          JSON.stringify({ eventId: event.id, disputeId: dispute.id, disputeStatus: dispute.status, invoiceRef: renewalException.provider_invoice_ref, paymentRef }),
+          now
+        )
+      );
+    }
+    await env.DB.batch(statements);
     return;
   }
 
-  const exception = await env.DB.prepare(`
-    SELECT provider_invoice_ref, subscription_id
-    FROM subscription_renewal_claims
-    WHERE provider_payment_ref = ? AND status = 'paid_exception'
-  `).bind(paymentRef).first();
+  const exception = renewalException;
   if (!exception) throw httpError(503, "payment_order_not_materialized", "The order is not ready for this dispute event yet.");
   await env.DB.batch([
     env.DB.prepare(`

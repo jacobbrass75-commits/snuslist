@@ -1,5 +1,5 @@
-import { getCommerceState, getSubscriptionState, retryAmbiguousPaymentSession } from "./commerce.js";
-import { REQUIRED_COMMERCE_CONTROLS, configuredPolicyEvidenceRef, decryptText, encryptText, hasConfiguredBusinessContact, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, readJson, sha256 } from "./lib.js";
+import { getCommerceState, getSubscriptionState, retryAmbiguousPaymentSession, retryStoredStripeEvent } from "./commerce.js";
+import { REQUIRED_COMMERCE_CONTROLS, configuredPolicyEvidenceRef, decryptText, encryptText, hasConfiguredBusinessContact, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, randomToken, readJson, sha256 } from "./lib.js";
 import { processCommerceOutbox } from "./notifications.js";
 
 const ACTIVE_ORDER_STATUSES = ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "failed_delivery"];
@@ -9,6 +9,7 @@ const ALL_ORDER_STATUSES = new Set([
 const ID_TYPES = new Set(["driver_license", "state_id", "passport", "military_id"]);
 const FAILURE_REASONS = new Set(["recipient_unavailable", "id_failed", "address_mismatch", "safety_refusal", "other"]);
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
+const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 export async function createWaitlistCampaign(request, env) {
   await requireOperator(request, env);
@@ -184,7 +185,7 @@ export async function getOperationsReadiness(request, env) {
   await requireOperator(request, env);
   const now = Date.now();
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
-  const [commerce, commercePreflight, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries] = await Promise.all([
+  const [commerce, commercePreflight, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries] = await Promise.all([
     getCommerceState(env, now),
     getCommerceState(previewEnv, now),
     env.DB.prepare(`
@@ -254,8 +255,13 @@ export async function getOperationsReadiness(request, env) {
     `).first(),
     env.DB.prepare(`
       SELECT
-        (SELECT COUNT(*) FROM subscription_renewal_claims
-          WHERE status = 'paid_exception' AND financial_status NOT IN ('refunded', 'resolved')) AS renewal_paid_exceptions,
+        (SELECT COUNT(*) FROM subscription_renewal_claims claim
+          WHERE claim.status = 'paid_exception' AND claim.financial_status NOT IN ('refunded', 'resolved')
+            AND NOT EXISTS (
+              SELECT 1 FROM orders
+              WHERE orders.provider_invoice_ref = claim.provider_invoice_ref
+                OR orders.provider_payment_ref = claim.provider_payment_ref
+            )) AS renewal_paid_exceptions,
         (SELECT COUNT(*) FROM checkout_attempts checkout
           WHERE checkout.status = 'paid_exception'
             AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.checkout_id = checkout.id)) AS unmaterialized_paid_exceptions,
@@ -291,6 +297,7 @@ export async function getOperationsReadiness(request, env) {
       SELECT 'pii' AS kind, pii_key_version AS version FROM (
         SELECT pii_key_version FROM waitlist_members WHERE status IN ('pending', 'active')
         UNION SELECT pii_key_version FROM waitlist_outbox WHERE status IN ('pending', 'sending', 'failed')
+        UNION SELECT pii_key_version FROM payment_events WHERE payload_cipher IS NOT NULL
       )
       UNION
       SELECT 'lookup' AS kind, lookup_key_version AS version FROM waitlist_members
@@ -304,6 +311,14 @@ export async function getOperationsReadiness(request, env) {
       WHERE status = 'creating' AND provider_session_id IS NULL
         AND (provider_session_attempts > 0 OR provider_session_phase IN ('session_dispatching', 'session_ambiguous'))
       ORDER BY updated_at ASC LIMIT 20
+    `).all(),
+    env.DB.prepare(`
+      SELECT event_id, event_type, object_ref, status, attempts, error_code, received_at,
+        last_attempt_at, next_attempt_at, pii_key_version,
+        CASE WHEN payload_cipher IS NOT NULL AND payload_iv IS NOT NULL THEN 1 ELSE 0 END AS replay_available
+      FROM payment_events
+      WHERE provider = 'stripe' AND status NOT IN ('processed', 'ignored')
+      ORDER BY COALESCE(next_attempt_at, last_attempt_at, received_at) ASC LIMIT 20
     `).all()
   ]);
   const subscription = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
@@ -369,7 +384,7 @@ export async function getOperationsReadiness(request, env) {
       : "No payments are stranded outside fulfillment.", paidExceptions ? "Reconcile every exception before launch." : "Treat any future payment exception as launch-stopping."),
     readinessCheck("payment_events", "Payment event recovery", stalePaymentEvents ? "blocked" : retryingPaymentEvents ? "warning" : "ready",
       stalePaymentEvents ? `${stalePaymentEvents} failed payment event${stalePaymentEvents === 1 ? " is" : "s are"} stale or exhausted.` : retryingPaymentEvents ? `${retryingPaymentEvents} payment event${retryingPaymentEvents === 1 ? " is" : "s are"} waiting for provider retry.` : "No failed payment events are awaiting recovery.",
-      stalePaymentEvents ? "Restore provider redelivery or perform the audited recovery procedure before launch." : "Monitor retries until every event is processed or ignored."),
+      stalePaymentEvents ? "Replay the verified encrypted event from this desk before launch." : "Scheduled recovery will retry the encrypted event until it is processed or escalated."),
     readinessCheck("checkout_recovery", "Checkout-session recovery", staleCheckoutSessions ? "blocked" : retryingCheckoutSessions ? "warning" : "ready",
       staleCheckoutSessions ? `${staleCheckoutSessions} checkout session${staleCheckoutSessions === 1 ? " has" : "s have"} an unresolved provider outcome.` : retryingCheckoutSessions ? `${retryingCheckoutSessions} checkout session${retryingCheckoutSessions === 1 ? " is" : "s are"} inside the recovery window.` : "No checkout sessions have an ambiguous provider outcome.",
       staleCheckoutSessions ? "Reconcile the saved Stripe request before releasing inventory or accepting more orders." : "Retry with the saved request until the provider session is recorded."),
@@ -426,7 +441,22 @@ export async function getOperationsReadiness(request, env) {
       expiresAt: row.expires_at
     })),
     checkoutRecoveryTotal: staleCheckoutSessions + retryingCheckoutSessions,
-    checkoutRecoveriesTruncated: staleCheckoutSessions + retryingCheckoutSessions > (checkoutRecoveries.results || []).length
+    checkoutRecoveriesTruncated: staleCheckoutSessions + retryingCheckoutSessions > (checkoutRecoveries.results || []).length,
+    paymentEventRecoveries: (paymentEventRecoveries.results || []).map((row) => ({
+      eventId: row.event_id,
+      eventType: row.event_type,
+      objectRef: row.object_ref,
+      status: row.status,
+      attempts: Number(row.attempts || 0),
+      errorCode: row.error_code || null,
+      replayAvailable: row.replay_available === 1,
+      keyVersion: row.pii_key_version || null,
+      receivedAt: row.received_at,
+      lastAttemptAt: row.last_attempt_at,
+      nextAttemptAt: row.next_attempt_at
+    })),
+    paymentEventRecoveryTotal: stalePaymentEvents + retryingPaymentEvents,
+    paymentEventRecoveriesTruncated: stalePaymentEvents + retryingPaymentEvents > (paymentEventRecoveries.results || []).length
   });
 }
 
@@ -435,6 +465,12 @@ export async function retryOperationsCheckoutRecovery(request, env, checkoutId) 
   validateId(checkoutId, "checkout");
   const recovery = await retryAmbiguousPaymentSession(env, checkoutId);
   return jsonResponse({ recovered: true, ...recovery });
+}
+
+export async function retryOperationsPaymentEvent(request, env, eventId, ctx) {
+  await requireOperator(request, env);
+  const recovery = await retryStoredStripeEvent(env, eventId, ctx);
+  return jsonResponse({ recovered: recovery.status === "processed" || recovery.status === "ignored", ...recovery });
 }
 
 function readinessCheck(id, label, status, detail, action) {
@@ -623,10 +659,12 @@ export async function getOperationsOrder(request, env, orderId) {
     retailLocation: row.retail_location,
     route: { locality: row.locality, deliveryDay: row.delivery_day, orderCutoff: row.order_cutoff },
     totals: {
-      subtotalAmount: row.subtotal_amount,
-      discountAmount: row.discount_amount,
-      deliveryAmount: row.delivery_amount,
-      taxAmount: row.tax_amount,
+      breakdownAvailable: row.payment_breakdown_authority !== "unavailable",
+      breakdownAuthority: row.payment_breakdown_authority || null,
+      subtotalAmount: row.payment_breakdown_authority === "unavailable" ? null : row.subtotal_amount,
+      discountAmount: row.payment_breakdown_authority === "unavailable" ? null : row.discount_amount,
+      deliveryAmount: row.payment_breakdown_authority === "unavailable" ? null : row.delivery_amount,
+      taxAmount: row.payment_breakdown_authority === "unavailable" ? null : row.tax_amount,
       totalAmount: row.total_amount,
       refundedAmount: row.refunded_amount,
       currency: row.currency
@@ -651,6 +689,108 @@ export async function getOperationsOrder(request, env, orderId) {
       occurredAt: event.occurred_at
     }))
   });
+}
+
+export async function manageOperationsOrderStatusAccess(request, env, orderId, ctx) {
+  await requireOperator(request, env);
+  validateId(orderId, "order");
+  const input = await readJson(request);
+  const action = String(input?.action || "").trim().toLowerCase();
+  const purpose = String(input?.purpose || "all").trim().toLowerCase();
+  if (!new Set(["revoke", "reissue"]).has(action)) {
+    throw httpError(400, "invalid_status_access_action", "Choose revoke or reissue.");
+  }
+  if (!new Set(["all", "email", "browser"]).has(purpose)) {
+    throw httpError(400, "invalid_status_access_purpose", "Choose all, email, or browser access.");
+  }
+  if (action === "reissue" && purpose !== "email") {
+    throw httpError(400, "invalid_status_access_reissue_purpose", "Reissue supports email access only. Revoke browser access separately when containment is required.");
+  }
+  const now = Date.now();
+  const order = await env.DB.prepare(`
+    SELECT id, customer_email_cipher, customer_email_iv, pii_key_version, retention_delete_at
+    FROM orders WHERE id = ?
+  `).bind(orderId).first();
+  if (!order) throw httpError(404, "order_not_found", "Order not found.");
+
+  if (action === "revoke") {
+    const revokeStatement = purpose === "all"
+      ? env.DB.prepare(`
+          UPDATE order_status_tokens SET revoked_at = ?
+          WHERE order_id = ? AND revoked_at IS NULL
+        `).bind(now, orderId)
+      : env.DB.prepare(`
+          UPDATE order_status_tokens SET revoked_at = ?
+          WHERE order_id = ? AND purpose = ? AND revoked_at IS NULL
+        `).bind(now, orderId, purpose);
+    const revokeStatements = [revokeStatement];
+    if (["all", "browser"].includes(purpose)) {
+      revokeStatements.push(env.DB.prepare(`
+        UPDATE orders SET browser_status_access_disabled_at = ?
+        WHERE id = ? AND browser_status_access_disabled_at IS NULL
+      `).bind(now, orderId));
+    }
+    revokeStatements.push(
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'order.status_access_revoked', 'order', ?, ?, ?)
+      `).bind(crypto.randomUUID(), orderId, JSON.stringify({ purpose }), now)
+    );
+    const revoked = await env.DB.batch(revokeStatements);
+    const count = Number(revoked[0]?.meta?.changes || 0);
+    return jsonResponse({ orderId, action, purpose, revoked: count });
+  }
+
+  const email = await decryptOptional(
+    order.customer_email_cipher,
+    order.customer_email_iv,
+    piiKeyForVersion(env, order.pii_key_version),
+    `order:${orderId}:email`
+  );
+  if (!email) throw httpError(409, "order_email_unavailable", "The retained customer email is unavailable; revoke access and contact the customer through an approved channel.");
+  const expiresAt = Math.min(now + ORDER_STATUS_TOKEN_TTL_MS, Number(order.retention_delete_at || now));
+  if (expiresAt <= now) throw httpError(410, "order_status_expired", "This order is no longer available online.");
+  const token = `ost_${randomToken()}`;
+  const tokenId = crypto.randomUUID();
+  const outboxId = crypto.randomUUID();
+  const publicOrigin = validatedPublicOrigin(env.PUBLIC_ORIGIN);
+  const orderReference = publicOrderReference(orderId);
+  const statusUrl = `${publicOrigin}/order-confirmation.html?ref=${encodeURIComponent(orderReference)}#token=${encodeURIComponent(token)}`;
+  const payload = await encryptText(JSON.stringify({
+    template: "snooze-order-status-link",
+    email,
+    orderReference,
+    statusUrl,
+    message: "A new secure order-status link was issued by support. The prior email link no longer works."
+  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
+  const results = await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE order_status_tokens SET revoked_at = ?
+      WHERE order_id = ? AND purpose = 'email' AND revoked_at IS NULL
+    `).bind(now, orderId),
+    env.DB.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+      VALUES (?, ?, ?, 'email', ?, ?)
+    `).bind(tokenId, orderId, await sha256(token), now, expiresAt),
+    env.DB.prepare(`
+      INSERT INTO commerce_outbox (
+        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+        status, attempts, next_attempt_at, created_at
+      ) VALUES (?, ?, 'order_confirmation', ?, ?, ?, 'pending', 0, ?, ?)
+    `).bind(
+      outboxId, `${orderId}:status-reissue:${outboxId}`, payload.cipher, payload.iv,
+      Number(env.PII_KEY_VERSION || 1), now, now
+    ),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      VALUES (?, 'operator:route-desk', 'order.status_access_reissued', 'order', ?, ?, ?)
+    `).bind(crypto.randomUUID(), orderId, JSON.stringify({ purpose: "email", expiresAt }), now)
+  ]);
+  if (Number(results[1]?.meta?.changes || 0) !== 1) {
+    throw httpError(409, "order_status_reissue_raced", "Status access changed. Refresh before trying again.");
+  }
+  ctx?.waitUntil(processCommerceOutbox(env, outboxId));
+  return jsonResponse({ orderId, action, purpose: "email", expiresAt, customerNotificationQueued: true });
 }
 
 export async function transitionDelivery(request, env, deliveryId, ctx) {

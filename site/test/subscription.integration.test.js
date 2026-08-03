@@ -289,6 +289,18 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   const renewalConfirmation = providerState.emails.filter((email) => email.template === "snooze-order-confirmation").at(-1);
   assert.equal(renewalConfirmation.items.length, 1);
   assert.equal(renewalConfirmation.items[0].quantity, 2);
+  const renewalStatusUrl = new URL(renewalConfirmation.statusUrl);
+  const renewalStatusToken = new URLSearchParams(renewalStatusUrl.hash.slice(1)).get("token");
+  const renewalStatusResponse = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${renewalStatusToken}` }
+  });
+  assert.equal(renewalStatusResponse.status, 200, await renewalStatusResponse.clone().text());
+  const renewalStatus = await renewalStatusResponse.json();
+  assert.equal(renewalStatus.mode, "subscription_renewal");
+  assert.equal(renewalStatus.referenceType, "order");
+  assert.equal(renewalStatus.financialState, "final");
+  assert.equal(renewalStatus.items.reduce((sum, item) => sum + Number(item.quantity), 0), 2);
   assert.equal(providerState.invoiceReads, 1);
 
   const replay = await signedStripeWebhook(worker, env, renewalEvent, []);
@@ -409,7 +421,79 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     SELECT status, error_code FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_exception123'
   `).get() }, { status: "paid_exception", error_code: "subscription_inventory_unavailable" });
   assert.equal(providerState.pauseCalls[0], "renewal-paid-exception:in_exception123");
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 3);
+  const renewalExceptionOrder = native.prepare(`
+    SELECT id, status, payment_amount_authority, payment_breakdown_authority, total_amount FROM orders WHERE provider_invoice_ref = 'in_exception123'
+  `).get();
+  assert.deepEqual({
+    status: renewalExceptionOrder.status,
+    payment_amount_authority: renewalExceptionOrder.payment_amount_authority,
+    payment_breakdown_authority: renewalExceptionOrder.payment_breakdown_authority,
+    total_amount: renewalExceptionOrder.total_amount
+  }, { status: "paid_exception", payment_amount_authority: "provider_reported", payment_breakdown_authority: "unavailable", total_amount: 2484 });
+  assert.equal(native.prepare("SELECT status FROM deliveries WHERE order_id = ?").get(renewalExceptionOrder.id).status, "cancelled");
+  const renewalExceptionNotice = providerState.emails.find((email) => email.template === "snooze-order-paid-exception");
+  assert.equal(renewalExceptionNotice.email, "ada@example.com");
+  assert.match(renewalExceptionNotice.statusUrl, /^https:\/\/shop\.example\.com\/order-confirmation\.html\?ref=SS-[A-F0-9]{12}#token=ost_/);
+  const renewalExceptionToken = new URLSearchParams(new URL(renewalExceptionNotice.statusUrl).hash.slice(1)).get("token");
+  const renewalExceptionStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${renewalExceptionToken}` }
+  });
+  assert.equal(renewalExceptionStatus.status, 200, await renewalExceptionStatus.clone().text());
+  const renewalExceptionPublic = await renewalExceptionStatus.json();
+  assert.equal(renewalExceptionPublic.mode, "subscription_renewal");
+  assert.equal(renewalExceptionPublic.paymentStatus, "paid_exception");
+  assert.equal(renewalExceptionPublic.totals.reportedChargedAmount, 2484);
+
+  const exceptionReadinessResponse = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  assert.equal(exceptionReadinessResponse.status, 200, await exceptionReadinessResponse.clone().text());
+  const exceptionReadiness = await exceptionReadinessResponse.json();
+  assert.equal(exceptionReadiness.summary.paidExceptions, 1);
+  assert.match(exceptionReadiness.checks.find((check) => check.id === "paid_exceptions").detail, /1 orders, 0 renewals/);
+  const exceptionOperationsResponse = await callApi(worker, env, `/api/v1/internal/orders/${renewalExceptionOrder.id}`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  assert.equal(exceptionOperationsResponse.status, 200, await exceptionOperationsResponse.clone().text());
+  const exceptionOperations = await exceptionOperationsResponse.json();
+  assert.equal(exceptionOperations.totals.breakdownAvailable, false);
+  assert.equal(exceptionOperations.totals.breakdownAuthority, "unavailable");
+  assert.equal(exceptionOperations.totals.subtotalAmount, null);
+  assert.equal(exceptionOperations.totals.deliveryAmount, null);
+  assert.equal(exceptionOperations.totals.taxAmount, null);
+
+  const exceptionPartialRefundEvent = JSON.stringify({
+    id: "evt_exceptionpartialrefund123",
+    type: "charge.refunded",
+    livemode: false,
+    data: { object: {
+      id: "ch_exceptionpartialrefund123",
+      payment_intent: "pi_exception123",
+      amount: 2484,
+      amount_refunded: 400,
+      refunded: false,
+      currency: "usd"
+    } }
+  });
+  const exceptionPartialRefund = await signedStripeWebhook(worker, env, exceptionPartialRefundEvent, []);
+  assert.equal(exceptionPartialRefund.status, 200, await exceptionPartialRefund.clone().text());
+  assert.deepEqual({ ...native.prepare(`
+    SELECT financial_status, refunded_amount FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_exception123'
+  `).get() }, { financial_status: "partially_refunded", refunded_amount: 400 });
+  const partialExceptionStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${renewalExceptionToken}` }
+  });
+  assert.equal(partialExceptionStatus.status, 200, await partialExceptionStatus.clone().text());
+  const partialException = await partialExceptionStatus.json();
+  assert.equal(partialException.financialState, "exception");
+  assert.equal(partialException.paymentStatus, "paid_exception");
+  assert.equal(partialException.totals.refundedAmount, 400);
+  assert.equal(partialException.totals.netPaidAmount, 2084);
 
   const exceptionRefundEvent = JSON.stringify({
     id: "evt_exceptionrefund123",
@@ -429,6 +513,9 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.deepEqual({ ...native.prepare(`
     SELECT financial_status, refunded_amount FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_exception123'
   `).get() }, { financial_status: "refunded", refunded_amount: 2484 });
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, refunded_amount FROM orders WHERE provider_invoice_ref = 'in_exception123'
+  `).get() }, { status: "refunded", refunded_amount: 2484 });
 
   const exceptionDisputeClosedEvent = JSON.stringify({
     id: "evt_exceptiondisputeclosed123",
@@ -446,6 +533,9 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare(`
     SELECT financial_status FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_exception123'
   `).get().financial_status, "resolved");
+  assert.equal(native.prepare(`
+    SELECT status FROM orders WHERE provider_invoice_ref = 'in_exception123'
+  `).get().status, "refunded");
 
   const pauseRetryEvent = JSON.stringify({
     id: "evt_pauseretry123",

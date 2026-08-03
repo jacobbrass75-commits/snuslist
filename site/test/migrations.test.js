@@ -26,13 +26,15 @@ test("table rebuild migrations use D1-supported deferred foreign keys", () => {
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 21);
+  assert.equal(migrations.length, 22);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 30);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 31);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_order_status_token_hash' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_payment_events_due'").get()?.ok, 1);
   database.close();
 });
 
@@ -100,7 +102,7 @@ test("provider recovery migration quarantines every unresolved legacy creating c
   `);
   assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), [
     "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql",
-    "0020_waitlist_club_hard_cap.sql"
+    "0020_waitlist_club_hard_cap.sql", "0021_payment_recovery_and_order_access.sql"
   ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
@@ -222,7 +224,8 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0011_brainy_madame_hydra.sql", "0012_conscious_mandroid.sql", "0013_worried_strong_guy.sql",
     "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql",
     "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql",
-    "0019_catalog_product_media_authorization.sql", "0020_waitlist_club_hard_cap.sql"
+    "0019_catalog_product_media_authorization.sql", "0020_waitlist_club_hard_cap.sql",
+    "0021_payment_recovery_and_order_access.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at
@@ -265,6 +268,46 @@ test("subscription migration preserves a historical order, item, and delivery wi
     SELECT actor_ref FROM audit_events
     WHERE object_ref = 'order_history' AND action = 'delivery.cancelled'
   `).get().actor_ref, "system:financial-control");
+  database.prepare(`
+    INSERT INTO order_status_tokens (id, order_id, token_hash, issued_at, expires_at)
+    VALUES ('status_token_history', 'order_history', 'status_hash_history', 10, 20)
+  `).run();
+  assert.equal(database.prepare("SELECT purpose FROM order_status_tokens WHERE id = 'status_token_history'").get().purpose, "email");
+  assert.throws(
+    () => database.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, issued_at, expires_at)
+      VALUES ('status_token_duplicate', 'order_history', 'status_hash_history', 10, 20)
+    `).run(),
+    /UNIQUE constraint failed/
+  );
+  assert.throws(
+    () => database.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, issued_at, expires_at)
+      VALUES ('status_token_invalid', 'order_history', 'status_hash_invalid', 20, 20)
+    `).run(),
+    /CHECK constraint failed/
+  );
+  database.prepare(`
+    INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+    VALUES ('status_browser_history', 'order_history', 'status_browser_hash', 'browser', 10, 20)
+  `).run();
+  assert.throws(
+    () => database.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
+      VALUES ('status_browser_duplicate', 'order_history', 'status_browser_hash_2', 'browser', 10, 20)
+    `).run(),
+    /UNIQUE constraint failed/
+  );
+  assert.throws(
+    () => database.prepare("UPDATE orders SET payment_amount_authority = 'browser_claimed' WHERE id = 'order_history'").run(),
+    /CHECK constraint failed/
+  );
+  database.exec(`
+    DELETE FROM deliveries WHERE order_id = 'order_history';
+    DELETE FROM order_items WHERE order_id = 'order_history';
+    DELETE FROM orders WHERE id = 'order_history';
+  `);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM order_status_tokens WHERE order_id = 'order_history'").get().count, 0);
   database.close();
 });
 

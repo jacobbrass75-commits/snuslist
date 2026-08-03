@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { buildPolicyManifest } from "../scripts/policy-digest.mjs";
+import { financialTerminalView, resolveCheckoutSession, resolveStatusAccess } from "../order-status-state.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const index = readFileSync(resolve(root, "index.html"), "utf8");
@@ -93,6 +94,123 @@ test("payment returns never auto-submit except an exact completed verification c
   assert.match(resume, /has not confirmed an order or charge/);
 });
 
+test("order confirmation keeps estimates nonfinal and status capabilities out of URLs", () => {
+  const confirmation = readFileSync(resolve(root, "order-confirmation.js"), "utf8");
+  const statusState = readFileSync(resolve(root, "order-status-state.js"), "utf8");
+  const confirmationHtml = readFileSync(resolve(root, "order-confirmation.html"), "utf8");
+  const styles = readFileSync(resolve(root, "styles.css"), "utf8");
+  assert.match(confirmation, /Checkout estimate — not a receipt/);
+  assert.match(confirmation, /Final charged amount/);
+  assert.match(confirmation, /Not yet confirmed/);
+  assert.match(confirmation, /Server-confirmed receipt/);
+  assert.match(confirmation, /Total charged/);
+  assert.match(confirmation, /Net paid/);
+  assert.match(confirmation, /Amount reported by Stripe/);
+  assert.match(confirmation, /Authorization: `Bearer \$\{statusToken\}`/);
+  assert.match(statusState, /new URLSearchParams\(String\(url\.hash/);
+  assert.match(confirmation, /resolveStatusAccess\(\{ url: pageUrl, storage: sessionStorage, hasExplicitSession \}\)/);
+  assert.match(confirmation, /statusResolution\.conflictingSources/);
+  assert.match(confirmation, /persistStatusAccess\(sessionStorage, statusLocator, statusToken\)/);
+  assert.match(confirmation, /pageUrl\.hash = ""/);
+  assert.match(confirmation, /financialTerminalView\(status\.paymentStatus, deliveryStatus\)/);
+  assert.match(confirmation, /No charge was confirmed by the server/);
+  assert.match(confirmation, /<dl class="order-receipt__rows">/);
+  assert.match(confirmationHtml, /id="order-financial-announcement"[^>]*aria-live="polite"/);
+  assert.match(styles, /grid-template-columns: minmax\(0, 1fr\) auto/);
+  assert.match(styles, /\.order-receipt__row dd[^}]*white-space: nowrap/);
+  assert.doesNotMatch(confirmation, /localStorage/);
+  assert.doesNotMatch(confirmation, /orders\/status\?token=/);
+});
+
+test("order status access is keyed per order and rejects conflicting or malformed sources", () => {
+  const values = new Map();
+  const storage = {
+    getItem: (key) => values.get(key) || null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key)
+  };
+  const tokenA = `ost_${"a".repeat(43)}`;
+  const tokenB = `ost_${"b".repeat(43)}`;
+  const linkA = new URL(`https://shop.example/order-confirmation.html?ref=SS-AAAAAAAAAAAA#token=${tokenA}`);
+  const linkB = new URL(`https://shop.example/order-confirmation.html?ref=SS-BBBBBBBBBBBB#token=${tokenB}`);
+  assert.equal(resolveStatusAccess({ url: linkA, storage }).value, tokenA);
+  assert.equal(resolveStatusAccess({ url: linkB, storage }).value, tokenB);
+  assert.equal(resolveStatusAccess({ url: new URL("https://shop.example/order-confirmation.html?ref=SS-AAAAAAAAAAAA"), storage }).value, tokenA);
+  assert.equal(resolveStatusAccess({ url: new URL("https://shop.example/order-confirmation.html?ref=SS-BBBBBBBBBBBB"), storage }).value, tokenB);
+
+  const conflict = resolveStatusAccess({
+    url: new URL(`https://shop.example/order-confirmation.html?session_id=cs_test_new123&ref=SS-AAAAAAAAAAAA#token=${tokenA}`),
+    storage,
+    hasExplicitSession: true
+  });
+  assert.equal(conflict.conflictingSources, true);
+  assert.equal(conflict.value, "");
+  assert.equal(resolveStatusAccess({ url: new URL("https://shop.example/order-confirmation.html?ref=SS-AAAAAAAAAAAA"), storage }).value, "");
+
+  const malformed = resolveStatusAccess({
+    url: new URL("https://shop.example/order-confirmation.html?ref=SS-BBBBBBBBBBBB#token=broken"),
+    storage
+  });
+  assert.equal(malformed.invalidFragment, true);
+  assert.equal(resolveStatusAccess({ url: new URL("https://shop.example/order-confirmation.html?ref=SS-BBBBBBBBBBBB"), storage }).value, "");
+});
+
+test("order references never fall back to a stale checkout session", () => {
+  const values = new Map([["checkout-session", "cs_test_orderB123"]]);
+  const storage = {
+    getItem: (key) => values.get(key) || null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key)
+  };
+  const keyed = resolveCheckoutSession({
+    queryValue: null,
+    storage,
+    storageKey: "checkout-session",
+    hasStatusSource: true
+  });
+  assert.equal(keyed.value, "");
+  assert.equal(values.has("checkout-session"), false);
+
+  values.set("checkout-session", "cs_test_orderB123");
+  const explicitMixed = resolveCheckoutSession({
+    queryValue: "cs_test_orderB123",
+    storage,
+    storageKey: "checkout-session",
+    hasStatusSource: true
+  });
+  assert.equal(explicitMixed.value, "");
+  assert.equal(values.has("checkout-session"), false);
+
+  values.set("checkout-session", "cs_test_orderB123");
+  const conflict = resolveCheckoutSession({
+    queryValue: "cs_test_orderB123",
+    storage,
+    storageKey: "checkout-session",
+    hasStatusSource: true,
+    conflictingSources: true
+  });
+  assert.equal(conflict.value, "");
+  assert.equal(values.has("checkout-session"), false);
+  const reload = resolveCheckoutSession({
+    queryValue: null,
+    storage,
+    storageKey: "checkout-session",
+    hasStatusSource: true
+  });
+  assert.equal(reload.value, "");
+});
+
+test("post-delivery refunds and disputes preserve the completed delivery timeline", () => {
+  for (const paymentStatus of ["refunded", "disputed"]) {
+    const view = financialTerminalView(paymentStatus, "delivered");
+    assert.match(view.message, /after the attended delivery was completed/);
+    assert.match(view.deliveryText, /delivery was completed before this financial update/i);
+    assert.equal(view.reviewClass, "is-complete");
+    assert.equal(view.deliveryClass, "is-complete");
+    assert.doesNotMatch(JSON.stringify(view), /No delivery will occur/);
+  }
+});
+
 test("story exits before the shop and closed list actions remain explainable", () => {
   const app = readFileSync(resolve(root, "app.js"), "utf8");
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
@@ -122,6 +240,9 @@ test("route desk renders SKU-specific product-media blockers safely", () => {
   assert.match(ops, /escapeHtml\(item\.sku\)/);
   assert.match(ops, /escapeHtml\(item\.evidenceRef\)/);
   assert.match(ops, /Deactivate or renew/);
+  assert.match(opsHtml, /id="ops-payment-event-recoveries"/);
+  assert.match(ops, /data-retry-payment-event/);
+  assert.match(ops, /verified encrypted payload/i);
 });
 
 test("every displayed pouch uses an exact cited product package image", () => {

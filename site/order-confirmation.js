@@ -1,39 +1,68 @@
+import {
+  clearCheckoutSession,
+  financialTerminalView,
+  isValidCheckoutSessionId,
+  isValidStatusToken,
+  normalizeStatusLocator,
+  persistStatusAccess,
+  resolveCheckoutSession,
+  resolveStatusAccess
+} from "./order-status-state.js";
+
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
 const SESSION_STORAGE_KEY = "snooze-order-session-id";
 const SUPPORT_STORAGE_KEY = "snooze-support-email";
 const pageUrl = new URL(window.location.href);
+const hasExplicitSession = pageUrl.searchParams.has("session_id");
 const querySessionId = pageUrl.searchParams.get("session_id");
-const sessionResolution = resolveSessionId(querySessionId);
+const statusResolution = resolveStatusAccess({ url: pageUrl, storage: sessionStorage, hasExplicitSession });
+const hasStatusSource = pageUrl.searchParams.has("ref") || Boolean(pageUrl.hash);
+const sessionResolution = resolveCheckoutSession({
+  queryValue: querySessionId,
+  storage: sessionStorage,
+  storageKey: SESSION_STORAGE_KEY,
+  hasStatusSource,
+  conflictingSources: statusResolution.conflictingSources
+});
 const sessionId = sessionResolution.value;
+let statusToken = statusResolution.value;
+let statusLocator = statusResolution.locator;
 if (pageUrl.searchParams.has("session_id") && (!isValidSessionId(querySessionId) || sessionResolution.persisted)) {
   pageUrl.searchParams.delete("session_id");
-  window.history.replaceState({}, "", `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
 }
+if (pageUrl.hash) pageUrl.hash = "";
+window.history.replaceState({}, "", `${pageUrl.pathname}${pageUrl.search}`);
 
 const card = document.getElementById("order-status-card");
 const reference = document.getElementById("order-reference");
 const title = document.getElementById("order-status-title");
 const message = document.getElementById("order-status-message");
 const receipt = document.getElementById("order-receipt");
+const financialAnnouncement = document.getElementById("order-financial-announcement");
 const actions = document.getElementById("order-status-actions");
 const retryButton = document.getElementById("order-status-retry");
 const support = document.getElementById("order-support");
 const supportLink = document.getElementById("order-support-link");
 let polling = false;
+let lastFinancialAnnouncement = "";
 
 restoreSupportContact();
 hydrateSupportContact();
 
 retryButton.addEventListener("click", checkUntilSettled);
 
-if (!isValidSessionId(sessionId)) {
+if (statusResolution.conflictingSources) {
+  renderError("Conflicting order-status link", "This page contains both checkout-session and email-link credentials, so no order is shown. Open the original confirmation email or payment return by itself.");
+} else if (statusResolution.invalidLocator || statusResolution.invalidFragment) {
+  renderError("Order-status link invalid", "This secure order-status link is malformed. Open the original confirmation email or contact support; no stored order is shown as a fallback.");
+} else if (!statusToken && !isValidCheckoutSessionId(sessionId)) {
   renderError("Order reference missing", "Open this page from the secure payment confirmation. No browser message is accepted as proof of payment.");
 } else {
   checkUntilSettled();
 }
 
 async function checkUntilSettled() {
-  if (polling || !isValidSessionId(sessionId)) return;
+  if (polling || (!statusToken && !isValidCheckoutSessionId(sessionId))) return;
   polling = true;
   actions.hidden = true;
   retryButton.disabled = true;
@@ -47,7 +76,10 @@ async function checkUntilSettled() {
         const status = await fetchOrderStatus();
         lastError = undefined;
         renderStatus(status);
-        if (status.paymentStatus !== "processing") return;
+        if (status.paymentStatus !== "processing") {
+          if (!statusToken && status.referenceType === "order") await bootstrapStatusAccess();
+          return;
+        }
       } catch (error) {
         lastError = error;
         if (!isRetryableStatusError(error) || error.status === 0) break;
@@ -67,10 +99,13 @@ async function checkUntilSettled() {
 }
 
 async function fetchOrderStatus() {
-  const response = await fetchWithTimeout(`${config.apiBase}/orders/status?session_id=${encodeURIComponent(sessionId)}`, {
+  const endpoint = statusToken
+    ? `${config.apiBase}/orders/status`
+    : `${config.apiBase}/orders/status?session_id=${encodeURIComponent(sessionId)}`;
+  const response = await fetchWithTimeout(endpoint, {
     credentials: "same-origin",
     cache: "no-store",
-    headers: { Accept: "application/json" }
+    headers: { Accept: "application/json", ...(statusToken ? { Authorization: `Bearer ${statusToken}` } : {}) }
   }, 8_000);
   let payload = {};
   try { payload = await response.json(); } catch { /* Use the generic status error. */ }
@@ -80,13 +115,45 @@ async function fetchOrderStatus() {
     error.userMessage = payload.message;
     throw error;
   }
+  if (statusToken && statusLocator && normalizeStatusLocator(payload.reference) !== statusLocator) {
+    const error = new Error("order_status_reference_mismatch");
+    error.status = 409;
+    error.userMessage = "This saved status link does not match the requested order. Reopen the original confirmation email.";
+    throw error;
+  }
   return payload;
+}
+
+async function bootstrapStatusAccess() {
+  if (!isValidCheckoutSessionId(sessionId) || statusToken) return;
+  try {
+    const response = await fetchWithTimeout(`${config.apiBase}/orders/status-access`, {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId })
+    }, 8_000);
+    if (!response.ok) return;
+    const payload = await response.json();
+    if (!isValidStatusToken(payload.token)) return;
+    const locator = normalizeStatusLocator(payload.reference);
+    if (!locator) return;
+    statusToken = payload.token;
+    statusLocator = locator;
+    persistStatusAccess(sessionStorage, statusLocator, statusToken);
+    clearCheckoutSession(sessionStorage, SESSION_STORAGE_KEY);
+    const locatorUrl = new URL(window.location.href);
+    locatorUrl.searchParams.delete("session_id");
+    locatorUrl.searchParams.set("ref", statusLocator);
+    locatorUrl.hash = "";
+    window.history.replaceState({}, "", `${locatorUrl.pathname}${locatorUrl.search}`);
+  } catch { /* Status bootstrap is best-effort; the confirmation email carries an independent link. */ }
 }
 
 function renderStatus(status) {
   card.setAttribute("aria-busy", status.paymentStatus === "processing" ? "true" : "false");
   actions.hidden = true;
-  reference.textContent = `Order ${status.reference}`;
   const paymentStage = document.querySelector('[data-status-stage="payment"]');
   const reviewStage = document.querySelector('[data-status-stage="review"]');
   const deliveryStage = document.querySelector('[data-status-stage="delivery"]');
@@ -94,21 +161,8 @@ function renderStatus(status) {
   const scheduledAt = formatScheduledAt(status.scheduledAt);
   const supportEmail = String(status.supportEmail || "").trim();
   showSupportContact(supportEmail);
-
-  reviewStage.querySelector("span").textContent = scheduledAt
-    ? `Scheduled for ${scheduledAt}.`
-    : status.deliveryDay
-      ? `Typical route: ${String(status.deliveryDay)}. Appointment pending.`
-      : "Begins only after payment is confirmed.";
-  deliveryStage.querySelector("span").textContent = deliveryStatus === "delivered"
-    ? "Completed with the required attended handoff checks."
-    : deliveryStatus === "out_for_delivery"
-      ? "Out for attended delivery; the verified recipient and government ID are required."
-      : deliveryStatus === "failed"
-        ? "The delivery attempt was not completed."
-        : scheduledAt
-          ? `Attended handoff scheduled for ${scheduledAt}.`
-          : "Scheduling and ID check still required.";
+  for (const stage of [paymentStage, reviewStage, deliveryStage]) stage.classList.remove("is-complete", "is-warning");
+  reference.textContent = `${status.referenceType === "order" ? "Order" : "Checkout"} ${status.reference}`;
 
   if (status.paymentStatus === "confirmed") {
     title.textContent = status.totals.refundedAmount > 0
@@ -120,48 +174,145 @@ function renderStatus(status) {
       ? `${scheduledAt ? `Your route is scheduled for ${scheduledAt}.` : "Your route has been scheduled."} The verified recipient and government ID are required at handoff.`
       : deliveryStatus === "delivered"
         ? "Your attended delivery is complete."
+      : deliveryStatus === "cancelled"
+        ? "Payment is confirmed, but the route was cancelled. No delivery is scheduled; contact support with questions."
+      : deliveryStatus === "failed"
+        ? "Payment is confirmed, but the attended delivery attempt was not completed. The route team must review it before any next step."
       : status.mode === "subscription"
         ? "Your first order is awaiting route review. A private billing-management link was sent by email; future paid renewals still require catalog, route, and inventory review."
         : "Your order is recorded and awaiting route review. Delivery is not scheduled yet.";
     paymentStage.classList.add("is-complete");
     paymentStage.querySelector("span").textContent = "Confirmed by the payment webhook and order record.";
-    if (["scheduled", "out_for_delivery", "delivered"].includes(deliveryStatus)) reviewStage.classList.add("is-complete");
-    if (deliveryStatus === "delivered") deliveryStage.classList.add("is-complete");
+    if (deliveryStatus === "cancelled") {
+      setTimelineStage(reviewStage, "Route cancelled; this order will not be scheduled.", "is-warning");
+      setTimelineStage(deliveryStage, "No delivery will occur while this order is cancelled.", "is-warning");
+    } else {
+      setTimelineStage(reviewStage, scheduledAt
+        ? `Scheduled for ${scheduledAt}.`
+        : status.deliveryDay
+          ? `Typical route: ${String(status.deliveryDay)}. Appointment pending.`
+          : "Awaiting route review; no appointment has been set.",
+      ["scheduled", "out_for_delivery", "delivered"].includes(deliveryStatus) ? "is-complete" : "");
+      setTimelineStage(deliveryStage, deliveryStatus === "delivered"
+        ? "Completed with the required attended handoff checks."
+        : deliveryStatus === "out_for_delivery"
+          ? "Out for attended delivery; the verified recipient and government ID are required."
+          : deliveryStatus === "failed"
+            ? "The delivery attempt was not completed."
+            : scheduledAt
+              ? `Attended handoff scheduled for ${scheduledAt}.`
+              : "Not scheduled; attended handoff and ID check are still required.",
+      deliveryStatus === "delivered" ? "is-complete" : deliveryStatus === "failed" ? "is-warning" : "");
+    }
     try {
       sessionStorage.removeItem("snooze-cart");
       sessionStorage.removeItem("snooze-checkout-key");
       sessionStorage.removeItem("snooze-checkout-return");
     } catch { /* Payment status remains usable when browser storage is unavailable. */ }
   } else if (status.paymentStatus === "paid_exception") {
-    title.textContent = "Payment received; manual review required.";
-    message.textContent = "Do not submit another payment. The charge is recorded for operator reconciliation, but no delivery is scheduled.";
-    paymentStage.classList.add("is-complete");
+    const exceptionRefunded = Number(status.totals?.refundedAmount || 0);
+    title.textContent = exceptionRefunded > 0 ? "Charge exception; refund recorded." : "Charge received; totals under review.";
+    message.textContent = exceptionRefunded > 0
+      ? "Do not pay again. Stripe reports a charge and a verified refund, but the remaining breakdown still requires reconciliation. No delivery is scheduled."
+      : "Do not pay again. Stripe reports a charge, but it did not reconcile to the saved checkout. No delivery is scheduled.";
+    paymentStage.classList.add("is-warning");
+    paymentStage.querySelector("span").textContent = "Charge reported by Stripe; order reconciliation required.";
+    setTimelineStage(reviewStage, "Reconciliation required; route review is blocked.", "is-warning");
+    setTimelineStage(deliveryStage, "No delivery is scheduled for this exception.", "is-warning");
   } else if (["refunded", "disputed"].includes(status.paymentStatus)) {
+    const terminalView = financialTerminalView(status.paymentStatus, deliveryStatus);
     title.textContent = status.paymentStatus === "refunded" ? "Payment refunded." : "Payment disputed.";
-    message.textContent = "This order is not eligible to proceed to delivery while the payment is in this state.";
+    message.textContent = terminalView.message;
+    setTimelineStage(paymentStage, terminalView.paymentText, "is-warning");
+    setTimelineStage(reviewStage, terminalView.reviewText, terminalView.reviewClass);
+    setTimelineStage(deliveryStage, terminalView.deliveryText, terminalView.deliveryClass);
   } else if (["failed", "expired"].includes(status.paymentStatus)) {
-    title.textContent = status.paymentStatus === "expired" ? "Payment session expired." : "Payment was not completed.";
-    message.textContent = "No confirmed order was created. Return to the shop to start a new checkout when available.";
+    title.textContent = status.paymentStatus === "expired" ? "Checkout expired." : "No charge confirmed.";
+    message.textContent = "No confirmed order was created. This estimate is not a receipt; return to the shop to start a new checkout when available.";
+    setTimelineStage(paymentStage, "No charge was confirmed by the server.");
+    setTimelineStage(reviewStage, "Route review did not start.");
+    setTimelineStage(deliveryStage, "No delivery is scheduled.");
   } else {
-    title.textContent = "Confirming payment...";
-    message.textContent = "The server is waiting for the signed processor event. Do not submit another payment.";
+    title.textContent = "Confirming the charge...";
+    message.textContent = "We have not confirmed a charge or order yet. Do not pay again. Tax and the final charged amount appear only after the signed Stripe event creates the order record.";
+    setTimelineStage(paymentStage, "Waiting for a signed payment event and saved order record.");
+    setTimelineStage(reviewStage, "Route review has not started.");
+    setTimelineStage(deliveryStage, "No delivery is scheduled.");
   }
   renderReceipt(status);
 }
 
 function renderReceipt(status) {
   const items = Array.isArray(status.items) ? status.items : [];
+  const totals = status.totals || {};
+  const state = String(status.financialState || "estimate");
   receipt.hidden = false;
-  receipt.innerHTML = [
-    ...(status.mode === "subscription" ? ['<div class="order-receipt__line"><span>Plan</span><strong>Every 30 days</strong></div>'] : []),
-    ...items.map((item) => `<div class="order-receipt__line"><span>${escapeHtml(item.display_name)} × ${Number(item.quantity)}</span><strong>${formatMoney(Number(item.unit_amount) * Number(item.quantity), status.totals.currency)}</strong></div>`),
-    `<div class="order-receipt__line"><span>Subtotal</span><strong>${formatMoney(status.totals.subtotalAmount, status.totals.currency)}</strong></div>`,
-    ...(status.totals.discountAmount ? [`<div class="order-receipt__line"><span>Discount</span><strong>−${formatMoney(status.totals.discountAmount, status.totals.currency)}</strong></div>`] : []),
-    ...(status.totals.refundedAmount ? [`<div class="order-receipt__line"><span>Refunded</span><strong>−${formatMoney(status.totals.refundedAmount, status.totals.currency)}</strong></div>`] : []),
-    `<div class="order-receipt__line"><span>Delivery</span><strong>${formatMoney(status.totals.deliveryAmount, status.totals.currency)}</strong></div>`,
-    `<div class="order-receipt__line"><span>Tax</span><strong>${formatMoney(status.totals.taxAmount, status.totals.currency)}</strong></div>`,
-    `<div class="order-receipt__total"><span>${status.mode === "subscription" ? "Charged today" : "Total"}</span><strong>${formatMoney(status.totals.totalAmount, status.totals.currency)}</strong></div>`
-  ].join("");
+  receipt.dataset.financialState = state;
+  if (state === "exception") {
+    const providerReported = totals.reportedChargedAmount != null;
+    const refundedAmount = Number(totals.refundedAmount || 0);
+    const rows = [{
+      label: providerReported ? "Reported charge" : "Charge amount",
+      value: providerReported ? formatMoney(totals.reportedChargedAmount, totals.currency) : "Under review",
+      total: true
+    }, ...(refundedAmount > 0 ? [
+      { label: "Refund recorded", value: `−${formatMoney(refundedAmount, totals.currency)}` },
+      { label: "Net amount", value: formatMoney(totals.netPaidAmount, totals.currency), total: true }
+    ] : [])];
+    receipt.innerHTML = `${providerReported ? "<h2>Amount reported by Stripe</h2>" : "<h2>Charge amount under review</h2>"}<p class="order-receipt__note">Breakdown unavailable while we reconcile this charge.</p>${receiptRows(rows)}`;
+    announceFinancialStatus(providerReported
+      ? `Stripe reported a charge of ${formatMoney(totals.reportedChargedAmount, totals.currency)}${refundedAmount > 0 ? ` and a refund of ${formatMoney(refundedAmount, totals.currency)}` : ""}. The breakdown is under review.`
+      : "The charge amount and breakdown are under review.");
+    return;
+  }
+  const estimate = state === "estimate";
+  const refunded = state === "refunded";
+  const disputed = state === "disputed";
+  const heading = estimate ? "Checkout estimate — not a receipt" : disputed ? "Recorded charge — payment disputed" : "Server-confirmed receipt";
+  const rows = [
+    ...(status.mode === "subscription" ? [{ label: "Plan", value: "Every 30 days" }] : []),
+    ...items.map((item) => ({
+      label: `${escapeHtml(item.display_name)} &times; ${Number(item.quantity)}`,
+      value: formatMoney(Number(item.unit_amount) * Number(item.quantity), totals.currency),
+      labelIsHtml: true
+    })),
+    { label: estimate ? "Estimated merchandise" : "Merchandise", value: formatMoney(totals.subtotalAmount, totals.currency) },
+    ...(totals.discountAmount ? [{ label: "Discount", value: `&minus;${formatMoney(totals.discountAmount, totals.currency)}`, valueIsHtml: true }] : []),
+    { label: "Delivery", value: formatMoney(totals.deliveryAmount, totals.currency) },
+    { label: "Tax", value: estimate ? "Pending confirmation" : formatMoney(totals.taxAmount, totals.currency) }
+  ];
+  if (estimate) {
+    rows.push({ label: "Final charged amount", value: "Not yet confirmed", total: true });
+    announceFinancialStatus("The final charged amount is not yet confirmed.");
+  } else if (refunded) {
+    rows.push({ label: "Original charge", value: formatMoney(totals.chargedAmount, totals.currency) });
+    rows.push({ label: "Refunded", value: `&minus;${formatMoney(totals.refundedAmount, totals.currency)}`, valueIsHtml: true });
+    rows.push({ label: "Net paid", value: formatMoney(totals.netPaidAmount, totals.currency), total: true });
+    announceFinancialStatus(`Net paid after refund: ${formatMoney(totals.netPaidAmount, totals.currency)}.`);
+  } else {
+    rows.push({
+      label: disputed ? "Original charge" : status.mode === "subscription" ? "Charged today" : "Total charged",
+      value: formatMoney(totals.chargedAmount, totals.currency),
+      total: true
+    });
+    announceFinancialStatus(`${disputed ? "Original charge" : "Final total charged"}: ${formatMoney(totals.chargedAmount, totals.currency)}.`);
+  }
+  receipt.innerHTML = `<h2>${heading}</h2><p class="order-receipt__note">${estimate ? "Tax and the final charged amount are still pending server confirmation." : "Tax and total match the signed Stripe payment event and saved order record."}</p>${receiptRows(rows)}`;
+}
+
+function receiptRows(rows) {
+  return `<dl class="order-receipt__rows">${rows.map((row) => `<div class="order-receipt__row${row.total ? " order-receipt__total" : ""}"><dt>${row.labelIsHtml ? row.label : escapeHtml(row.label)}</dt><dd>${row.valueIsHtml ? row.value : escapeHtml(row.value)}</dd></div>`).join("")}</dl>`;
+}
+
+function announceFinancialStatus(value) {
+  if (!financialAnnouncement || value === lastFinancialAnnouncement) return;
+  lastFinancialAnnouncement = value;
+  financialAnnouncement.textContent = value;
+}
+
+function setTimelineStage(stage, text, stateClass = "") {
+  stage.querySelector("span").textContent = text;
+  if (stateClass) stage.classList.add(stateClass);
 }
 
 function renderError(heading, body, allowRetry = false) {
@@ -214,32 +365,6 @@ function showSupportContact(value) {
   supportLink.href = `mailto:${supportEmail}`;
   support.hidden = false;
   try { sessionStorage.setItem(SUPPORT_STORAGE_KEY, supportEmail); } catch { /* The visible contact remains usable. */ }
-}
-
-function resolveSessionId(queryValue) {
-  if (queryValue !== null) {
-    const value = String(queryValue);
-    return { value, persisted: isValidSessionId(value) && storeSessionId(value) };
-  }
-  try {
-    const stored = sessionStorage.getItem(SESSION_STORAGE_KEY) || "";
-    return { value: isValidSessionId(stored) ? stored : "", persisted: true };
-  } catch {
-    return { value: "", persisted: false };
-  }
-}
-
-function storeSessionId(value) {
-  try {
-    sessionStorage.setItem(SESSION_STORAGE_KEY, value);
-    return sessionStorage.getItem(SESSION_STORAGE_KEY) === value;
-  } catch {
-    return false;
-  }
-}
-
-function isValidSessionId(value) {
-  return /^cs_(?:test_|live_)?[A-Za-z0-9]+$/.test(String(value || ""));
 }
 
 function isRetryableStatusError(error) {

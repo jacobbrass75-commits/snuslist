@@ -420,14 +420,25 @@ export const paymentEvents = sqliteTable(
     attempts: integer("attempts").notNull().default(0),
     lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }),
     processedAt: integer("processed_at", { mode: "timestamp_ms" }),
-    errorCode: text("error_code")
+    errorCode: text("error_code"),
+    payloadCipher: text("payload_cipher"),
+    payloadIv: text("payload_iv"),
+    piiKeyVersion: integer("pii_key_version"),
+    payloadDeleteAt: integer("payload_delete_at", { mode: "timestamp_ms" }),
+    nextAttemptAt: integer("next_attempt_at", { mode: "timestamp_ms" })
   },
   (table) => [
     primaryKey({ columns: [table.provider, table.eventId] }),
     index("idx_payment_events_status_received").on(table.status, table.receivedAt),
     index("idx_payment_events_object").on(table.provider, table.eventType, table.objectRef),
+    index("idx_payment_events_payload_retention").on(table.payloadDeleteAt),
+    index("idx_payment_events_due").on(table.status, table.nextAttemptAt),
     check("ck_payment_event_status", sql`${table.status} IN ('received', 'processing', 'processed', 'failed', 'ignored')`),
-    check("ck_payment_event_attempts", sql`${table.attempts} BETWEEN 0 AND 24`)
+    check("ck_payment_event_attempts", sql`${table.attempts} BETWEEN 0 AND 24`),
+    check("ck_payment_event_payload", sql`
+      (${table.payloadCipher} IS NULL AND ${table.payloadIv} IS NULL AND ${table.piiKeyVersion} IS NULL AND ${table.payloadDeleteAt} IS NULL)
+      OR (${table.payloadCipher} IS NOT NULL AND ${table.payloadIv} IS NOT NULL AND ${table.piiKeyVersion} > 0 AND ${table.payloadDeleteAt} > ${table.receivedAt})
+    `)
   ]
 );
 
@@ -476,6 +487,9 @@ export const orders = sqliteTable(
     paymentProvider: text("payment_provider").notNull(),
     providerPaymentRef: text("provider_payment_ref").notNull(),
     providerInvoiceRef: text("provider_invoice_ref"),
+    paymentAmountAuthority: text("payment_amount_authority"),
+    paymentBreakdownAuthority: text("payment_breakdown_authority"),
+    browserStatusAccessDisabledAt: integer("browser_status_access_disabled_at", { mode: "timestamp_ms" }),
     recipientNameCipher: text("recipient_name_cipher"),
     recipientNameIv: text("recipient_name_iv"),
     customerEmailCipher: text("customer_email_cipher"),
@@ -510,8 +524,33 @@ export const orders = sqliteTable(
     check("ck_order_origin", sql`${table.checkoutId} IS NOT NULL OR ${table.subscriptionId} IS NOT NULL`),
     check("ck_orders_status", sql`${table.status} IN ('paid_pending_review', 'paid_exception', 'scheduled', 'out_for_delivery', 'delivered', 'failed_delivery', 'cancelled', 'refunded', 'disputed')`),
     check("ck_orders_currency", sql`${table.currency} = 'usd'`),
+    check("ck_orders_payment_amount_authority", sql`${table.paymentAmountAuthority} IS NULL OR ${table.paymentAmountAuthority} IN ('provider_reported', 'local_fallback')`),
+    check("ck_orders_payment_breakdown_authority", sql`${table.paymentBreakdownAuthority} IS NULL OR ${table.paymentBreakdownAuthority} IN ('provider_reported', 'local_calculated', 'unavailable')`),
     check("ck_orders_refunded_amount", sql`${table.refundedAmount} >= 0 AND ${table.refundedAmount} <= ${table.totalAmount}`),
     check("ck_orders_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.discountAmount} <= ${table.subtotalAmount} AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} = ${table.subtotalAmount} - ${table.discountAmount} + ${table.deliveryAmount} + ${table.taxAmount}`)
+  ]
+);
+
+export const orderStatusTokens = sqliteTable(
+  "order_status_tokens",
+  {
+    id: text("id").primaryKey(),
+    orderId: text("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull(),
+    purpose: text("purpose").notNull().default("email"),
+    issuedAt: integer("issued_at", { mode: "timestamp_ms" }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+    lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    uniqueIndex("uq_order_status_token_hash").on(table.tokenHash),
+    uniqueIndex("uq_order_status_token_active_browser").on(table.orderId).where(sql`${table.purpose} = 'browser' AND ${table.revokedAt} IS NULL`),
+    index("idx_order_status_tokens_order_expiry").on(table.orderId, table.expiresAt),
+    check("ck_order_status_token_purpose", sql`${table.purpose} IN ('email', 'browser')`),
+    check("ck_order_status_token_window", sql`${table.expiresAt} > ${table.issuedAt}`),
+    check("ck_order_status_token_revoked", sql`${table.revokedAt} IS NULL OR ${table.revokedAt} >= ${table.issuedAt}`),
+    check("ck_order_status_token_last_used", sql`${table.lastUsedAt} IS NULL OR ${table.lastUsedAt} >= ${table.issuedAt}`)
   ]
 );
 

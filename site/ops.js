@@ -44,6 +44,7 @@ document.getElementById("ops-refresh").addEventListener("click", refreshDesk);
 document.getElementById("ops-filter").addEventListener("change", () => loadOrders());
 document.getElementById("ops-load-more").addEventListener("click", () => loadOrders({ append: true }));
 document.getElementById("ops-notification-failures").addEventListener("click", retryNotification);
+document.getElementById("ops-payment-event-recoveries").addEventListener("click", retryPaymentEvent);
 document.getElementById("ops-checkout-recoveries").addEventListener("click", retryCheckoutRecovery);
 document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
 document.addEventListener("keydown", resetInactivityTimer);
@@ -52,6 +53,7 @@ orderList.addEventListener("click", (event) => {
   if (trigger) loadOrder(trigger.dataset.orderId);
 });
 detailPanel.addEventListener("submit", handleTransition);
+detailPanel.addEventListener("click", handleStatusAccess);
 campaignForm.addEventListener("submit", handleCampaign);
 document.getElementById("ops-campaign-preview").addEventListener("click", () => submitCampaign(true));
 
@@ -109,6 +111,7 @@ function renderReadiness() {
     document.getElementById("ops-readiness-checks").innerHTML = '<p class="ops-empty">Readiness data is unavailable.</p>';
     document.getElementById("ops-product-media").innerHTML = "";
     document.getElementById("ops-notification-failures").innerHTML = "";
+    document.getElementById("ops-payment-event-recoveries").innerHTML = "";
     document.getElementById("ops-checkout-recoveries").innerHTML = "";
     return;
   }
@@ -143,6 +146,14 @@ function renderReadiness() {
       <article><div><strong>${escapeHtml(statusLabel(failure.kind))}</strong><span>${escapeHtml(statusLabel(failure.queue))} · ${Number(failure.attempts)} attempts · ${escapeHtml(statusLabel(failure.errorCode))}</span><time>${escapeHtml(formatDateTime(failure.createdAt))}</time></div><button class="button button--cream" type="button" data-retry-notification="${escapeAttribute(failure.id)}" data-notification-queue="${escapeAttribute(failure.queue)}">Retry delivery</button></article>
     `).join("")}</div>
   ` : "";
+  const paymentRecoveries = state.readiness?.paymentEventRecoveries || [];
+  const paymentRecoveryTotal = Number(state.readiness?.paymentEventRecoveryTotal ?? paymentRecoveries.length);
+  document.getElementById("ops-payment-event-recoveries").innerHTML = paymentRecoveries.length ? `
+    <div class="ops-panel-heading"><h2>Payment-event recovery</h2><span>${paymentRecoveryTotal} unresolved${state.readiness?.paymentEventRecoveriesTruncated ? ` Â· showing first ${paymentRecoveries.length}` : ""}</span></div>
+    <div class="ops-failure-list">${paymentRecoveries.map((recovery) => `
+      <article class="${Number(recovery.attempts) >= 24 ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.eventType)}</strong><span>${escapeHtml(statusLabel(recovery.status))} Â· ${Number(recovery.attempts)} attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` Â· ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe event: <code>${escapeHtml(recovery.eventId)}</code> Â· object <code>${escapeHtml(recovery.objectRef)}</code></time><small>${recovery.replayAvailable ? "A signature-verified encrypted payload is available for audited replay." : "No durable payload is available; reconcile this legacy event in Stripe."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-payment-event="${escapeAttribute(recovery.eventId)}">Replay verified event</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
+    `).join("")}</div>
+  ` : "";
   const checkoutRecoveries = state.readiness?.checkoutRecoveries || [];
   const checkoutRecoveryTotal = Number(state.readiness?.checkoutRecoveryTotal ?? checkoutRecoveries.length);
   document.getElementById("ops-checkout-recoveries").innerHTML = checkoutRecoveries.length ? `
@@ -151,6 +162,28 @@ function renderReadiness() {
       <article class="${recovery.blocking ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.reference)}</strong><span>${recovery.blocking ? "Launch blocker" : "Retry window"} · ${escapeHtml(statusLabel(recovery.phase))} · ${Number(recovery.attempts)} provider attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` · ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe lookup: <code>${escapeHtml(recovery.lookupRef)}</code> · Updated ${escapeHtml(formatDateTime(recovery.updatedAt))}</time><small>${recovery.replayAvailable ? "Replay the exact saved request from this desk. Inventory remains reserved until Stripe returns an authoritative session." : "Legacy recovery has no saved request. Search Stripe by the full lookup value and preserve inventory until provider state is established."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-checkout="${escapeAttribute(recovery.lookupRef)}">Replay saved request</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
     `).join("")}</div>
   ` : "";
+}
+
+async function retryPaymentEvent(event) {
+  const trigger = event.target.closest("[data-retry-payment-event]");
+  if (!trigger || state.busy) return;
+  setBusy(true);
+  notificationStatus.className = "ops-inline-status";
+  notificationStatus.textContent = "";
+  try {
+    const result = await opsFetch(`/internal/payment-events/${encodeURIComponent(trigger.dataset.retryPaymentEvent)}/retry`, { method: "POST" });
+    notificationStatus.className = "ops-inline-status is-success";
+    notificationStatus.textContent = result.recovered
+      ? `${result.eventId} was reconciled from its verified encrypted payload.`
+      : `${result.eventId} was replayed and remains under recovery; do not fulfill manually.`;
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    notificationStatus.className = "ops-inline-status is-error";
+    notificationStatus.textContent = error.userMessage || "The verified payment event could not be replayed.";
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function retryNotification(event) {
@@ -288,6 +321,7 @@ function renderMetrics() {
 
 function renderDetail(order) {
   const address = order.address || {};
+  const breakdownAvailable = order.totals.breakdownAvailable !== false;
   detailPanel.innerHTML = `
     <div class="ops-detail__head">
       <div><p class="kicker">${escapeHtml(order.delivery.invoiceNumber)}</p><h2>${escapeHtml(order.reference)}</h2></div>
@@ -303,14 +337,25 @@ function renderDetail(order) {
     <div class="ops-items">
       <h3>Manifest</h3>
       ${order.items.map((item) => `<div><span>${escapeHtml(item.product_name)} × ${Number(item.quantity)}<small>Lot ${escapeHtml(item.lot_id)}</small></span><strong>${formatMoney(Number(item.unit_amount) * Number(item.quantity), order.totals.currency)}</strong></div>`).join("")}
-      <div><span>Delivery</span><strong>${formatMoney(order.totals.deliveryAmount, order.totals.currency)}</strong></div>
-      <div><span>Tax</span><strong>${formatMoney(order.totals.taxAmount, order.totals.currency)}</strong></div>
+      ${breakdownAvailable
+        ? `<div><span>Delivery</span><strong>${formatMoney(order.totals.deliveryAmount, order.totals.currency)}</strong></div><div><span>Tax</span><strong>${formatMoney(order.totals.taxAmount, order.totals.currency)}</strong></div>`
+        : '<p class="ops-note">Provider-reported total; item, delivery, and tax breakdown unavailable during reconciliation.</p>'}
       ${order.totals.refundedAmount ? `<div><span>Refunded</span><strong>−${formatMoney(order.totals.refundedAmount, order.totals.currency)}</strong></div>` : ""}
-      <div class="ops-items__total"><span>Total paid</span><strong>${formatMoney(order.totals.totalAmount, order.totals.currency)}</strong></div>
+      <div class="ops-items__total"><span>${breakdownAvailable ? "Total paid" : "Provider-reported charge"}</span><strong>${formatMoney(order.totals.totalAmount, order.totals.currency)}</strong></div>
     </div>
+    ${renderStatusAccessActions(order)}
     ${renderActions(order)}
     <div class="ops-history"><h3>Audit trail</h3>${order.events.map((event) => `<div><span>${escapeHtml(statusLabel(event.action))}<small>Actor: ${escapeHtml(statusLabel(event.actorRef))}${event.metadata?.assignedEmployeeRef ? ` · Assigned: ${escapeHtml(event.metadata.assignedEmployeeRef)}` : ""}</small></span><time>${escapeHtml(formatDateTime(event.occurredAt))}</time></div>`).join("") || "<p>No events recorded.</p>"}</div>
   `;
+}
+
+function renderStatusAccessActions(order) {
+  return `<div class="ops-action" data-status-access-panel>
+    <h3>Secure customer status link</h3>
+    <p>Reissuing emails a fresh 90-day link and revokes earlier email links. Revoking all access also signs out any browser status link.</p>
+    <div class="ops-row"><button class="button button--ink" type="button" data-status-access="reissue" data-order-id-value="${escapeAttribute(order.id)}">Reissue email link</button><button class="button button--ghost" type="button" data-status-access="revoke" data-order-id-value="${escapeAttribute(order.id)}">Revoke all links</button></div>
+    <p class="form-error" role="status" aria-live="polite"></p>
+  </div>`;
 }
 
 function renderActions(order) {
@@ -380,6 +425,32 @@ async function handleTransition(event) {
   } catch (requestError) {
     if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
     error.textContent = requestError.userMessage || "The delivery record was not updated.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function handleStatusAccess(event) {
+  const trigger = event.target.closest("[data-status-access]");
+  if (!trigger || state.busy) return;
+  const action = trigger.dataset.statusAccess;
+  const orderId = trigger.dataset.orderIdValue;
+  const panel = trigger.closest("[data-status-access-panel]");
+  const message = panel.querySelector(".form-error");
+  if (action === "revoke" && !window.confirm("Revoke every active email and browser order-status link for this order?")) return;
+  message.textContent = "";
+  setBusy(true);
+  try {
+    const result = await opsFetch(`/internal/orders/${encodeURIComponent(orderId)}/status-access`, {
+      method: "POST",
+      body: JSON.stringify({ action, purpose: action === "reissue" ? "email" : "all" })
+    });
+    message.textContent = action === "reissue"
+      ? "A replacement link is queued for the retained customer email."
+      : `${Number(result.revoked || 0)} active link${Number(result.revoked || 0) === 1 ? "" : "s"} revoked.`;
+  } catch (requestError) {
+    if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
+    message.textContent = requestError.userMessage || "Status access could not be changed.";
   } finally {
     setBusy(false);
   }
