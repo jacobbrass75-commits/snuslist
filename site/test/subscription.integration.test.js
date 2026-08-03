@@ -237,7 +237,10 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     cadenceDays: 30,
     termsVersion: SUBSCRIPTION_TERMS_VERSION
   });
-  const reservedAnonymousStorefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const reservedAnonymousStorefrontResponse = await callApi(worker, {
+    ...env,
+    DB: { prepare(sql) { return db.prepare(sql); } }
+  }, "/api/v1/storefront", { method: "GET" });
   const reservedAnonymousStorefront = await reservedAnonymousStorefrontResponse.json();
   assert.equal(reservedAnonymousStorefront.commerce.available, false);
   assert.equal(reservedAnonymousStorefront.subscriptions.available, false);

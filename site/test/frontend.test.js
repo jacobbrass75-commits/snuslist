@@ -571,7 +571,9 @@ test("public GET requests can use short server caches while mutations remain unc
   const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
   assert.match(app, /cache: method === "GET" \? "default" : "no-store"/);
   assert.match(worker, /PUBLIC_PROBE_CACHE_CONTROL = "public, max-age=5, must-revalidate"/);
-  assert.match(worker, /new Request\(`\$\{url\.origin\}\$\{url\.pathname\}`/);
+  assert.match(worker, /const key = `\$\{url\.pathname\}\|\$\{publicCacheNamespace\(env\)\}`/);
+  assert.match(worker, /const publicGetCaches = new WeakMap\(\)/);
+  assert.doesNotMatch(worker, /caches\?\.default|caches\.default/);
   assert.doesNotMatch(worker, /stale-if-error/);
 });
 

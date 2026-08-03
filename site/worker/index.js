@@ -53,12 +53,18 @@ const CLUB_CAPACITY = 100;
 const WAITLIST_CONFIRMATION_TTL_MS = 24 * 60 * 60 * 1000;
 const WAITLIST_REJOIN_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const PUBLIC_PROBE_CACHE_CONTROL = "public, max-age=5, must-revalidate";
+const PUBLIC_GET_CACHE_TTL_MS = 5_000;
+const publicGetCaches = new WeakMap();
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
-      if (url.pathname.startsWith(API_PREFIX)) return withSecurityHeaders(await routeApi(request, env, ctx, url), url);
+      if (url.pathname.startsWith(API_PREFIX)) {
+        const response = await routeApi(request, env, ctx, url);
+        if (response.status < 400 && mutatesPublicAvailability(request, url)) invalidatePublicGetCache(env);
+        return withSecurityHeaders(response, url);
+      }
       const staticPage = STATIC_PAGES[url.pathname];
       if (staticPage != null && ["GET", "HEAD"].includes(request.method)) {
         return withStaticAssetHeaders(new Response(request.method === "HEAD" ? null : staticPage, {
@@ -86,13 +92,13 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: securityHeaders() });
 
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/health`) {
-    return cachedPublicProbe(url, ctx, async () => {
+    return cachedPublicProbe(env, url, async () => {
       const row = await env.DB.prepare("SELECT 1 AS ok").first();
       return jsonResponse({ ok: row?.ok === 1 });
     });
   }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/health/maintenance`) {
-    return cachedPublicProbe(url, ctx, async () => {
+    return cachedPublicProbe(env, url, async () => {
       const now = Date.now();
       const maximumAgeMs = 15 * 60 * 1000;
       const maintenance = await env.DB.prepare("SELECT status, started_at, last_success_at FROM maintenance_state WHERE id = 1").first();
@@ -112,13 +118,13 @@ async function routeApi(request, env, ctx, url) {
       await enforceRateLimit(request, env, "storefront-private", 120, 15 * 60 * 1000);
       return storefront(request, env);
     }
-    return cachedPublicGet(url, ctx, async () => {
+    return cachedPublicGet(env, url, async () => {
       await enforceRateLimit(request, env, "storefront-public", 120, 15 * 60 * 1000);
       return storefront(withoutCookie(request), env);
     });
   }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/status`) {
-    return cachedPublicGet(url, ctx, async () => {
+    return cachedPublicGet(env, url, async () => {
       await enforceRateLimit(request, env, "waitlist-status", 120, 15 * 60 * 1000);
       return waitlistStatus(env);
     });
@@ -320,30 +326,69 @@ async function routeApi(request, env, ctx, url) {
   return jsonResponse({ error: "not_found", message: "Endpoint not found." }, 404);
 }
 
-async function cachedPublicProbe(url, ctx, load) {
-  return cachedPublicGet(url, ctx, load, PUBLIC_PROBE_CACHE_CONTROL);
+function mutatesPublicAvailability(request, url) {
+  if (request.method !== "POST") return false;
+  return url.pathname === `${API_PREFIX}/waitlist` ||
+    url.pathname.startsWith(`${API_PREFIX}/waitlist/confirm`) ||
+    url.pathname.startsWith(`${API_PREFIX}/waitlist/unsubscribe`) ||
+    url.pathname.startsWith(`${API_PREFIX}/webhooks/`) ||
+    url.pathname.startsWith(`${API_PREFIX}/checkout/`) ||
+    url.pathname.startsWith(`${API_PREFIX}/internal/`);
 }
 
-async function cachedPublicGet(url, ctx, load, cacheControl = "public, max-age=5, must-revalidate") {
-  const cache = globalThis.caches?.default;
-  const cacheKey = new Request(`${url.origin}${url.pathname}`, { method: "GET" });
-  if (cache) {
-    try {
-      const cached = await cache.match(cacheKey);
-      if (cached) return cached;
-    } catch (error) {
-      console.error("public_cache_read_failed", error?.message || error);
-    }
-  }
+function invalidatePublicGetCache(env) {
+  publicGetCaches.get(env.DB)?.clear();
+}
 
-  const response = await load();
-  response.headers.set("Cache-Control", cacheControl);
-  if (cache) {
-    const write = cache.put(cacheKey, response.clone()).catch((error) => console.error("public_probe_cache_write_failed", error?.message || error));
-    if (typeof ctx?.waitUntil === "function") ctx.waitUntil(write);
-    else await write;
+async function cachedPublicProbe(env, url, load) {
+  return cachedPublicGet(env, url, load, PUBLIC_PROBE_CACHE_CONTROL);
+}
+
+async function cachedPublicGet(env, url, load, cacheControl = "public, max-age=5, must-revalidate") {
+  let cache = publicGetCaches.get(env.DB);
+  if (!cache) {
+    cache = new Map();
+    publicGetCaches.set(env.DB, cache);
   }
-  return response;
+  const key = `${url.pathname}|${publicCacheNamespace(env)}`;
+  const now = Date.now();
+  const cached = cache.get(key);
+  if (cached?.response && cached.expiresAt > now) return cached.response.clone();
+  if (cached?.pending && cached.expiresAt > now) return (await cached.pending).clone();
+
+  const pending = (async () => {
+    const response = await load();
+    response.headers.set("Cache-Control", cacheControl);
+    cache.set(key, { response: response.clone(), expiresAt: Date.now() + PUBLIC_GET_CACHE_TTL_MS });
+    return response;
+  })();
+  cache.set(key, { pending, expiresAt: now + PUBLIC_GET_CACHE_TTL_MS });
+  try {
+    return await pending;
+  } catch (error) {
+    if (cache.get(key)?.pending === pending) cache.delete(key);
+    throw error;
+  }
+}
+
+function publicCacheNamespace(env) {
+  return [
+    env.WAITLIST_ENABLED,
+    env.LIVE_CHECKOUT_ENABLED,
+    env.PROMOTIONS_ENABLED,
+    env.SUBSCRIPTIONS_ENABLED,
+    env.PAYMENT_PROVIDER,
+    env.REQUIRE_TURNSTILE,
+    env.TURNSTILE_SITE_KEY,
+    Boolean(env.TURNSTILE_SECRET_KEY),
+    Boolean(env.EMAIL_PROVIDER_ENDPOINT),
+    Boolean(env.EMAIL_PROVIDER_TOKEN),
+    env.PUBLIC_ORIGIN,
+    env.SOURCE_RETAIL_LOCATION_ID,
+    env.SUPPORT_EMAIL,
+    env.BUSINESS_NAME,
+    env.BUSINESS_POSTAL_ADDRESS
+  ].map((value) => String(value || "")).join("|");
 }
 
 function withoutCookie(request) {

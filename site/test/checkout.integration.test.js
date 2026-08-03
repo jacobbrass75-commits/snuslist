@@ -118,6 +118,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     TURNSTILE_SITE_KEY: "turnstile-site-key",
     TURNSTILE_SECRET_KEY: "turnstile-secret-key"
   };
+  const freshPublicEnv = () => ({
+    ...env,
+    DB: { prepare(sql) { return db.prepare(sql); } }
+  });
   const memberInvite = await hmac("checkout-member-invite", encodedKey);
   const memberInviteHmac = await hmac(`member-invite:${memberInvite}`, encodedKey);
   const memberEmailHmac = await hmac("ada@example.com", encodedKey);
@@ -222,14 +226,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     VALUES ('notification:terminal:commerce:gate-test', 'system:test', 'notification.delivery_terminal',
       'notification', 'commerce:gate-test', '{"queue":"commerce","outboxRef":"gate-test"}', ?)
   `).run(Date.now());
-  const incidentBlockedStorefront = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const incidentBlockedStorefront = await callApi(worker, freshPublicEnv(), "/api/v1/storefront", { method: "GET" });
   assert.equal((await incidentBlockedStorefront.json()).commerce.available, false);
   native.prepare(`
     INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
     VALUES ('notification:resolution:commerce:gate-test', 'operator:test', 'notification.delivery_resolved',
       'notification', 'commerce:gate-test', '{"evidenceRef":"test-recovery"}', ?)
   `).run(Date.now());
-  assert.equal((await (await callApi(worker, env, "/api/v1/storefront", { method: "GET" })).json()).commerce.available, true);
+  assert.equal((await (await callApi(worker, freshPublicEnv(), "/api/v1/storefront", { method: "GET" })).json()).commerce.available, true);
   native.prepare(`
     INSERT INTO commerce_outbox (
       id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version, status,
@@ -237,7 +241,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     ) VALUES ('legacy-gate-test', 'legacy-gate-subject', 'operator_new_order',
       'legacy-cipher', 'legacy-iv', 1, 'failed', 12, ?, 'legacy_failure', ?)
   `).run(Date.now(), Date.now());
-  assert.equal((await (await callApi(worker, env, "/api/v1/storefront", { method: "GET" })).json()).commerce.available, false);
+  assert.equal((await (await callApi(worker, freshPublicEnv(), "/api/v1/storefront", { method: "GET" })).json()).commerce.available, false);
   native.prepare(`
     INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
     VALUES
@@ -246,7 +250,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
       ('notification:resolution:commerce:legacy-gate-test', 'operator:test', 'notification.delivery_resolved',
         'notification', 'commerce:legacy-gate-test', '{"evidenceRef":"test-legacy-recovery"}', ?)
   `).run(Date.now(), Date.now());
-  assert.equal((await (await callApi(worker, env, "/api/v1/storefront", { method: "GET" })).json()).commerce.available, true);
+  assert.equal((await (await callApi(worker, freshPublicEnv(), "/api/v1/storefront", { method: "GET" })).json()).commerce.available, true);
   native.prepare("DELETE FROM commerce_outbox WHERE id = 'legacy-gate-test'").run();
   const botProtectionMisconfigured = await callApi(worker, { ...env, TURNSTILE_SECRET_KEY: "" }, "/api/v1/storefront", { method: "GET" });
   assert.equal((await botProtectionMisconfigured.json()).commerce.available, false);
@@ -262,7 +266,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   native.prepare(`
     UPDATE catalog_skus SET product_media_ref = NULL, product_media_review_expires_at = NULL WHERE sku = 'SKU-1'
   `).run();
-  const missingMediaResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const missingMediaResponse = await callApi(worker, freshPublicEnv(), "/api/v1/storefront", { method: "GET" });
   const missingMedia = await missingMediaResponse.json();
   assert.equal(missingMedia.commerce.available, false);
   assert.deepEqual(missingMedia.products, []);
@@ -280,7 +284,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     UPDATE catalog_skus SET product_media_ref = 'media_rights_77_watermelon', product_media_review_expires_at = ?
     WHERE sku = 'SKU-1'
   `).run(now - 1);
-  const expiredMediaResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const expiredMediaResponse = await callApi(worker, freshPublicEnv(), "/api/v1/storefront", { method: "GET" });
   const expiredMedia = await expiredMediaResponse.json();
   assert.equal(expiredMedia.commerce.available, false);
   assert.deepEqual(expiredMedia.products, []);
@@ -298,7 +302,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   `).run(now + 45 * 24 * 60 * 60 * 1000);
 
   native.prepare("UPDATE catalog_skus SET display_name = 'Rare Mint' WHERE sku = 'SKU-1'").run();
-  const mismatchedCatalogResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const mismatchedCatalogResponse = await callApi(worker, freshPublicEnv(), "/api/v1/storefront", { method: "GET" });
   const mismatchedCatalog = await mismatchedCatalogResponse.json();
   assert.equal(mismatchedCatalog.commerce.available, false);
   assert.equal(mismatchedCatalog.commerce.message, "Verified catalog photography is not ready.");

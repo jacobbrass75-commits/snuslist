@@ -72,7 +72,8 @@ test("the public maintenance deadman distinguishes a fresh heartbeat from a stal
   const staleAt = now - 16 * 60 * 1000;
   native.prepare("UPDATE maintenance_state SET started_at = ?, last_success_at = ?, updated_at = ? WHERE id = 1")
     .run(staleAt, staleAt, staleAt);
-  const stale = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance`), { DB: db }, testContext([]));
+  const staleDb = { prepare(sql) { return db.prepare(sql); } };
+  const stale = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance`), { DB: staleDb }, testContext([]));
   assert.equal(stale.status, 503, await stale.clone().text());
   assert.equal(stale.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
   assert.deepEqual(await stale.json(), {
@@ -83,29 +84,11 @@ test("the public maintenance deadman distinguishes a fresh heartbeat from a stal
   });
 });
 
-test("public health probes share a five-second query-insensitive edge-cache entry", async (context) => {
+test("public health probes share a five-second query-insensitive runtime-cache entry", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
-  const entries = new Map();
-  const pending = [];
   let reads = 0;
-  context.after(() => {
-    delete globalThis.caches;
-    native.close();
-  });
-  Object.defineProperty(globalThis, "caches", {
-    configurable: true,
-    value: {
-      default: {
-        async match(request) {
-          return entries.get(request.url)?.clone();
-        },
-        async put(request, response) {
-          entries.set(request.url, response.clone());
-        }
-      }
-    }
-  });
+  context.after(() => native.close());
   native.prepare(`
     INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
     VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
@@ -117,8 +100,7 @@ test("public health probes share a five-second query-insensitive edge-cache entr
     }
   };
 
-  const first = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance?probe=one`), { DB: countingDb }, testContext(pending));
-  await Promise.all(pending);
+  const first = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance?probe=one`), { DB: countingDb }, testContext([]));
   const staleAt = now - 16 * 60 * 1000;
   native.prepare("UPDATE maintenance_state SET started_at = ?, last_success_at = ?, updated_at = ? WHERE id = 1")
     .run(staleAt, staleAt, staleAt);
@@ -128,31 +110,12 @@ test("public health probes share a five-second query-insensitive edge-cache entr
   assert.equal(second.status, 200);
   assert.equal((await second.json()).lastSuccessAt, now);
   assert.equal(reads, 1);
-  assert.equal(entries.size, 1);
 });
 
 test("anonymous storefront and list status collapse query and forged-cookie cache bypasses", async (context) => {
   const { db, native } = createMigratedD1();
-  const entries = new Map();
-  const pending = [];
   let prepares = 0;
-  context.after(() => {
-    delete globalThis.caches;
-    native.close();
-  });
-  Object.defineProperty(globalThis, "caches", {
-    configurable: true,
-    value: {
-      default: {
-        async match(request) {
-          return entries.get(request.url)?.clone();
-        },
-        async put(request, response) {
-          entries.set(request.url, response.clone());
-        }
-      }
-    }
-  });
+  context.after(() => native.close());
   const countingDb = {
     prepare(sql) {
       prepares += 1;
@@ -168,26 +131,23 @@ test("anonymous storefront and list status collapse query and forged-cookie cach
   };
   const headers = { "CF-Connecting-IP": "203.0.113.90" };
 
-  const firstStorefront = await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront?nonce=one`, { headers }), env, testContext(pending));
-  await Promise.all(pending.splice(0));
+  const firstStorefront = await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront?nonce=one`, { headers }), env, testContext([]));
   const afterStorefrontMiss = prepares;
   const forgedCookie = `${crypto.randomUUID()}.${"a".repeat(43)}.${"b".repeat(64)}`;
   const secondStorefront = await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront?nonce=two`, {
     headers: { ...headers, Cookie: `__Host-snus_flow=${forgedCookie}` }
-  }), env, testContext(pending));
+  }), env, testContext([]));
   assert.equal(firstStorefront.status, 200);
   assert.equal(secondStorefront.status, 200);
   assert.equal(secondStorefront.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
   assert.equal(prepares, afterStorefrontMiss);
 
-  const firstStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status?nonce=one`, { headers }), env, testContext(pending));
-  await Promise.all(pending.splice(0));
+  const firstStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status?nonce=one`, { headers }), env, testContext([]));
   const afterStatusMiss = prepares;
-  const secondStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status?nonce=two`, { headers }), env, testContext(pending));
+  const secondStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status?nonce=two`, { headers }), env, testContext([]));
   assert.equal(firstStatus.status, 200);
   assert.equal(secondStatus.status, 200);
   assert.equal(prepares, afterStatusMiss);
-  assert.equal(entries.size, 2);
 });
 
 test("closed preview returns a stable route result without a rate-limit secret", async (context) => {
@@ -286,7 +246,10 @@ test("production waitlist requires Turnstile and only confirmed members consume 
   const firstConfirmation = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext([]));
   assert.equal(firstConfirmation.status, 303);
   assert.match(firstConfirmation.headers.get("Location"), /waitlist=confirmed/);
-  const fullStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  const fullStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), {
+    ...env,
+    DB: { prepare(sql) { return db.prepare(sql); } }
+  }, testContext([]));
   assert.deepEqual(await fullStatus.json(), {
     open: false,
     full: true,
@@ -1298,7 +1261,10 @@ test("terminal notification incidents survive outbox pruning until evidenced res
   const ready = await readyResponse.json();
   assert.equal(ready.checks.find((check) => check.id === "notifications").status, "ready");
   assert.deepEqual(ready.notificationFailures, []);
-  const recoveredListStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  const recoveredListStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), {
+    ...env,
+    DB: { prepare(sql) { return db.prepare(sql); } }
+  }, testContext([]));
   assert.equal(recoveredListStatus.status, 200, await recoveredListStatus.clone().text());
   assert.equal((await recoveredListStatus.json()).open, true);
 });
