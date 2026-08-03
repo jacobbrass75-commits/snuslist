@@ -48,10 +48,10 @@ const story = {
       accent: "#c9794b",
       art: { type: "finder" },
       eyebrow: "Exact products only",
-      title: "Nothing goes live on vibes alone.",
-      body: "Products appear only when the exact SKU, source, authority, price, tax class, and available inventory are verified server-side.",
-      tags: ["Exact strength", "Exact format", "Live inventory"],
-      cta: { primary: { label: "See current availability", href: "#shop" } }
+      title: "Meet the cans we are chasing.",
+      body: "Browse real packages, exact strengths, and member-requested flavors. A product becomes buyable only when it appears in a verified drop.",
+      tags: ["Real package colors", "Exact strength", "Availability before checkout"],
+      cta: { primary: { label: "Browse the collection", href: "#collection" } }
     },
     {
       id: "route",
@@ -77,7 +77,7 @@ const story = {
       linger: 0.25,
       eyebrow: "Availability, not pressure",
       title: "Hear about the drop. Choose for yourself.",
-      body: "Get occasional availability updates. Monthly delivery appears only for eligible products when pricing, terms, and customer controls are active.",
+      body: "Get occasional availability updates. If monthly drops launch, the price and renewal terms will be clear and the option will always be yours.",
       tags: ["No fake urgency", "Monthly never preselected", "Clear terms"],
       cta: { primary: { label: "Join The Snus List", href: "#list", action: "open-list" } }
     }
@@ -140,7 +140,7 @@ setupAgeGate();
 setupWaitlist();
 setupDeliveryCheck();
 setupCart();
-renderResearchBadges();
+renderCollectionBadges();
 renderSiteStatus();
 document.getElementById("copyright-year").textContent = String(new Date().getFullYear());
 showFooterSupportContact(config.supportEmail);
@@ -245,27 +245,27 @@ function renderSiteStatus() {
     ? " Availability check failed"
     : availabilityLoading
       ? " Checking availability"
-      : state.commerceAvailable ? " Commerce is available" : " Private preview | checkout is off";
+      : state.commerceAvailable ? " Shopping is open" : " Invite-only preview · shopping opens soon";
   footer.textContent = availabilityFailed
     ? "Availability is temporarily unavailable; no live order can start."
     : availabilityLoading
       ? "Checking current list and checkout availability."
-      : state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
+      : state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Invite-only preview; shopping is not open yet.";
   const shopTitle = document.getElementById("shop-title");
   const shopModeCopy = document.getElementById("shop-mode-copy");
   shopTitle.textContent = availabilityFailed
     ? "Verified availability is unavailable."
     : availabilityLoading
       ? "Checking verified drop availability."
-      : state.commerceAvailable ? "Shop the verified drop." : "Preview verified drop availability.";
+      : state.commerceAvailable ? "Shop the verified drop." : "The next verified drop is being prepared.";
   shopModeCopy.textContent = availabilityFailed
     ? "Current stock and list status could not be confirmed. Retry below; no order or charge was started."
     : state.commerceAvailable
       ? "Only server-verified stock for the current private drop appears below. A valid member link and approved Boulder address are required."
-      : "Private preview: no product is for sale, reservable, or chargeable from this page.";
+      : "Shopping is not open yet. Browse the collection and join The Snus List for drop updates.";
   document.getElementById("monthly-faq-copy").textContent = state.subscriptions.available
     ? "Yes, for products showing a monthly price. Billing recurs once per calendar month, requires separate consent after the exact route fee is shown, and can be managed from the secure link sent after purchase."
-    : "Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.";
+    : "Monthly renewal is not available yet. If it launches, you will see the full price, delivery fee, renewal terms, and cancellation controls before choosing it.";
   document.querySelectorAll("[data-open-list]").forEach((button) => {
     if (!(button instanceof HTMLElement)) return;
     if (button instanceof HTMLButtonElement) button.disabled = false;
@@ -284,7 +284,7 @@ function renderSiteStatus() {
       button.title = "The 100-person Snus List is full.";
     } else if (state.waitlistStatus === "closed") {
       button.textContent = "List currently closed";
-      button.title = "The Snus List is not accepting signups in this private preview.";
+      button.title = "The Snus List is not accepting new requests right now.";
     } else {
       button.textContent = `Request a place${Number.isFinite(state.waitlistRemaining) ? ` · ${state.waitlistRemaining} left` : ""}`;
       button.removeAttribute("title");
@@ -334,8 +334,8 @@ function syncStorefrontMetadata() {
             description: "Current Snus List and checkout availability could not be confirmed. No order or signup was submitted."
           }
         : {
-            title: "Snus Supply | Private Boulder preview",
-            description: "Private preview for a planned 100-person Boulder club. Signup and checkout are currently off. Adults 21+ only."
+            title: "Snus Supply | Boulder collection preview",
+            description: "Explore the Snus Supply collection for a 100-person Boulder club. Shopping and new list requests are not open yet. Adults 21+ only."
           };
   document.title = metadata.title;
   setMetadataContent('meta[name="description"]', metadata.description);
@@ -356,18 +356,18 @@ function renderCatalog(message = "", options = {}) {
     ? hasVerifiedProducts
       ? memberCheckoutStatusText()
       : "No verified stock"
-    : "Checkout is off";
+    : "Next drop coming soon";
   status.classList.toggle("is-live", state.commerceAvailable && hasVerifiedProducts && hasMemberCheckoutAccess());
 
   if (!state.products.length) {
     catalog.innerHTML = `
       <div class="catalog-empty">
         <span class="catalog-empty__mark" aria-hidden="true">SS</span>
-        <h3>No verified drop is live right now.</h3>
-        <p>${escapeHtml(message || "Join the list for verified availability updates. No product is reserved by joining.")}</p>
+        <h3>The next verified drop is not open yet.</h3>
+        <p>${escapeHtml(message || "Browse the 15-can collection below and join The Snus List for drop updates.")}</p>
         ${options.retry
           ? '<button class="button button--ink" type="button" data-retry-storefront>Retry availability check</button>'
-          : '<button class="button button--ink" type="button" data-open-list>Get availability updates</button>'}
+          : '<a class="button button--ink" href="#collection">Browse the collection</a>'}
       </div>`;
     return;
   }
@@ -391,6 +391,7 @@ function renderCatalog(message = "", options = {}) {
         <small>${escapeHtml(product.countryOfManufacture)} | ${escapeHtml(product.format)}</small>
         <h3>${escapeHtml(product.displayName)}</h3>
         <p>${escapeHtml(product.strengthLabel)} | ${escapeHtml(product.pouchCountLabel)} | ${escapeHtml(product.flavor)}</p>
+        <p class="product-card__availability">Available in this drop · limit ${Number(product.maxQuantity || 0)} per order</p>
         ${product.subscription ? `<p class="product-card__monthly">Monthly: ${formatMoney(product.subscription.unitAmount, product.subscription.currency)} per calendar month</p>` : ""}
         ${product.offer ? `<div class="product-card__offer"><strong>BOGO</strong><span>${escapeHtml(product.offer.label)} &middot; add exactly ${Number(product.offer.requiredQuantity)}</span></div>` : ""}
         <div class="product-card__foot">
@@ -403,12 +404,12 @@ function renderCatalog(message = "", options = {}) {
   syncCatalogControls();
 }
 
-function renderResearchBadges() {
+function renderCollectionBadges() {
   document.querySelectorAll(".planned-card").forEach((card) => {
     if (card.querySelector(".planned-card__status")) return;
     const status = document.createElement("span");
     status.className = "planned-card__status";
-    status.textContent = "Research only · not stocked";
+    status.textContent = "Wishlist · not available today";
     card.prepend(status);
   });
 }
@@ -440,7 +441,7 @@ function setupDialogs() {
             ? "Snus List availability could not be checked. No information was submitted. Retry the availability check below."
             : state.waitlistStatus === "full"
               ? "The Snus List is full at 100 people. No information was submitted."
-              : "The Snus List is not accepting signups in this private preview. No information was submitted.";
+              : "The Snus List is not accepting new requests right now. No information was submitted.";
         showListStatusPanel(message);
         return;
       }
@@ -597,7 +598,7 @@ function setupDeliveryCheck() {
       result.textContent = payload.eligible
         ? `Delivery is currently available in ${payload.postalCode}. ${payload.deliveryDay ? `Typical route: ${payload.deliveryDay}.` : ""} ${payload.orderCutoff ? `Order cutoff: ${payload.orderCutoff}.` : ""} ${Number.isFinite(Number(payload.deliveryFeeAmount)) ? `Estimated route fee ${formatMoney(payload.deliveryFeeAmount, payload.currency)} if your full address verifies.` : ""}`
         : payload.previewClosed || !state.waitlistOpen
-          ? `That ZIP is not in an active route yet. Availability updates are currently closed in this private preview.`
+          ? `That ZIP is not in an active route yet. Availability updates are currently closed.`
           : `That ZIP is not in an active route yet. Join the list and we will let you know if it opens.`;
       result.classList.add(payload.eligible ? "is-success" : "is-neutral");
       const postalCode = String(payload.postalCode || "");
@@ -1045,7 +1046,7 @@ async function handleCheckout() {
   }
 
   state.checkout.busy = true;
-  note.textContent = "Checking this cart against the active route and launch controls...";
+  note.textContent = "Checking this cart, delivery route, and eligibility...";
   renderCart();
   let attemptedFlowCreation = false;
   try {

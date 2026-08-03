@@ -43,8 +43,8 @@
     </noscript>
     <a class="skip-link" href="#shop">Skip to shop availability</a>
 
-    <a class="concept-flag" id="site-status-flag" href="./legal.html" aria-label="Read launch status and requirements">
-      <span></span> Private preview | checkout is off
+    <a class="concept-flag" id="site-status-flag" href="./legal.html" aria-label="Read current shopping and delivery status">
+      <span></span> Invite-only preview · shopping opens soon
     </a>
 
     <section class="customer-status-banner" id="customer-status-banner" role="status" tabindex="-1" hidden>
@@ -68,7 +68,7 @@
     <section class="trust-rail" aria-label="Service principles">
       <div><strong>21+ only</strong><span>Identity check required before purchase and at handoff.</span></div>
       <div><strong>Boulder delivery</strong><span>Scheduled, attended delivery to approved Boulder addresses only.</span></div>
-      <div><strong>Verified catalog</strong><span>Only exact products cleared for sale can appear at checkout.</span></div>
+      <div><strong>Secure Stripe checkout</strong><span>Payment opens only for eligible members and verified drops.</span></div>
     </section>
 
     <aside class="nicotine-warning" aria-label="Nicotine warning">
@@ -78,9 +78,9 @@
     <section class="store-section" id="shop" aria-labelledby="shop-title" tabindex="-1">
       <div class="section-heading">
         <div>
-          <p class="kicker">Current availability</p>
-          <h2 id="shop-title">Check verified drop availability.</h2>
-          <p class="shop-mode-copy" id="shop-mode-copy">Private preview: no product is for sale, reservable, or chargeable from this page.</p>
+          <p class="kicker">The current drop</p>
+          <h2 id="shop-title">See what is available today.</h2>
+          <p class="shop-mode-copy" id="shop-mode-copy">Shopping is not open yet. Browse the collection below and join The Snus List for drop updates.</p>
         </div>
         <div class="shop-heading-actions">
           <p id="catalog-status" class="availability-pill" aria-live="polite">Checking the drop...</p>
@@ -108,30 +108,29 @@
         <div class="catalog-empty">
           <span class="catalog-empty__mark" aria-hidden="true">SS</span>
           <h3>Loading verified availability.</h3>
-          <p>Products only appear after catalog, licensing, tax, inventory, age-verification, and payment controls are active.</p>
+          <p>The next drop is still being prepared. You can browse the collection below while you wait.</p>
         </div>
       </div>
     </section>
 
-    <section class="planned-collection" id="planned" aria-label="Product sourcing research">
-      <details class="source-shelf">
+    <section class="planned-collection" id="collection" aria-label="Snus Supply collection preview">
+      <details class="source-shelf" open>
         <summary>
-          <span class="source-shelf__summary-copy"><span>The source shelf</span><strong>Explore 15 exact products under review.</strong></span>
-          <span class="source-shelf__summary-state">Research only · not for sale</span>
+          <span class="source-shelf__summary-copy"><span>The collection</span><strong>Meet 15 rare cans requested for future drops.</strong></span>
+          <span class="source-shelf__summary-state">Wishlist · not available today</span>
           <span class="source-shelf__summary-icon" aria-hidden="true">+</span>
         </summary>
         <div class="source-shelf__body">
       <div class="planned-collection__head">
         <div>
-          <p class="kicker">The source shelf</p>
-          <h2 id="planned-title">Rare finds on our radar.</h2>
+          <p class="kicker">The collection</p>
+          <h2 id="planned-title">The cans we are chasing.</h2>
         </div>
-        <span class="planned-collection__status">Research board · not for sale</span>
+        <span class="planned-collection__status">Collection preview · not available today</span>
       </div>
 
-      <p class="planned-collection__notice" id="planned-disclosure"><strong>Research only.</strong> These exact SnusMe references help identify products under review; none is stocked, reservable, or promised for a future drop. SnusMe and the shown brands are not affiliated with Snus Supply.</p>
-      <details class="planned-collection__disclosure"><summary>How this research is sourced</summary><p>Product photos, names, and reference details come from the cited SnusMe listings. Commercial media rights are not documented, so these images cannot appear in a public sales launch without manufacturer- or distributor-authorized replacements. A source listing does not establish our stock, federal marketing authority, lawful distribution, import eligibility, Colorado sale eligibility, or future availability. Details and third-party availability may change. <strong>WARNING: This product contains nicotine. Nicotine is an addictive chemical.</strong></p></details>
-      <p><a class="planned-card__source" href="./product-reference/catalog.json">View the dated product-source and image-integrity manifest <span aria-hidden="true">→</span></a></p>
+      <p class="planned-collection__notice" id="planned-disclosure"><strong>Not available today.</strong> This is the member wishlist, not live stock. If one of these exact products becomes lawful and verified for a Boulder drop, members will see the price and availability before checkout. SnusMe and the shown brands are not affiliated with Snus Supply.</p>
+      <details class="planned-collection__disclosure"><summary>Product photo and source details</summary><p>Names, package photos, and reference details are shown from the cited SnusMe listings so members can recognize the exact cans. Each product still requires verified U.S. marketing authority, lawful sourcing, Colorado sale eligibility, and authorized commercial imagery before it can be offered. Third-party details may change. <strong>WARNING: This product contains nicotine. Nicotine is an addictive chemical.</strong></p></details>
 
       <div class="planned-collection__feature">
         <figure class="planned-collection__art planned-product-study">
@@ -139,13 +138,13 @@
             <img src="./product-reference/77-watermelon.webp" alt="77 Watermelon Ice Strong can in its real red, orange, and green gradient packaging." width="560" height="560" loading="lazy" decoding="async" />
             <img src="./product-reference/helwit-mint.webp" alt="HELWIT Mint can in its real pale mint and white concentric-circle packaging." width="560" height="560" loading="lazy" decoding="async" />
           </div>
-          <figcaption>Exact product photography from the cited SnusMe listings · cached and optimized for this research board</figcaption>
+          <figcaption>Exact package photography from the cited SnusMe listings</figcaption>
         </figure>
         <div class="planned-collection__intro">
-          <p class="kicker">Field study 01</p>
-          <h3>Real cans. Exact color.</h3>
-          <p>These are the current 77 Watermelon Ice Strong and HELWIT Mint package photos from SnusMe, presented inside the Snus Supply visual system without repainting the products.</p>
-          <p class="planned-collection__notice"><strong>Not stocked.</strong> Package photography and sourcing research are not an offer, reservation, or promise of future availability.</p>
+          <p class="kicker">Package check</p>
+          <h3>Real cans. Real package colors.</h3>
+          <p>These are the current 77 Watermelon Ice Strong and HELWIT Mint packages from SnusMe, placed inside the Snus Supply look without repainting the products.</p>
+          <p class="planned-collection__notice"><strong>Wishlist only.</strong> These package photos are for product identification and do not mean the cans are in stock.</p>
           <a class="planned-card__source" href="https://snusme.io/77-watermelon-ice-strong.html" target="_blank" rel="noopener noreferrer" aria-describedby="planned-disclosure">
             View the 77 Watermelon source on SnusMe <span aria-hidden="true">↗</span>
             <span class="sr-only">(opens a third-party site in a new tab)</span>
@@ -159,10 +158,10 @@
 
       <div class="planned-collection__subhead">
         <div>
-          <p class="kicker">Initial sourcing board</p>
-          <h3>Fifteen source listings under review.</h3>
+          <p class="kicker">Member wishlist</p>
+          <h3>Fifteen rare cans to know.</h3>
         </div>
-        <p>Shown names and product details are transcribed from the linked SnusMe records. Retailer availability can change by region and is not our inventory.</p>
+        <p>Browse the flavors, strengths, and real package colors. A can becomes buyable only when it appears in a live verified drop above.</p>
       </div>
 
       <ul class="planned-collection__grid" role="list">
@@ -259,8 +258,8 @@
       </ul>
 
       <div class="planned-collection__foot">
-        <p><strong>Research reminder.</strong> Planned items are not stocked, priced, reservable, or available through Snus Supply.</p>
-        <div><button class="button button--cream" type="button" data-open-list>Get verified-drop updates</button><small>Joining does not reserve a planned item.</small></div>
+        <p><strong>See something you like?</strong> Join The Snus List and we will let you know when a verified Boulder drop opens.</p>
+        <div><button class="button button--cream" type="button" data-open-list>Join for drop updates</button><small>The club is limited to 100 confirmed people.</small></div>
       </div>
         </div>
       </details>
@@ -309,8 +308,8 @@
         <details><summary>Can anyone buy?</summary><p>No. Any future purchase is limited to verified adults 21+ at an approved Boulder delivery address.</p></details>
         <details><summary>Do you ship?</summary><p>No. Scheduled, attended delivery is limited to approved Boulder addresses. Eldora and Vail are Colorado landmarks on the map, not delivery areas.</p></details>
         <details><summary>How big is the club?</summary><p>Exactly 100 confirmed people maximum. A pending request does not reserve a place; availability is checked when you confirm your email.</p></details>
-        <details><summary>What enables checkout?</summary><p>Checkout opens only when the exact catalog, licenses, delivery permit, tax setup, age checks, inventory, payment approval, and final policies are current server-side.</p></details>
-        <details><summary>Is monthly renewal available?</summary><p id="monthly-faq-copy">Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.</p></details>
+        <details><summary>How does checkout work?</summary><p>When a verified drop opens, eligible members confirm their Boulder address and age before continuing to secure Stripe checkout. The exact product, total, and delivery window are shown before payment.</p></details>
+        <details><summary>Is monthly renewal available?</summary><p id="monthly-faq-copy">Monthly renewal is not available yet. If it launches, you will see the full price, delivery fee, renewal terms, and cancellation controls before choosing it.</p></details>
         <details><summary>How do offers work?</summary><p>Eligible one-time carts show any active offer and its exact rules automatically. Offers do not apply to monthly renewals.</p></details>
       </div>
     </section>
@@ -324,7 +323,7 @@
         <a href="./terms.html">Terms</a>
       </nav>
       <p><strong>WARNING: This product contains nicotine. Nicotine is an addictive chemical.</strong> Adults 21+ only. No health, safety, therapeutic, or cessation claims. <span id="footer-support" hidden>Questions? <a id="footer-support-link"></a>.</span></p>
-      <small>&copy; <span id="copyright-year"></span> Snus Supply. <span id="footer-status">Private preview; no live sales.</span></small>
+      <small>&copy; <span id="copyright-year"></span> Snus Supply. <span id="footer-status">Invite-only preview; shopping is not open yet.</span></small>
     </footer>
 
     <dialog class="gate" id="age-gate" aria-labelledby="age-title" open>
@@ -477,7 +476,7 @@
           <div id="checkout-turnstile-container" class="turnstile-container" role="group" aria-label="Secure checkout verification" aria-describedby="checkout-note" tabindex="-1" hidden></div>
         </section>
         <button class="button button--cream button--wide" id="checkout-button" type="submit" form="checkout-details-form" aria-describedby="checkout-note" disabled>Checkout unavailable</button>
-        <p class="checkout-note" id="checkout-note" aria-live="polite">Checkout remains off until every launch control is active.</p>
+        <p class="checkout-note" id="checkout-note" aria-live="polite">Shopping is not open yet. No payment can be submitted.</p>
       </aside>
     </dialog>
 

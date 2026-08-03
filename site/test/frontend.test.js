@@ -92,10 +92,9 @@ test("customer-facing identity, Boulder map, and 100-person cap are explicit", (
   assert.match(readFileSync(resolve(root, "styles.css"), "utf8"), /\.product-card:hover \.product-card__image \{ transform: rotate\(-7deg\); \}/);
   assert.match(worker, /const CLUB_CAPACITY = 100/);
   assert.match(worker, /full: waitlist\.full/);
-  assert.match(index, /<details class="source-shelf">/);
-  assert.doesNotMatch(index, /<details class="source-shelf" open>/);
-  assert.match(index, /Explore 15 exact products under review\./);
-  assert.match(index, /Research only · not for sale/);
+  assert.match(index, /<details class="source-shelf" open>/);
+  assert.match(index, /Meet 15 rare cans requested for future drops\./);
+  assert.match(index, /Wishlist · not available today/);
 });
 
 test("every customer surface uses the Snus brand", () => {
@@ -206,8 +205,8 @@ test("conversion controls and accessible status updates fail closed", () => {
   assert.match(index, /data-open-list>Join The Snus List<\/a>/);
   assert.match(index, /Receive a private drop link/);
   assert.match(index, /valid link opens member checkout subject to current stock and an approved Boulder route/);
-  assert.match(index, /id="shop-mode-copy">Private preview: no product is for sale, reservable, or chargeable from this page\./);
-  assert.match(app, /state\.commerceAvailable \? "Shop the verified drop\." : "Preview verified drop availability\."/);
+  assert.match(index, /id="shop-mode-copy">Shopping is not open yet\. Browse the collection below and join The Snus List for drop updates\./);
+  assert.match(app, /state\.commerceAvailable \? "Shop the verified drop\." : "The next verified drop is being prepared\."/);
   assert.match(app, /no order or charge was started/);
 
   assert.doesNotMatch(index, /id="catalog"[^>]*aria-live/);
@@ -218,7 +217,7 @@ test("conversion controls and accessible status updates fail closed", () => {
 
   assert.doesNotMatch(styles, /\.planned-card::before/);
   assert.match(styles, /\.planned-card__status/);
-  assert.match(app, /status\.textContent = "Research only · not stocked"/);
+  assert.match(app, /status\.textContent = "Wishlist · not available today"/);
   assert.match(styles, /\.faq-grid summary \{ display: flex; min-height: 44px/);
   assert.match(styles, /\.text-button \{[\s\S]*min-height: 44px/);
   assert.match(styles, /\.microcopy--dark \{ color: rgb\(7 17 14 \/ 66%\)/);
@@ -538,7 +537,7 @@ test("story exits before the shop and closed list actions lead to persistent rec
   assert.match(app, /panel\.focus\(\{ preventScroll: true \}\)/);
   assert.match(app, /Retry the availability check below\./);
   assert.match(app, /No information was submitted\./);
-  assert.match(app, /Availability updates are currently closed in this private preview\./);
+  assert.match(app, /Availability updates are currently closed\./);
   assert.match(app, /Retry this confirmation link before it expires if a place opens, or request a new link later\./);
   assert.doesNotMatch(app, /remains pending in case a place opens/);
 });
@@ -555,8 +554,8 @@ test("story art restores exact cited product cans without changing private-previ
   assert.match(story, /fetchpriority="high"/);
   assert.doesNotMatch(story, /Sweden-picked|STHLM|SEP 03|SKIP · PAUSE|NORDIC/);
   assert.match(story, /PLANNED SERVICE AREA/);
-  assert.match(index, /Commercial media rights are not documented/);
-  assert.match(index, /Research only · not for sale/);
+  assert.match(index, /Each product still requires verified U\.S\. marketing authority/);
+  assert.match(index, /Wishlist · not available today/);
 });
 
 test("checkout requires a private member capability and never restores a stale verified address over edits", () => {
@@ -763,7 +762,7 @@ test("every displayed pouch uses an exact cited product package image", () => {
   assert.equal(manifest.usage.commercialRights, "not_documented");
   assert.equal(manifest.usage.federalMarketingAuthority, "not_documented");
   assert.match(manifest.usage.authoritySourceUrl, /^https:\/\/www\.fda\.gov\//);
-  assert.match(index, /A source listing does not establish our stock, federal marketing authority/);
+  assert.match(index, /Each product still requires verified U\.S\. marketing authority/);
   assert.equal(manifest.products.length, 15);
   assert.equal(manifest.products.filter((product) => product.federalMarketingAuthority === "documented").length, 0);
   assert.ok(manifest.products.every((product) => product.federalMarketingAuthority === "not_documented"));
@@ -795,13 +794,13 @@ test("every displayed pouch uses an exact cited product package image", () => {
   for (const name of storyReferences) assert.ok(existsSync(resolve(root, "public", "product-reference", name)), `missing story product photo ${name}`);
   assert.equal(new Set([...index.matchAll(/href="https:\/\/snusme\.io\/(?:ca\/)?[^"#]+\.html"/g)].map((match) => match[0])).size, 15);
   assert.equal((index.match(/View source on SnusMe/g) || []).length, 15);
-  assert.match(readFileSync(resolve(root, "app.js"), "utf8"), /Research only · not stocked/);
+  assert.match(readFileSync(resolve(root, "app.js"), "utf8"), /Wishlist · not available today/);
   assert.match(readFileSync(resolve(root, "styles.css"), "utf8"), /\.planned-card__status/);
   assert.doesNotMatch(`${index}\n${story}`, /BIRCH MINT|JUNIPER|DARK ROAST|NORTH STAR|HOUSE PICK/);
   assert.match(worker, /packageImageForCatalogRow/);
   assert.match(worker, /display_name[^}]+reference\[0\]/s);
-  assert.match(index, /Exact product photography from the cited SnusMe listings/);
-  assert.match(index, /product-reference\/catalog\.json/);
+  assert.match(index, /Exact package photography from the cited SnusMe listings/);
+  assert.doesNotMatch(index, /product-reference\/catalog\.json/);
 });
 
 test("policy release metadata fingerprints the exact coordinated draft bundle", () => {

@@ -443,7 +443,7 @@
       <div class="cargo-crate"><i></i><span>SOURCE<br>→ BOULDER</span></div>
       <div class="route-arc"><i></i><b></b></div>
       ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH", true)}
-      <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Source-backed finds.<br>Close-to-home routes.</strong></div>
+      <div class="manifest-card"><small>BOULDER DROP 001</small><strong>Rare Nordic finds.<br>Close-to-home routes.</strong></div>
     `,
     vault: `
       <div class="scene-chip">THE SNUS LIST · 100 PEOPLE MAX</div>
@@ -467,7 +467,7 @@
       </div>
       <div class="selector-dial"><i></i><span>YOUR<br>LANE</span></div>
       ${tin("77 WATERMELON", "773020", "cream", "10.4 MG / POUCH")}
-      <div class="spec-card"><small>STATUS</small><strong>RESEARCH</strong><small>RELEASE</small><strong>REVIEW</strong></div>
+      <div class="spec-card"><small>COLLECTION</small><strong>WISHLIST</strong><small>TODAY</small><strong>NOT AVAILABLE</strong></div>
     `,
     route: `
       <div class="scene-chip">BOULDER DELIVERY ONLY · COLORADO LANDMARKS</div>
