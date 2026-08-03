@@ -71,7 +71,7 @@
     topbar.appendChild(nav);
 
     const topActions = element("div", "sw-top-actions");
-    topActions.innerHTML = '<button class="sw-bag" type="button" data-open-route><span>CART</span><b data-route-badge>0</b></button>';
+    topActions.innerHTML = '<button class="sw-bag" type="button" data-open-route hidden disabled><span>CART</span><b data-route-badge>0</b></button>';
     const joinButton = element("button", "sw-topcta");
     joinButton.type = "button";
     joinButton.dataset.openList = "";

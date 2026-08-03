@@ -70,7 +70,10 @@ export function securityHeaders() {
 
 export function withSecurityHeaders(response, requestUrl) {
   const secured = new Response(response.body, response);
-  for (const [key, value] of Object.entries(securityHeaders())) secured.headers.set(key, value);
+  for (const [key, value] of Object.entries(securityHeaders())) {
+    if (key === "Referrer-Policy" && secured.headers.get(key) === "no-referrer") continue;
+    secured.headers.set(key, value);
+  }
   if (requestUrl.protocol === "https:") secured.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   return secured;
 }
@@ -102,10 +105,7 @@ export async function readJson(request) {
   if (!contentType.toLowerCase().startsWith("application/json")) {
     throw httpError(415, "unsupported_media_type", "Send JSON content.");
   }
-  const declaredLength = Number(request.headers.get("Content-Length") || 0);
-  if (declaredLength > MAX_BODY_BYTES) throw httpError(413, "request_too_large", "Request is too large.");
-  const body = await request.text();
-  if (new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES) throw httpError(413, "request_too_large", "Request is too large.");
+  const body = new TextDecoder().decode(await readBoundedBytes(request, MAX_BODY_BYTES));
   try {
     return JSON.parse(body);
   } catch {
@@ -114,10 +114,54 @@ export async function readJson(request) {
 }
 
 export async function readRawBody(request, maximumBytes = MAX_WEBHOOK_BODY_BYTES) {
-  const declaredLength = Number(request.headers.get("Content-Length") || 0);
-  if (declaredLength > maximumBytes) throw httpError(413, "request_too_large", "Request is too large.");
-  const body = await request.text();
-  if (new TextEncoder().encode(body).byteLength > maximumBytes) throw httpError(413, "request_too_large", "Request is too large.");
+  return new TextDecoder().decode(await readBoundedBytes(request, maximumBytes));
+}
+
+export async function readBoundedFormData(request, maximumBytes) {
+  const contentType = String(request.headers.get("Content-Type") || "");
+  const body = await readBoundedBytes(request, maximumBytes);
+  return new Request(request.url, {
+    method: "POST",
+    headers: { "Content-Type": contentType },
+    body
+  }).formData();
+}
+
+async function readBoundedBytes(request, maximumBytes) {
+  const declaredLength = Number(request.headers.get("Content-Length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
+    throw httpError(413, "request_too_large", "Request is too large.");
+  }
+  if (!request.body) return new Uint8Array();
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maximumBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // The size error remains authoritative if cancellation itself fails.
+        }
+        throw httpError(413, "request_too_large", "Request is too large.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const body = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
   return body;
 }
 

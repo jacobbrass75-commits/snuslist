@@ -1,6 +1,6 @@
 # Production evidence packet
 
-This private, short-lived packet binds an exact source commit and deployment artifact to the authenticated production-readiness snapshot, deployed policy release, live non-secret configuration, and the existing compliance-control records. It is a final consistency check before an owner considers a controlled activation. It never enables a switch and never represents legal approval.
+This private, short-lived packet binds an exact source commit, migration-journal head, and deployment artifact to the authenticated production-readiness snapshot, deployed Worker provenance, deployed policy release, live non-secret configuration, and the existing compliance-control records. It is a final consistency check before an owner considers a controlled activation. It never enables a switch and never represents legal approval.
 
 ## Keep it private and non-secret
 
@@ -17,7 +17,9 @@ The capture, packet, and owner decision are intentionally short-lived. Once the 
 node scripts/production-evidence.mjs --draft --scope one_time_checkout --readiness readiness.launch-private.json --deployed-policy deployed-policy.launch-private.json --dist dist | Set-Content -Encoding utf8 production-evidence.launch-private.json
 ```
 
-The draft copies the exact commit, artifact, policy, catalog, deployment, switch, and live control bindings. It deliberately leaves every owner reference and the go/no-go decision blank. Review the captured values, fill only the opaque owner/change-ticket references, and regenerate if the packet becomes more than 15 minutes old. `validUntil` may be no more than one hour after `generatedAt`; the external owner decision must follow the readiness capture.
+The draft copies the exact source commit and migration head, artifact, policy, catalog, deployed build provenance, switch, and live control bindings. The packaged Worker must report the same commit and migration head, a clean build marker, and a valid build timestamp. Retain the exact dist that was deployed: the evidence command reads its embedded provenance and rejects a stale or rebuilt package even when the checkout commit is unchanged. It deliberately leaves every owner reference and the go/no-go decision blank. Review the captured values, fill only the opaque owner/change-ticket references, and regenerate if the packet becomes more than 15 minutes old. `validUntil` may be no more than one hour after `generatedAt`; the external owner decision must follow the readiness capture.
+
+The migration head is the schema expected by the packaged Worker, not independent proof that hosted D1 applied it. Keep commerce paused and every launch switch off, apply and verify the reviewed migrations first, deploy the compatible Worker, then capture successful authenticated readiness from that exact deployment.
 
 ## Evidence references
 

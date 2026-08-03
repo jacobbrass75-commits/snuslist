@@ -184,6 +184,11 @@
     font: 650 0.68rem/1.45 var(--mono);
   }
 
+  .membership-status-panel { width: min(100%, 620px); outline: none; }
+  .membership-status-panel.is-unavailable .membership-availability { border-left-color: var(--copper); }
+  .membership-status-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; margin-top: 12px; }
+  .membership-status-actions .text-button { color: rgb(241 238 229 / 78%); }
+
   .age-exit-page {
     min-height: 100vh;
     display: grid;
@@ -715,6 +720,15 @@
     margin: 0 auto;
     padding: clamp(42px, 8vw, 110px) 0 90px;
   }
+
+  .subscription-state { outline: none; }
+
+  .waitlist-action-page { min-height: 100vh; display: grid; place-items: center; padding: 28px; }
+  .waitlist-action-shell { width: min(100%, 660px); padding: clamp(32px, 7vw, 72px); border: 1px solid rgb(200 213 138 / 55%); background: var(--spruce-2, #101f1b); box-shadow: 18px 20px 0 rgb(200 213 138 / 8%); outline: none; }
+  .waitlist-action-shell h1 { margin: 22px 0; font: 400 clamp(2.7rem, 9vw, 5.7rem)/0.92 var(--display, Georgia, serif); letter-spacing: -0.045em; }
+  .waitlist-action-shell > p:not(.kicker) { max-width: 55ch; color: rgb(241 238 229 / 72%); line-height: 1.7; }
+  .waitlist-action-shell form { margin: 28px 0 18px; }
+  .waitlist-action-help { margin-top: 34px; padding-top: 24px; border-top: 1px solid rgb(241 238 229 / 15%); font-size: 0.84rem; }
 
   .subscription-masthead { position: relative; max-width: 920px; padding-right: 120px; }
   .subscription-masthead .legal-back { margin-bottom: 72px; }

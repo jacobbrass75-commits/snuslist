@@ -20,6 +20,11 @@ test("storefront metadata has durable absolute sharing references and app identi
   assert.match(index, /<meta property="og:image:width" content="1731" \/>/);
   assert.match(index, /<meta property="og:image:height" content="909" \/>/);
   assert.match(index, /<meta name="twitter:image:alt"/);
+  assert.match(index, /content="Snus Supply is a private preview for a planned 100-person Boulder availability club for adults 21\+; signup and checkout are currently off\."/);
+  assert.match(index, /<meta property="og:description" content="Private preview for a planned 100-person Boulder club\. Signup and checkout are currently off\. Adults 21\+ only\." \/>/);
+  assert.match(index, /<meta name="twitter:description" content="Private preview for a planned 100-person Boulder club\. Signup and checkout are currently off\. Adults 21\+ only\." \/>/);
+  assert.doesNotMatch(index, /<meta[^>]+content="Join The Snus List/);
+  assert.doesNotMatch(index, /<meta[^>]+attended local-delivery service/);
   assert.match(index, /<link rel="icon" type="image\/png" sizes="32x32" href="\.\/favicon-32\.png" \/>/);
   assert.match(index, /<link rel="manifest" href="\.\/site\.webmanifest" \/>/);
 
@@ -101,12 +106,14 @@ test("every customer surface uses the Snus brand", () => {
     "order-confirmation.html",
     "subscription.html",
     "under-21.html",
+    "waitlist-action.html",
     "ops.html",
     "app.js",
     "scroll-world.js",
     "order-confirmation.js",
     "subscription.js",
-    "ops.js"
+    "ops.js",
+    "waitlist-action.js"
   ];
   const legacyPrivatePreviewOrigin = "https://snooze-supply-colorado.jabis2cool.chatgpt.site";
 
@@ -117,7 +124,7 @@ test("every customer surface uses the Snus brand", () => {
 });
 
 test("source HTML does not reference missing local assets", () => {
-  const pages = ["index.html", "legal.html", "privacy.html", "terms.html", "order-confirmation.html", "subscription.html", "ops.html", "under-21.html"];
+  const pages = ["index.html", "legal.html", "privacy.html", "terms.html", "order-confirmation.html", "subscription.html", "ops.html", "under-21.html", "waitlist-action.html"];
   for (const page of pages) {
     const html = readFileSync(resolve(root, page), "utf8");
     for (const [, reference] of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
@@ -148,6 +155,28 @@ test("customer callbacks persist visibly and subscription credentials are fragme
   assert.match(app, /apiFetch\("\/member-invites\/status"/);
   assert.match(app, /clearMemberInvite\("invalid"\)/);
   assert.match(app, /if \(state\.commerceAvailable\)[\s\S]*validateMemberInvite\(\)[\s\S]*hydrateExistingFlow\(\)/);
+});
+
+test("waitlist email capabilities stay in fragments and are scrubbed before rendering", () => {
+  const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  const notifications = readFileSync(resolve(root, "worker", "notifications.js"), "utf8");
+  const action = readFileSync(resolve(root, "waitlist-action.js"), "utf8");
+  const page = readFileSync(resolve(root, "waitlist-action.html"), "utf8");
+  assert.match(worker, /waitlistActionUrl\(publicOrigin, "confirm", confirmationToken\)/);
+  assert.match(worker, /waitlistActionUrl\(publicOrigin, "unsubscribe", unsubscribeToken\)/);
+  assert.match(worker, /waitlist-action\.html#\$\{action\}=\$\{encodeURIComponent\(token\)\}/);
+  assert.doesNotMatch(worker, /confirmationUrl = `\$\{publicOrigin\}\$\{API_PREFIX\}\/waitlist\/confirm\?token=/);
+  assert.match(notifications, /waitlist-action\.html#unsubscribe=\$\{encodeURIComponent\(unsubscribeToken\)\}/);
+  assert.doesNotMatch(notifications, /waitlist\/unsubscribe\?token=/);
+  assert.match(action, /new URLSearchParams\(window\.location\.hash\.slice\(1\)\)/);
+  assert.match(action, /window\.history\.replaceState\(null, document\.title, window\.location\.pathname\)/);
+  assert.match(action, /queryHadCredential/);
+  assert.match(action, /tokenInput\.value = ""/);
+  assert.match(page, /<meta name="referrer" content="no-referrer" \/>/);
+  assert.match(page, /This club is capped at 100 people/);
+  assert.match(page, /JavaScript is required to prepare this private email action\. No list setting was changed\./);
+  assert.doesNotMatch(page, /Need help\? Use the contact/);
+  assert.match(action, /Confirm email updates/);
 });
 
 test("conversion controls and accessible status updates fail closed", () => {
@@ -214,6 +243,48 @@ test("checkout busy state freezes every cart mutation before asynchronous verifi
   assert.match(app, /state\.checkout\.busy \? "Checking cart\.\.\."/);
   assert.match(app, /checkoutForm\.inert = state\.checkout\.busy/);
   assert.ok((app.match(/disabled title="Checkout check in progress"/g) || []).length >= 3);
+});
+
+test("checkout unlocks the delivery form before reporting invalid fields", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const checkoutStart = app.indexOf("async function handleCheckout()");
+  const validationStart = app.indexOf('if (!form.checkValidity())', checkoutStart);
+  const unlock = app.indexOf("state.checkout.busy = false", validationStart);
+  const rerender = app.indexOf("renderCart()", unlock);
+  const report = app.indexOf("form.reportValidity()", validationStart);
+  const focus = app.indexOf('form.querySelector(":invalid")?.focus', validationStart);
+  assert.ok(checkoutStart >= 0 && validationStart > checkoutStart);
+  assert.ok(unlock > validationStart && rerender > unlock && report > rerender && focus > report);
+  assert.match(app.slice(validationStart, focus + 100), /note\.textContent = "Enter the verified recipient and physical Colorado delivery address\."/);
+});
+
+test("delivery ZIP checks cannot apply a response to an edited ZIP", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  assert.match(app, /const submittedPostalCode = String\(postalInput\.value \|\| ""\)\.trim\(\)/);
+  assert.match(app, /postalInput\.readOnly = true/);
+  assert.match(app, /body: JSON\.stringify\(\{ postalCode: submittedPostalCode \}\)/);
+  assert.match(app, /if \(String\(postalInput\.value \|\| ""\)\.trim\(\) !== submittedPostalCode\) \{[\s\S]*The ZIP changed while checking\. Check the current ZIP again\./);
+  assert.match(app, /postalInput\.readOnly = false/);
+  assert.match(app, /form\.setAttribute\("aria-busy", "true"\)[\s\S]*form\.removeAttribute\("aria-busy"\)/);
+});
+
+test("empty cart controls stay absent until a real cart exists", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
+  assert.match(index, /class="button button--ink shop-cart-trigger"[^>]+data-open-route hidden disabled/);
+  assert.match(story, /class="sw-bag"[^>]+data-open-route hidden disabled/);
+  assert.match(app, /document\.querySelectorAll\("\[data-open-route\]"\)[\s\S]*trigger\.hidden = count === 0/);
+  assert.match(app, /trigger instanceof HTMLButtonElement\) trigger\.disabled = count === 0/);
+  assert.match(app, /cartTrigger instanceof HTMLButtonElement && cartTrigger\.disabled/);
+});
+
+test("subscription skip navigation always targets the resolved-state region", () => {
+  const subscription = readFileSync(resolve(root, "subscription.html"), "utf8");
+  assert.match(subscription, /<a class="skip-link" href="#subscription-state">Skip to renewal status<\/a>/);
+  assert.match(subscription, /<section class="subscription-state" id="subscription-state" tabindex="-1" aria-label="Renewal status">/);
+  assert.ok(subscription.indexOf('id="subscription-state"') < subscription.indexOf('id="subscription-loading"'));
+  assert.ok(subscription.indexOf('id="subscription-state"') < subscription.indexOf('id="subscription-error"'));
+  assert.ok(subscription.indexOf('id="subscription-state"') < subscription.indexOf('id="subscription-content"'));
 });
 
 test("customer support has an API-independent public configuration fallback", () => {
@@ -407,7 +478,7 @@ test("post-delivery refunds and disputes preserve the completed delivery timelin
   }
 });
 
-test("story exits before the shop and closed list actions remain explainable", () => {
+test("story exits before the shop and closed list actions lead to persistent recovery", () => {
   const app = readFileSync(resolve(root, "app.js"), "utf8");
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
   assert.match(index, /<a class="skip-link" href="#shop">/);
@@ -416,7 +487,14 @@ test("story exits before the shop and closed list actions remain explainable", (
   assert.match(story, /container\.inert = pastStory/);
   assert.match(story, /jumpTo\(index, true\)/);
   assert.doesNotMatch(app, /button\.disabled\s*=\s*!state\.waitlistOpen/);
-  assert.match(app, /button\.setAttribute\("aria-disabled", String\(unavailable\)\)/);
+  assert.doesNotMatch(app, /setAttribute\("aria-disabled", String\(unavailable\)\)/);
+  assert.match(app, /button\.setAttribute\("aria-describedby", "list-availability"\)/);
+  assert.match(index, /id="list-status-panel" tabindex="-1"/);
+  assert.match(index, /data-retry-list hidden>Retry availability<\/button>/);
+  assert.match(index, /href="\.\/legal\.html">Read launch status<\/a>/);
+  assert.match(app, /showListStatusPanel\(message\)/);
+  assert.match(app, /panel\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(app, /Retry the availability check below\./);
   assert.match(app, /No information was submitted\./);
   assert.match(app, /Availability updates are currently closed in this private preview\./);
 });
@@ -488,6 +566,21 @@ test("draft launch pages turn blockers into an owner handoff without weakening p
   assert.match(config, /shipped to every browser: use only a public, monitored mailbox/);
   assert.match(config, /supportEmail:\s*""/);
   assert.match(styles, /\.owner-record \{ display: grid/);
+});
+
+test("route desk scrubs decrypted customer data on lock and browser lifecycle exits", () => {
+  const ops = readFileSync(resolve(root, "ops.js"), "utf8");
+  assert.match(ops, /window\.addEventListener\("pagehide", \(\) => \{[\s\S]*lockDesk\(\)[\s\S]*scrubSensitiveDesk\(\)/);
+  assert.match(ops, /window\.addEventListener\("pageshow", \(event\) => \{[\s\S]*event\.persisted[\s\S]*lockDesk\("Desk locked after navigation\."\)/);
+  assert.match(ops, /function lockDesk[\s\S]*state\.orders = \[\][\s\S]*state\.routeSlots = \[\][\s\S]*state\.inventoryLots = \[\][\s\S]*scrubSensitiveDesk\(\)/);
+  assert.match(ops, /function scrubSensitiveDesk\(\) \{[\s\S]*orderList\.replaceChildren\(\)[\s\S]*detailPanel\.replaceChildren\(\)[\s\S]*authForm\.reset\(\)/);
+  assert.match(ops, /const pendingOpsRequests = new Set\(\)/);
+  assert.match(ops, /function invalidateOpsSession\(\) \{[\s\S]*state\.authEpoch \+= 1[\s\S]*controller\.abort\(\)/);
+  assert.match(ops, /const authEpoch = state\.authEpoch[\s\S]*if \(authEpoch !== state\.authEpoch \|\| token !== state\.token\) throw staleOpsSessionError\(\)/);
+  assert.match(ops, /error\.code = "operator_session_changed"/);
+  assert.match(ops, /function isStaleOpsSession\(error\)[\s\S]*operator_session_changed/);
+  assert.doesNotMatch(ops, /catch \((?:error|requestError)\) \{\r?\n\s+if \((?:error|requestError)\.status === 401\)/);
+  assert.match(ops, /function lockDesk[\s\S]*invalidateOpsSession\(\)[\s\S]*scrubSensitiveDesk\(\)/);
 });
 
 test("route desk renders SKU-specific product-media blockers safely", () => {

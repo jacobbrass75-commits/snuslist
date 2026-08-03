@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readMigrationJournalHead, readPackagedBuildProvenance } from "./build-provenance.mjs";
 import { inspectStaticRelease, readStaticReleaseSources } from "./release-readiness.mjs";
 
 export const REQUIRED_EVIDENCE_CONTROLS = Object.freeze([
@@ -27,14 +28,15 @@ const READINESS_MAX_AGE_MS = 5 * 60 * 1000;
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 const HEX_40 = /^[a-f0-9]{40}$/;
 const HEX_64 = /^[a-f0-9]{64}$/;
+const MIGRATION_HEAD = /^\d{4}_[A-Za-z0-9_]+$/;
 const RELEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$/;
 const OPAQUE_REF = /^[a-z][a-z0-9._-]{1,31}:[A-Za-z0-9][A-Za-z0-9._:/#-]{2,159}$/;
 const FORBIDDEN_VALUE = /(?:\bBearer\s|\b(?:sk|rk)_(?:test|live)_|\bwhsec_|\b(?:token|password|secret|private[_-]?key|api[_-]?key)\b)/i;
 const FORBIDDEN_KEY = /(?:secret|password|token|privateKey|apiKey|encryptionKey|webhookKey)/i;
 
 const ROOT_KEYS = ["schemaVersion", "releaseId", "scope", "generatedAt", "validUntil", "source", "deployment", "controls", "ownerDecision"];
-const SOURCE_KEYS = ["gitCommit", "artifactSha256", "policySha256", "policyEvidenceRef", "catalogSha256"];
-const DEPLOYMENT_KEYS = ["publicOrigin", "supportEmail", "businessName", "sourceRetailLocationId", "paymentMode", "providerConfigDigest", "employeeRosterDigest", "catalogStateDigest", "switches"];
+const SOURCE_KEYS = ["gitCommit", "migrationHead", "artifactSha256", "policySha256", "policyEvidenceRef", "catalogSha256"];
+const DEPLOYMENT_KEYS = ["buildGitCommit", "buildDirty", "buildTimestamp", "migrationHead", "publicOrigin", "supportEmail", "businessName", "sourceRetailLocationId", "paymentMode", "providerConfigDigest", "employeeRosterDigest", "catalogStateDigest", "switches"];
 const SWITCH_KEYS = ["waitlistEnabled", "liveCheckoutEnabled", "promotionsEnabled", "subscriptionsEnabled", "allowTestCheckout", "commercePaused"];
 const CONTROL_KEYS = ["control", "jurisdiction", "evidenceRef", "ownerRef", "approvedAt", "lastReviewedAt", "expiresAt"];
 const DECISION_KEYS = ["status", "ownerRef", "decidedAt", "evidenceRef"];
@@ -54,21 +56,24 @@ export function inspectProductionEvidence({ packet, readiness, deployedPolicy, s
   rejectUnknownKeys(packet?.source, SOURCE_KEYS, "$.source", add);
   const source = packet?.source || {};
   if (!HEX_40.test(String(source.gitCommit || ""))) add("git_commit_invalid", "$.source.gitCommit", "Record the exact 40-character release commit.");
+  if (!MIGRATION_HEAD.test(String(source.migrationHead || ""))) add("migration_head_invalid", "$.source.migrationHead", "Record the final checked-in Drizzle migration journal tag.");
   for (const field of ["artifactSha256", "policySha256", "catalogSha256"]) {
     if (!HEX_64.test(String(source[field] || ""))) add("digest_invalid", `$.source.${field}`, "Record a lowercase SHA-256 digest.");
   }
   if (source.policyEvidenceRef !== `policy-sha256:${source.policySha256 || ""}`) add("policy_ref_invalid", "$.source.policyEvidenceRef", "The policy evidence reference must bind the recorded policy digest.");
   if (sourceContext?.clean !== true) add("source_dirty", "sourceContext.clean", "Commit or remove every source change before recording launch evidence.");
   compare(source.gitCommit, sourceContext?.gitCommit, "git_commit_mismatch", "$.source.gitCommit", "The packet does not bind the checked source commit.", add);
+  compare(source.migrationHead, sourceContext?.migrationHead, "migration_head_mismatch", "$.source.migrationHead", "The packet does not bind the checked migration journal head.", add);
   compare(source.artifactSha256, sourceContext?.artifactSha256, "artifact_digest_mismatch", "$.source.artifactSha256", "The packet does not bind the checked deployment artifact.", add);
   compare(source.catalogSha256, sourceContext?.catalogSha256, "catalog_digest_mismatch", "$.source.catalogSha256", "The packet does not bind the checked product manifest.", add);
   compare(source.policySha256, sourceContext?.localPolicy?.sha256, "local_policy_mismatch", "$.source.policySha256", "The packet does not bind the local policy release.", add);
   compare(source.policyEvidenceRef, sourceContext?.localPolicy?.evidenceRef, "local_policy_ref_mismatch", "$.source.policyEvidenceRef", "The packet policy reference differs from the local release.", add);
+  validatePackagedBuildProvenance(sourceContext?.packagedBuildProvenance, sourceContext, source, add);
   if (sourceContext?.localPolicy?.status !== "final") add("local_policy_not_final", "sourceContext.localPolicy.status", "The local Privacy and Terms release is not final.");
   for (const blocker of sourceContext?.staticBlockers || []) add(`static_${blocker.code}`, "sourceContext.staticRelease", blocker.message);
 
   validateDeployedPolicy(deployedPolicy, sourceContext?.localPolicy, source, add);
-  validateDeployment(packet?.deployment, readiness, add);
+  validateDeployment(packet?.deployment, readiness, source, sourceContext?.packagedBuildProvenance, add);
   validateReadiness(readiness, now, add);
   validateControls(packet?.controls, scopeControls, readiness?.controlEvidence, source.policyEvidenceRef, now, add);
   validateOwnerDecision(packet?.ownerDecision, packet, readiness, now, add);
@@ -114,10 +119,35 @@ function validateDeployedPolicy(deployed, local, source, add) {
   if (JSON.stringify(deployed.documents || []) !== JSON.stringify(local?.documents || [])) add("deployed_policy_versions_mismatch", "deployedPolicy.documents", "The deployed policy versions differ from the local release.");
 }
 
-function validateDeployment(deployment, readiness, add) {
+function validatePackagedBuildProvenance(packaged, sourceContext, source, add) {
+  if (!packaged || typeof packaged !== "object") {
+    add("packaged_provenance_missing", "sourceContext.packagedBuildProvenance", "Read provenance from the exact retained dist before recording production evidence.");
+    return;
+  }
+  if (!HEX_40.test(String(packaged.gitCommit || ""))) add("packaged_build_commit_invalid", "sourceContext.packagedBuildProvenance.gitCommit", "The retained dist has no valid build commit.");
+  if (packaged.gitDirty !== false) add("packaged_build_dirty", "sourceContext.packagedBuildProvenance.gitDirty", "The retained dist was not built from a clean tree.");
+  if (!isTimestamp(packaged.builtAt)) add("packaged_build_timestamp_invalid", "sourceContext.packagedBuildProvenance.builtAt", "The retained dist has no valid build timestamp.");
+  if (!MIGRATION_HEAD.test(String(packaged.migrationHead || ""))) add("packaged_migration_head_invalid", "sourceContext.packagedBuildProvenance.migrationHead", "The retained dist has no valid migration head.");
+  compare(packaged.gitCommit, sourceContext?.gitCommit, "packaged_build_commit_mismatch", "sourceContext.packagedBuildProvenance.gitCommit", "The retained dist commit differs from the checked source tree.", add);
+  compare(packaged.gitCommit, source?.gitCommit, "packaged_packet_commit_mismatch", "sourceContext.packagedBuildProvenance.gitCommit", "The retained dist commit differs from the packet.", add);
+  compare(packaged.migrationHead, sourceContext?.migrationHead, "packaged_migration_head_mismatch", "sourceContext.packagedBuildProvenance.migrationHead", "The retained dist migration head differs from the checked journal.", add);
+}
+
+function validateDeployment(deployment, readiness, source, packaged, add) {
   rejectUnknownKeys(deployment, DEPLOYMENT_KEYS, "$.deployment", add);
   rejectUnknownKeys(deployment?.switches, SWITCH_KEYS, "$.deployment.switches", add);
   const binding = readiness?.releaseBinding || {};
+  if (!HEX_40.test(String(deployment?.buildGitCommit || ""))) add("deployed_build_commit_invalid", "$.deployment.buildGitCommit", "Authenticated readiness must expose the exact deployed build commit.");
+  if (deployment?.buildDirty !== false) add("deployed_build_dirty", "$.deployment.buildDirty", "Production evidence requires an artifact built from a clean source tree.");
+  if (!isTimestamp(deployment?.buildTimestamp)) add("deployed_build_timestamp_invalid", "$.deployment.buildTimestamp", "Authenticated readiness must expose a valid build timestamp.");
+  if (isTimestamp(deployment?.buildTimestamp) && isTimestamp(readiness?.generatedAt) && deployment.buildTimestamp > readiness.generatedAt + 60_000) add("deployed_build_from_future", "$.deployment.buildTimestamp", "The deployed build timestamp is later than the readiness capture.");
+  if (!MIGRATION_HEAD.test(String(deployment?.migrationHead || ""))) add("deployed_migration_head_invalid", "$.deployment.migrationHead", "Authenticated readiness must expose the packaged migration journal head.");
+  compare(deployment?.buildGitCommit, source?.gitCommit, "deployed_build_commit_mismatch", "$.deployment.buildGitCommit", "The deployed Worker commit differs from the packet source commit.", add);
+  compare(deployment?.migrationHead, source?.migrationHead, "deployed_migration_head_mismatch", "$.deployment.migrationHead", "The deployed migration head differs from the packet source release.", add);
+  compare(deployment?.buildGitCommit, packaged?.gitCommit, "deployed_packaged_commit_mismatch", "$.deployment.buildGitCommit", "Authenticated readiness differs from the retained dist commit.", add);
+  compare(deployment?.buildDirty, packaged?.gitDirty, "deployed_packaged_dirty_mismatch", "$.deployment.buildDirty", "Authenticated readiness differs from the retained dist dirty marker.", add);
+  compare(deployment?.buildTimestamp, packaged?.builtAt, "deployed_packaged_timestamp_mismatch", "$.deployment.buildTimestamp", "Authenticated readiness differs from the retained dist build timestamp.", add);
+  compare(deployment?.migrationHead, packaged?.migrationHead, "deployed_packaged_migration_mismatch", "$.deployment.migrationHead", "Authenticated readiness differs from the retained dist migration head.", add);
   const origin = parsePublicOrigin(deployment?.publicOrigin);
   if (!origin) add("public_origin_invalid", "$.deployment.publicOrigin", "Use the final Snus-branded HTTPS origin with no path, credentials, query, or fragment.");
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(deployment?.supportEmail || "")) || /example\.|placeholder|replace/i.test(String(deployment?.supportEmail || ""))) add("support_email_invalid", "$.deployment.supportEmail", "Record the monitored public support mailbox.");
@@ -138,7 +168,7 @@ function validateDeployment(deployment, readiness, add) {
   for (const [key, expected] of Object.entries(expectedSwitches)) {
     if (deployment?.switches?.[key] !== expected) add("preactivation_switch_unsafe", `$.deployment.switches.${key}`, `Keep ${key} ${expected} while recording pre-activation evidence.`);
   }
-  for (const field of ["publicOrigin", "supportEmail", "businessName", "sourceRetailLocationId", "paymentMode", "providerConfigDigest", "employeeRosterDigest", "catalogStateDigest"]) {
+  for (const field of ["buildGitCommit", "buildDirty", "buildTimestamp", "migrationHead", "publicOrigin", "supportEmail", "businessName", "sourceRetailLocationId", "paymentMode", "providerConfigDigest", "employeeRosterDigest", "catalogStateDigest"]) {
     compare(deployment?.[field], binding?.[field], "deployment_binding_mismatch", `$.deployment.${field}`, `${field} differs from authenticated readiness.`, add);
   }
   for (const key of SWITCH_KEYS) compare(deployment?.switches?.[key], binding?.switches?.[key], "switch_binding_mismatch", `$.deployment.switches.${key}`, `${key} differs from authenticated readiness.`, add);
@@ -280,12 +310,17 @@ export function createProductionEvidenceDraft({ readiness, sourceContext }, opti
     validUntil: now + PACKET_MAX_LIFETIME_MS,
     source: {
       gitCommit: sourceContext.gitCommit || "",
+      migrationHead: sourceContext.migrationHead || "",
       artifactSha256: sourceContext.artifactSha256 || "",
       policySha256: sourceContext.localPolicy?.sha256 || "",
       policyEvidenceRef: sourceContext.localPolicy?.evidenceRef || "",
       catalogSha256: sourceContext.catalogSha256 || ""
     },
     deployment: {
+      buildGitCommit: binding.buildGitCommit || "",
+      buildDirty: binding.buildDirty ?? null,
+      buildTimestamp: binding.buildTimestamp || 0,
+      migrationHead: binding.migrationHead || "",
       publicOrigin: binding.publicOrigin || "",
       supportEmail: binding.supportEmail || "",
       businessName: binding.businessName || "",
@@ -381,10 +416,13 @@ async function runCli() {
   const gitStatus = execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: root, encoding: "utf8" }).trim();
   const readiness = readJson(resolve(args.readiness));
   const deployedPolicy = readJson(resolve(args["deployed-policy"]));
+  const distRoot = resolve(args.dist);
   const sourceContext = {
     gitCommit,
     clean: gitStatus.length === 0,
-    artifactSha256: hashArtifact(resolve(args.dist)),
+    migrationHead: readMigrationJournalHead(root),
+    packagedBuildProvenance: readPackagedBuildProvenance(distRoot),
+    artifactSha256: hashArtifact(distRoot),
     catalogSha256: hashFile(resolve(root, "public", "product-reference", "catalog.json")),
     localPolicy: policyModule.POLICY_RELEASE,
     staticBlockers: inspectStaticRelease(readStaticReleaseSources(root))

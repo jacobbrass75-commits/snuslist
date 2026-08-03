@@ -10,6 +10,8 @@ const CATALOG = "d".repeat(64);
 const PROVIDER = "e".repeat(64);
 const ROSTER = "f".repeat(64);
 const CATALOG_STATE = "1".repeat(64);
+const MIGRATION_HEAD = "0039_delivery_compliance_evidence";
+const BUILD_TIMESTAMP = NOW - 30 * 60 * 1000;
 const POLICY_REF = `policy-sha256:${POLICY}`;
 
 function fixture() {
@@ -31,6 +33,10 @@ function fixture() {
     commercePaused: true
   };
   const releaseBinding = {
+    buildGitCommit: COMMIT,
+    buildDirty: false,
+    buildTimestamp: BUILD_TIMESTAMP,
+    migrationHead: MIGRATION_HEAD,
     publicOrigin: "https://snussupply.co",
     supportEmail: "help@snussupply.co",
     businessName: "Snus Supply LLC",
@@ -60,6 +66,7 @@ function fixture() {
       validUntil: NOW + 30 * 60 * 1000,
       source: {
         gitCommit: COMMIT,
+        migrationHead: MIGRATION_HEAD,
         artifactSha256: ARTIFACT,
         policySha256: POLICY,
         policyEvidenceRef: POLICY_REF,
@@ -91,6 +98,14 @@ function fixture() {
     sourceContext: {
       gitCommit: COMMIT,
       clean: true,
+      migrationHead: MIGRATION_HEAD,
+      packagedBuildProvenance: {
+        schemaVersion: 1,
+        gitCommit: COMMIT,
+        gitDirty: false,
+        builtAt: BUILD_TIMESTAMP,
+        migrationHead: MIGRATION_HEAD
+      },
       artifactSha256: ARTIFACT,
       catalogSha256: CATALOG,
       localPolicy: policyRelease,
@@ -116,7 +131,12 @@ test("production evidence draft binds machine-derived release values and leaves 
   const input = fixture();
   const draft = createProductionEvidenceDraft(input, { now: NOW, scope: "one_time_checkout" });
   assert.equal(draft.source.gitCommit, COMMIT);
+  assert.equal(draft.source.migrationHead, MIGRATION_HEAD);
   assert.equal(draft.source.artifactSha256, ARTIFACT);
+  assert.equal(draft.deployment.buildGitCommit, COMMIT);
+  assert.equal(draft.deployment.buildDirty, false);
+  assert.equal(draft.deployment.buildTimestamp, BUILD_TIMESTAMP);
+  assert.equal(draft.deployment.migrationHead, MIGRATION_HEAD);
   assert.equal(draft.deployment.catalogStateDigest, CATALOG_STATE);
   assert.deepEqual(draft.controls.map((control) => control.control), [...REQUIRED_EVIDENCE_CONTROLS]);
   assert.ok(draft.controls.every((control) => control.ownerRef === ""));
@@ -158,6 +178,38 @@ test("production evidence binds local, deployed, and authenticated release state
   assert(resultCodes.has("readiness_stale"));
   assert(resultCodes.has("deployment_binding_mismatch"));
   assert(resultCodes.has("deployed_policy_mismatch"));
+});
+
+test("production evidence rejects a dirty or differently versioned deployed Worker", () => {
+  const input = fixture();
+  input.packet.deployment.buildGitCommit = "9".repeat(40);
+  input.packet.deployment.buildDirty = true;
+  input.packet.deployment.migrationHead = "0038_delivery_operating_controls";
+  input.readiness.releaseBinding.buildGitCommit = input.packet.deployment.buildGitCommit;
+  input.readiness.releaseBinding.buildDirty = true;
+  input.readiness.releaseBinding.migrationHead = input.packet.deployment.migrationHead;
+  const resultCodes = codes(inspectProductionEvidence(input, { now: NOW }));
+  assert(resultCodes.has("deployed_build_commit_mismatch"));
+  assert(resultCodes.has("deployed_build_dirty"));
+  assert(resultCodes.has("deployed_migration_head_mismatch"));
+});
+
+test("production evidence rejects a stale or rebuilt local dist", () => {
+  const input = fixture();
+  input.sourceContext.packagedBuildProvenance.gitCommit = "8".repeat(40);
+  input.sourceContext.packagedBuildProvenance.builtAt = BUILD_TIMESTAMP - 1;
+  const resultCodes = codes(inspectProductionEvidence(input, { now: NOW }));
+  assert(resultCodes.has("packaged_build_commit_mismatch"));
+  assert(resultCodes.has("deployed_packaged_commit_mismatch"));
+  assert(resultCodes.has("deployed_packaged_timestamp_mismatch"));
+});
+
+test("production evidence rejects a packet migration head that differs from the local journal", () => {
+  const input = fixture();
+  input.packet.source.migrationHead = "0038_delivery_operating_controls";
+  const resultCodes = codes(inspectProductionEvidence(input, { now: NOW }));
+  assert(resultCodes.has("migration_head_mismatch"));
+  assert(resultCodes.has("deployed_migration_head_mismatch"));
 });
 
 test("production evidence requires scope-specific approval", () => {

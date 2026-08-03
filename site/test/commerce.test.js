@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import { getCommerceState, getSubscriptionState } from "../worker/commerce.js";
 import { REQUIRED_COMMERCE_CONTROLS } from "../worker/lib.js";
@@ -46,6 +48,7 @@ function configuredEnv(overrides = {}) {
     event_type: "payment_intent.succeeded",
     verified_at: now
   } : overrides.providerSignature;
+  const incidents = overrides.incidents === undefined ? { commerce_blocking_incidents: 0 } : overrides.incidents;
   return {
     LIVE_CHECKOUT_ENABLED: "true",
     PAYMENT_PROVIDER: "stripe",
@@ -100,6 +103,7 @@ function configuredEnv(overrides = {}) {
           bind() {
             return {
               async first() {
+                if (sql.includes("commerce_blocking_incidents")) return incidents;
                 if (sql.includes("FROM provider_probe_results")) return providerProbe;
                 if (sql.includes("FROM provider_webhook_signature_verifications")) return providerSignature;
                 if (sql.includes("FROM retail_locations")) return location;
@@ -196,6 +200,9 @@ test("commerce requires final policies, every control, an active route, and sale
 
   const noInventoryEnv = configuredEnv({ saleable: null });
   assert.equal((await getCommerceState(noInventoryEnv, noInventoryEnv.now)).reason, "catalog_inventory");
+
+  const incidentEnv = configuredEnv({ incidents: { commerce_blocking_incidents: 1 } });
+  assert.equal((await getCommerceState(incidentEnv, incidentEnv.now)).reason, "operational_incident");
 });
 
 test("monthly checkout has an independent kill switch, terms, portal, and approval gate", async () => {
@@ -218,4 +225,15 @@ test("monthly checkout has an independent kill switch, terms, portal, and approv
     STRIPE_BILLING_PORTAL_CONFIGURATION_ID: "bpc_monthly123",
     subscriptionPricing: null
   }), commerce, env.now)).reason, "subscription_pricing");
+});
+
+test("commerce incident gate covers readiness notification, renewal, route, and active-delivery blockers", () => {
+  const commerce = readFileSync(resolve(import.meta.dirname, "..", "worker", "commerce.js"), "utf8");
+  assert.match(commerce, /commerce_outbox outbox[\s\S]*outbox\.status = 'failed'[\s\S]*notification:terminal:commerce:/);
+  assert.match(commerce, /reservation\.renewal_attempt_id IS NOT NULL[\s\S]*slot\.cutoff_at <= \?/);
+  assert.match(commerce, /orders\.status IN \('paid_pending_review', 'scheduled', 'out_for_delivery', 'failed_delivery'\)/);
+  assert.match(commerce, /reserved[^]*> slot\.stop_capacity/);
+  assert.match(commerce, /right_slot\.assigned_employee_ref = left_slot\.assigned_employee_ref/);
+  assert.match(commerce, /slot\.assigned_employee_ref NOT IN/);
+  assert.match(commerce, /reservation\.status = 'held' AND reservation\.hold_expires_at <= \?/);
 });

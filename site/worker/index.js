@@ -10,11 +10,13 @@ import {
   lookupHmacKeyForVersion,
   piiKeyForVersion,
   randomToken,
+  readBoundedFormData,
   readJson,
   securityHeaders,
   sha256,
   validatePostalCode,
   validateWaitlist,
+  withSecurityHeaders,
   withStaticAssetHeaders
 } from "./lib.js";
 import {
@@ -53,22 +55,22 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
-      if (url.pathname.startsWith(API_PREFIX)) return await routeApi(request, env, ctx, url);
+      if (url.pathname.startsWith(API_PREFIX)) return withSecurityHeaders(await routeApi(request, env, ctx, url), url);
       const staticPage = STATIC_PAGES[url.pathname];
       if (staticPage != null && ["GET", "HEAD"].includes(request.method)) {
         return withStaticAssetHeaders(new Response(request.method === "HEAD" ? null : staticPage, {
           headers: { "Content-Type": "text/html; charset=UTF-8" }
         }), url);
       }
-      if (!env.ASSETS) return jsonResponse({ error: "assets_unavailable" }, 503);
+      if (!env.ASSETS) return withSecurityHeaders(jsonResponse({ error: "assets_unavailable" }, 503), url);
       return withStaticAssetHeaders(await env.ASSETS.fetch(request), url);
     } catch (error) {
       const status = Number(error?.status) || 500;
       if (status >= 500) console.error("request_failed", error?.code || error?.message || error);
-      return jsonResponse({
+      return withSecurityHeaders(jsonResponse({
         error: error?.code || "internal_error",
         message: status >= 500 ? "The service is temporarily unavailable." : error?.publicMessage || "Request failed."
-      }, status);
+      }, status), url);
     }
   },
   async scheduled(_controller, env, ctx) {
@@ -87,12 +89,12 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/storefront`) return storefront(request, env);
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/status`) return waitlistStatus(env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/waitlist`) return joinWaitlist(request, env, ctx);
-  if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/confirm`) return waitlistActionPrompt(url, "confirm", env);
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/confirm`) return legacyWaitlistActionRedirect(env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/waitlist/confirm`) {
     assertSameOrigin(request);
     return confirmWaitlist(await readWaitlistActionToken(request), env);
   }
-  if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/unsubscribe`) return waitlistActionPrompt(url, "unsubscribe", env);
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/unsubscribe`) return legacyWaitlistActionRedirect(env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/waitlist/unsubscribe`) {
     assertSameOrigin(request);
     return unsubscribeWaitlist(await readWaitlistActionToken(request), env);
@@ -108,6 +110,7 @@ async function routeApi(request, env, ctx, url) {
     const maintenance = await runMaintenance(env, ctx);
     return jsonResponse({ ok: true, skipped: maintenance?.skipped === true });
   }
+  if (url.pathname.startsWith(`${API_PREFIX}/internal/`)) await assertOperatorAuthorized(request, env);
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/readiness`) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return getOperationsReadiness(request, env);
@@ -543,7 +546,7 @@ async function joinWaitlist(request, env, ctx) {
     ).first();
     if (!updated) return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
     const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
-    const confirmationUrl = `${publicOrigin}${API_PREFIX}/waitlist/confirm?token=${encodeURIComponent(confirmationToken)}`;
+    const confirmationUrl = waitlistActionUrl(publicOrigin, "confirm", confirmationToken);
     const outboxId = crypto.randomUUID();
     const encryptedPayload = await encryptText(
       JSON.stringify({
@@ -673,8 +676,8 @@ async function joinWaitlist(request, env, ctx) {
   const eventKind = result.created_at === now ? "joined" : "reconsented";
   if (result.status !== "active") {
     const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
-    const confirmationUrl = `${publicOrigin}${API_PREFIX}/waitlist/confirm?token=${encodeURIComponent(confirmationToken)}`;
-    const unsubscribeUrl = `${publicOrigin}${API_PREFIX}/waitlist/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`;
+    const confirmationUrl = waitlistActionUrl(publicOrigin, "confirm", confirmationToken);
+    const unsubscribeUrl = waitlistActionUrl(publicOrigin, "unsubscribe", unsubscribeToken);
     const outboxId = crypto.randomUUID();
     const encryptedPayload = await encryptText(
       JSON.stringify({ email: data.email, firstName: data.firstName, confirmationUrl, unsubscribeUrl }),
@@ -1064,33 +1067,50 @@ function redirectWithWaitlistStatus(env, status) {
   return new Response(null, { status: 303, headers: { Location: destination.toString(), ...securityHeaders() } });
 }
 
-function waitlistActionPrompt(url, action, env) {
-  const token = url.searchParams.get("token") || "";
-  if (token.length < 32 || token.length > 100) return redirectWithWaitlistStatus(env, "invalid");
-  const isConfirmation = action === "confirm";
-  const title = isConfirmation ? "Confirm the Snus List" : "Leave the Snus List";
-  const copy = isConfirmation
-    ? "Confirm that you want private availability notes from Snus Supply. The club has a hard cap of 100 people, and no purchase is created."
-    : "Confirm that you want to stop every Snus Supply marketing update. This takes effect immediately.";
-  const button = isConfirmation ? "Confirm my spot" : "Unsubscribe me";
-  const actionPath = isConfirmation ? `${API_PREFIX}/waitlist/confirm` : `${API_PREFIX}/waitlist/unsubscribe`;
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${title} | Snus Supply</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#07110e;color:#f1eee5;font-family:ui-monospace,monospace"><main style="width:min(560px,calc(100% - 40px));padding:48px;border:1px solid #c8d58a;background:#101f1b"><p style="color:#c8d58a;text-transform:uppercase;letter-spacing:.14em">Snus Supply · Boulder</p><h1 style="font:400 clamp(2.6rem,8vw,5rem)/.95 Georgia,serif">${title}</h1><p style="line-height:1.7;color:rgba(241,238,229,.72)">${copy}</p><form method="post" action="${actionPath}"><input type="hidden" name="token" value="${escapeHtml(token)}"><button type="submit" style="margin-top:18px;padding:16px 20px;border:0;background:#c8d58a;color:#07110e;font:700 .8rem ui-monospace,monospace;cursor:pointer">${button}</button></form></main></body></html>`;
-  return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...securityHeaders() } });
+function legacyWaitlistActionRedirect(env) {
+  let destination;
+  try {
+    destination = new URL("/waitlist-action.html", env.PUBLIC_ORIGIN);
+    if (destination.protocol !== "https:") throw new Error("public origin must be HTTPS");
+  } catch {
+    throw httpError(503, "public_origin_unconfigured", "The service is temporarily unavailable.");
+  }
+  return new Response(null, {
+    status: 303,
+    headers: { Location: destination.toString(), ...securityHeaders(), "Referrer-Policy": "no-referrer" }
+  });
+}
+
+function waitlistActionUrl(publicOrigin, action, token) {
+  return `${publicOrigin}/waitlist-action.html#${action}=${encodeURIComponent(token)}`;
+}
+
+async function assertOperatorAuthorized(request, env) {
+  if (String(env.OPS_API_TOKEN || "").length < 32) {
+    throw httpError(503, "operations_unconfigured", "Operations access is unavailable.");
+  }
+  const supplied = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+  if (supplied.length < 32 || supplied.length > 512) {
+    throw httpError(401, "operator_unauthorized", "Operator authorization required.");
+  }
+  const [actual, expected] = await Promise.all([sha256(supplied), sha256(env.OPS_API_TOKEN)]);
+  if (!constantTimeDigestEqual(actual, expected)) throw httpError(401, "operator_unauthorized", "Operator authorization required.");
+}
+
+function constantTimeDigestEqual(left, right) {
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index += 1) difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  return difference === 0;
 }
 
 async function readWaitlistActionToken(request) {
-  const length = Number(request.headers.get("Content-Length") || 0);
-  if (length > 2048) throw httpError(413, "request_too_large", "Request too large.");
   const contentType = String(request.headers.get("Content-Type") || "");
   if (!contentType.includes("application/x-www-form-urlencoded") && !contentType.includes("multipart/form-data")) {
     throw httpError(415, "unsupported_media_type", "Use the confirmation form.");
   }
-  const token = String((await request.formData()).get("token") || "");
+  const token = String((await readBoundedFormData(request, 2048)).get("token") || "");
   return token;
-}
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[character]);
 }
 
 async function getSettings(env) {

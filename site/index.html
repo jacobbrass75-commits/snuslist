@@ -6,26 +6,26 @@
     <meta name="theme-color" content="#0b1714" />
     <meta
       name="description"
-      content="Snus Supply is a 100-person Boulder availability club and attended local-delivery service for verified adults 21+."
+      content="Snus Supply is a private preview for a planned 100-person Boulder availability club for adults 21+; signup and checkout are currently off."
     />
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="en_US" />
     <meta property="og:site_name" content="Snus Supply" />
     <meta property="og:url" content="https://snooze-supply-colorado.jabis2cool.chatgpt.site/" />
-    <meta property="og:title" content="Snus Supply | Rare finds. Boulder-delivered." />
-    <meta property="og:description" content="Join The Snus List, a Boulder club capped at 100 people. Adults 21+ only." />
+    <meta property="og:title" content="Snus Supply | Private Boulder preview" />
+    <meta property="og:description" content="Private preview for a planned 100-person Boulder club. Signup and checkout are currently off. Adults 21+ only." />
     <meta property="og:image" content="https://snooze-supply-colorado.jabis2cool.chatgpt.site/og-v2.jpg" />
     <meta property="og:image:type" content="image/jpeg" />
     <meta property="og:image:width" content="1731" />
     <meta property="og:image:height" content="909" />
     <meta property="og:image:alt" content="Snus Supply editorial poster for 100 Boulder locals, with an illustrated Boulder route and unbranded supply tins." />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Snus Supply | Rare finds. Boulder-delivered." />
-    <meta name="twitter:description" content="Join The Snus List, a Boulder club capped at 100 people. Adults 21+ only." />
+    <meta name="twitter:title" content="Snus Supply | Private Boulder preview" />
+    <meta name="twitter:description" content="Private preview for a planned 100-person Boulder club. Signup and checkout are currently off. Adults 21+ only." />
     <meta name="twitter:image" content="https://snooze-supply-colorado.jabis2cool.chatgpt.site/og-v2.jpg" />
     <meta name="twitter:image:alt" content="Snus Supply editorial poster for 100 Boulder locals, with an illustrated Boulder route and unbranded supply tins." />
     <meta name="robots" content="noindex,nofollow" />
-    <title>Snus Supply | Rare finds. Boulder-delivered.</title>
+    <title>Snus Supply | Private Boulder preview</title>
     <link rel="canonical" href="https://snooze-supply-colorado.jabis2cool.chatgpt.site/" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
@@ -84,7 +84,7 @@
         </div>
         <div class="shop-heading-actions">
           <p id="catalog-status" class="availability-pill" aria-live="polite">Checking the drop...</p>
-          <button class="button button--ink shop-cart-trigger" type="button" data-open-route>View cart <b data-route-badge>0</b></button>
+          <button class="button button--ink shop-cart-trigger" type="button" data-open-route hidden disabled>View cart <b data-route-badge>0</b></button>
         </div>
       </div>
 
@@ -280,7 +280,13 @@
           <li>No purchase required; unsubscribe anytime</li>
         </ul>
         <button class="button button--ink" type="button" data-open-list>Request one of 100 places</button>
-        <p class="membership-availability" id="list-availability" role="status" aria-live="polite">Checking current list availability…</p>
+        <div class="membership-status-panel" id="list-status-panel" tabindex="-1">
+          <p class="membership-availability" id="list-availability" role="status" aria-live="polite">Checking current list availability…</p>
+          <div class="membership-status-actions" id="list-status-actions" hidden>
+            <button class="text-button" type="button" data-retry-list hidden>Retry availability</button>
+            <a class="text-button" href="./legal.html">Read launch status</a>
+          </div>
+        </div>
       </div>
     </section>
 

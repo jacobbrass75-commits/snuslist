@@ -1,5 +1,6 @@
 import { cpSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { collectBuildProvenance, renderBuildProvenanceModule } from "./build-provenance.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const output = resolve(root, "dist");
@@ -15,6 +16,10 @@ mkdirSync(resolve(output, ".openai"), { recursive: true });
 mkdirSync(resolve(output, ".openai", "drizzle"), { recursive: true });
 
 cpSync(resolve(root, "worker"), resolve(output, "server"), { recursive: true });
+writeFileSync(
+  resolve(output, "server", "build-provenance.js"),
+  renderBuildProvenanceModule(collectBuildProvenance(root))
+);
 
 // Sites currently serves matching assets before the Worker. Embed customer HTML in
 // the Worker and remove the matching files so document responses always receive

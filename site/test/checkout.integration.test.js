@@ -216,6 +216,37 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     priority: 100,
     kind: "bogo"
   });
+  native.prepare(`
+    INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+    VALUES ('notification:terminal:commerce:gate-test', 'system:test', 'notification.delivery_terminal',
+      'notification', 'commerce:gate-test', '{"queue":"commerce","outboxRef":"gate-test"}', ?)
+  `).run(Date.now());
+  const incidentBlockedStorefront = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  assert.equal((await incidentBlockedStorefront.json()).commerce.available, false);
+  native.prepare(`
+    INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+    VALUES ('notification:resolution:commerce:gate-test', 'operator:test', 'notification.delivery_resolved',
+      'notification', 'commerce:gate-test', '{"evidenceRef":"test-recovery"}', ?)
+  `).run(Date.now());
+  assert.equal((await (await callApi(worker, env, "/api/v1/storefront", { method: "GET" })).json()).commerce.available, true);
+  native.prepare(`
+    INSERT INTO commerce_outbox (
+      id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version, status,
+      attempts, next_attempt_at, last_error_code, created_at
+    ) VALUES ('legacy-gate-test', 'legacy-gate-subject', 'operator_new_order',
+      'legacy-cipher', 'legacy-iv', 1, 'failed', 12, ?, 'legacy_failure', ?)
+  `).run(Date.now(), Date.now());
+  assert.equal((await (await callApi(worker, env, "/api/v1/storefront", { method: "GET" })).json()).commerce.available, false);
+  native.prepare(`
+    INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+    VALUES
+      ('notification:terminal:commerce:legacy-gate-test', 'system:test', 'notification.delivery_terminal',
+        'notification', 'commerce:legacy-gate-test', '{"queue":"commerce","outboxRef":"legacy-gate-test"}', ?),
+      ('notification:resolution:commerce:legacy-gate-test', 'operator:test', 'notification.delivery_resolved',
+        'notification', 'commerce:legacy-gate-test', '{"evidenceRef":"test-legacy-recovery"}', ?)
+  `).run(Date.now(), Date.now());
+  assert.equal((await (await callApi(worker, env, "/api/v1/storefront", { method: "GET" })).json()).commerce.available, true);
+  native.prepare("DELETE FROM commerce_outbox WHERE id = 'legacy-gate-test'").run();
   const botProtectionMisconfigured = await callApi(worker, { ...env, TURNSTILE_SECRET_KEY: "" }, "/api/v1/storefront", { method: "GET" });
   assert.equal((await botProtectionMisconfigured.json()).commerce.available, false);
   const botProtectionMissingSiteKey = await callApi(worker, { ...env, TURNSTILE_SITE_KEY: "" }, "/api/v1/storefront", { method: "GET" });
@@ -285,6 +316,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(readiness.summary.paymentMode, "test");
   assert.equal(readiness.summary.blockerCount, 0);
   assert.ok(readiness.checks.some((check) => check.id === "inventory" && check.status === "ready"));
+  assert.equal(readiness.releaseBinding.buildGitCommit, null);
+  assert.equal(readiness.releaseBinding.buildDirty, true);
+  assert.equal(readiness.releaseBinding.buildTimestamp, null);
+  assert.equal(readiness.releaseBinding.migrationHead, null);
   assert.equal(readiness.releaseBinding.publicOrigin, env.PUBLIC_ORIGIN);
   assert.equal(readiness.releaseBinding.supportEmail, env.SUPPORT_EMAIL);
   assert.equal(readiness.releaseBinding.sourceRetailLocationId, env.SOURCE_RETAIL_LOCATION_ID);
@@ -893,8 +928,15 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   assert.equal(rotatedBrowserStatus.status, 401);
 
+  const operationsRateBeforeUnauthorized = native.prepare("SELECT COALESCE(SUM(hits), 0) AS count FROM rate_limits").get().count;
   const unauthorizedOperations = await callApi(worker, env, "/api/v1/internal/orders", { method: "GET" });
   assert.equal(unauthorizedOperations.status, 401);
+  const wrongOperations = await callApi(worker, env, "/api/v1/internal/orders", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${"x".repeat(32)}` }
+  });
+  assert.equal(wrongOperations.status, 401);
+  assert.equal(native.prepare("SELECT COALESCE(SUM(hits), 0) AS count FROM rate_limits").get().count, operationsRateBeforeUnauthorized);
   const operatorHeaders = { Authorization: `Bearer ${env.OPS_API_TOKEN}` };
   const operationsList = await callApi(worker, env, "/api/v1/internal/orders", { method: "GET", headers: operatorHeaders });
   assert.equal(operationsList.status, 200);

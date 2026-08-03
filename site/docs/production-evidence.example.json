@@ -6,12 +6,17 @@
   "validUntil": 0,
   "source": {
     "gitCommit": "",
+    "migrationHead": "",
     "artifactSha256": "",
     "policySha256": "",
     "policyEvidenceRef": "",
     "catalogSha256": ""
   },
   "deployment": {
+    "buildGitCommit": "",
+    "buildDirty": false,
+    "buildTimestamp": 0,
+    "migrationHead": "",
     "publicOrigin": "",
     "supportEmail": "",
     "businessName": "",

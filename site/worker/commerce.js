@@ -290,6 +290,121 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   ).first();
   if (!saleable) return { available: false, reason: "catalog_inventory" };
 
+  try {
+    const incidentState = await env.DB.prepare(`
+      SELECT (
+        (SELECT COUNT(*) FROM orders WHERE status = 'paid_exception')
+        + (SELECT COUNT(*) FROM checkout_attempts checkout
+            LEFT JOIN checkout_exception_financials financial ON financial.checkout_id = checkout.id
+            WHERE checkout.status IN ('paid_exception', 'refunded', 'disputed')
+              AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.checkout_id = checkout.id)
+              AND (financial.checkout_id IS NULL OR financial.resolution_state NOT IN ('fully_refunded', 'dispute_lost')))
+        + (SELECT COUNT(*) FROM checkout_attempts
+            WHERE status = 'creating' AND provider_session_id IS NULL
+              AND (provider_session_attempts > 0 OR provider_session_phase IN ('session_dispatching', 'session_ambiguous'))
+              AND updated_at < ?)
+        + (SELECT COUNT(*) FROM payment_events
+            WHERE (status = 'failed' AND (attempts >= 24 OR error_code = 'webhook_attempts_exhausted' OR COALESCE(last_attempt_at, received_at) < ?))
+              OR (status = 'processing' AND COALESCE(last_attempt_at, received_at) < ?)
+              OR (status = 'received' AND received_at < ?))
+        + (SELECT COUNT(*) FROM subscriptions WHERE status = 'active' AND collection_guarded != 1)
+        + (SELECT COUNT(*) FROM subscription_renewal_claims claim
+            WHERE claim.status = 'paid_exception' AND claim.financial_status NOT IN ('refunded', 'resolved')
+              AND NOT EXISTS (SELECT 1 FROM orders
+                WHERE orders.provider_invoice_ref = claim.provider_invoice_ref
+                  OR orders.provider_payment_ref = claim.provider_payment_ref))
+        + (SELECT COUNT(*) FROM subscription_renewal_attempts
+            WHERE status NOT IN ('fulfilled', 'voided', 'paid_exception') AND updated_at < ?)
+        + (SELECT COUNT(*) FROM subscription_renewal_attempts
+            WHERE status IN ('paid', 'materializing') AND updated_at < ?)
+        + (SELECT COUNT(*) FROM delivery_route_reservations reservation
+            JOIN delivery_route_slots slot ON slot.id = reservation.slot_id
+            WHERE reservation.renewal_attempt_id IS NOT NULL AND reservation.status = 'held'
+              AND slot.cutoff_at <= ?)
+        + (SELECT COUNT(*) FROM deliveries delivery
+            JOIN orders ON orders.id = delivery.order_id
+            LEFT JOIN delivery_route_slots slot ON slot.id = delivery.route_slot_id
+            WHERE orders.status IN ('paid_pending_review', 'scheduled', 'out_for_delivery', 'failed_delivery')
+              AND ((delivery.status IN ('pending', 'scheduled') AND (slot.id IS NULL OR slot.ends_at <= ?))
+                OR (delivery.status = 'out_for_delivery' AND slot.ends_at <= ?)
+                OR delivery.status = 'failed'
+                OR (delivery.status IN ('pending', 'scheduled') AND NOT EXISTS (
+                  SELECT 1 FROM delivery_route_reservations reservation
+                  WHERE reservation.delivery_id = delivery.id
+                    AND reservation.order_id = delivery.order_id
+                    AND reservation.slot_id = delivery.route_slot_id
+                    AND reservation.status = 'confirmed'))))
+        + (SELECT COUNT(*) FROM audit_events incident
+            WHERE incident.action = 'notification.delivery_terminal'
+              AND json_extract(incident.metadata_json, '$.queue') = 'commerce'
+              AND NOT EXISTS (SELECT 1 FROM audit_events resolution
+                WHERE resolution.id = 'notification:resolution:' || incident.object_ref
+                  AND resolution.action = 'notification.delivery_resolved'))
+        + (SELECT COUNT(*) FROM commerce_outbox outbox
+            WHERE outbox.status = 'failed'
+              AND NOT EXISTS (SELECT 1 FROM audit_events incident
+                WHERE incident.id = 'notification:terminal:commerce:' || outbox.id
+                  AND incident.action = 'notification.delivery_terminal'))
+        + (SELECT COUNT(*) FROM delivery_route_slots slot
+            WHERE slot.status IN ('open', 'closed', 'in_progress')
+              AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
+                WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) > slot.stop_capacity)
+        + (SELECT COUNT(*) FROM delivery_route_slots left_slot
+            JOIN delivery_route_slots right_slot ON right_slot.id > left_slot.id
+              AND right_slot.assigned_employee_ref = left_slot.assigned_employee_ref
+              AND right_slot.status IN ('open', 'closed', 'in_progress')
+              AND left_slot.status IN ('open', 'closed', 'in_progress')
+              AND left_slot.starts_at < right_slot.ends_at AND left_slot.ends_at > right_slot.starts_at)
+        + (SELECT COUNT(*) FROM delivery_route_slots slot
+            JOIN delivery_zones zone ON zone.id = slot.zone_id
+            JOIN retail_locations booked_location ON booked_location.id = zone.retail_location_id
+            WHERE slot.status IN ('open', 'closed', 'in_progress')
+              AND EXISTS (SELECT 1 FROM delivery_route_reservations reservation
+                WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed'))
+              AND (slot.assigned_employee_ref NOT IN (${employeeRefs.map(() => "?").join(",")})
+                OR NOT EXISTS (
+                  SELECT 1 FROM delivery_employee_eligibility_reviews employee
+                  JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+                  JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
+                  WHERE employee.id = slot.employee_eligibility_id
+                    AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+                    AND employee.age_21_verified_at <= slot.starts_at
+                    AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+                    AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+                      WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+                    AND license.retail_location_id = booked_location.id AND license.authority_kind = 'retail_license'
+                    AND license.authority_ref = booked_location.license_ref
+                    AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+                    AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+                      WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+                    AND permit.retail_location_id = booked_location.id AND permit.authority_kind = 'delivery_permit'
+                    AND permit.authority_ref = booked_location.delivery_permit_ref
+                    AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+                    AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+                      WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at))))
+        + (SELECT COUNT(*) FROM delivery_route_reservations reservation
+            WHERE reservation.status = 'held' AND reservation.hold_expires_at <= ?)
+      ) AS commerce_blocking_incidents
+    `).bind(
+      now - 5 * 60 * 1000,
+      now - 15 * 60 * 1000,
+      now - 5 * 60 * 1000,
+      now - 5 * 60 * 1000,
+      now - 5 * 60 * 1000,
+      now - 5 * 60 * 1000,
+      now,
+      now,
+      now - 60 * 60 * 1000,
+      ...employeeRefs,
+      now
+    ).first();
+    if (Number(incidentState?.commerce_blocking_incidents || 0) > 0) {
+      return { available: false, reason: "operational_incident" };
+    }
+  } catch {
+    return { available: false, reason: "incident_state" };
+  }
+
   return {
     available: true,
     reason: "ready",

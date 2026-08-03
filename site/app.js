@@ -164,6 +164,10 @@ document.querySelector("[data-dismiss-customer-status]")?.addEventListener("clic
 async function loadStorefront() {
   if (state.storefrontLoading) return;
   state.storefrontLoading = true;
+  if (state.waitlistStatus === "error") {
+    state.waitlistStatus = "loading";
+    renderSiteStatus();
+  }
   try {
     const payload = await apiFetch("/storefront", { method: "GET" });
     showFooterSupportContact(payload.support?.email);
@@ -262,7 +266,9 @@ function renderSiteStatus() {
     if (!(button instanceof HTMLElement)) return;
     if (button instanceof HTMLButtonElement) button.disabled = false;
     const unavailable = state.waitlistStatus !== "open";
-    button.setAttribute("aria-disabled", String(unavailable));
+    button.removeAttribute("aria-disabled");
+    if (unavailable) button.setAttribute("aria-describedby", "list-availability");
+    else button.removeAttribute("aria-describedby");
     if (state.waitlistStatus === "loading") {
       button.textContent = "Checking list...";
       button.title = "Checking Snus List availability.";
@@ -293,6 +299,16 @@ function renderSiteStatus() {
           : state.waitlistStatus === "error"
             ? "List availability could not be loaded. No information was submitted."
             : "Checking availability for the 100-person list...";
+  }
+  const statusPanel = document.getElementById("list-status-panel");
+  const statusActions = document.getElementById("list-status-actions");
+  const retryList = document.querySelector("[data-retry-list]");
+  const listUnavailable = state.waitlistStatus !== "open" && state.waitlistStatus !== "loading";
+  statusPanel?.classList.toggle("is-unavailable", listUnavailable);
+  if (statusActions) statusActions.hidden = !listUnavailable;
+  if (retryList instanceof HTMLButtonElement) {
+    retryList.hidden = state.waitlistStatus !== "error";
+    retryList.disabled = state.storefrontLoading;
   }
 }
 
@@ -364,28 +380,53 @@ function setupDialogs() {
   document.addEventListener("click", (event) => {
     const listTrigger = event.target.closest("[data-open-list]");
     const cartTrigger = event.target.closest("[data-open-route]");
+    const retryListTrigger = event.target.closest("[data-retry-list]");
     const closeTrigger = event.target.closest("[data-close-dialog]");
 
+    if (retryListTrigger) {
+      retryListTrigger.disabled = true;
+      retryListTrigger.textContent = "Retrying...";
+      const retryRequest = loadStorefront();
+      document.getElementById("list-status-panel")?.focus({ preventScroll: true });
+      retryRequest.then(
+        () => { retryListTrigger.textContent = "Retry availability"; },
+        () => { retryListTrigger.textContent = "Retry availability"; }
+      );
+      return;
+    }
     if (listTrigger) {
       event.preventDefault();
       if (!state.waitlistOpen) {
         const message = state.waitlistStatus === "loading"
           ? "Still checking Snus List availability. Try again in a moment."
           : state.waitlistStatus === "error"
-            ? "Snus List availability could not be checked. No information was submitted."
+            ? "Snus List availability could not be checked. No information was submitted. Retry the availability check below."
             : state.waitlistStatus === "full"
               ? "The Snus List is full at 100 people. No information was submitted."
               : "The Snus List is not accepting signups in this private preview. No information was submitted.";
-        showToast(message);
+        showListStatusPanel(message);
         return;
       }
       openDialog(listModal);
     }
     if (cartTrigger) {
       event.preventDefault();
+      if (cartTrigger instanceof HTMLButtonElement && cartTrigger.disabled) return;
       openDialog(cartDrawer);
     }
     if (closeTrigger) closeTrigger.closest("dialog")?.close();
+  });
+}
+
+function showListStatusPanel(message) {
+  const panel = document.getElementById("list-status-panel");
+  const availability = document.getElementById("list-availability");
+  if (!panel || !availability) return;
+  availability.textContent = message;
+  panel.focus({ preventScroll: true });
+  panel.scrollIntoView({
+    block: "center",
+    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
   });
 }
 
@@ -492,13 +533,21 @@ function setupDeliveryCheck() {
       return;
     }
     const button = form.querySelector("button");
+    const postalInput = form.elements.postalCode;
+    const submittedPostalCode = String(postalInput.value || "").trim();
     button.disabled = true;
+    postalInput.readOnly = true;
+    form.setAttribute("aria-busy", "true");
     result.textContent = "Checking service area...";
     try {
       const payload = await apiFetch("/delivery/eligibility", {
         method: "POST",
-        body: JSON.stringify({ postalCode: new FormData(form).get("postalCode") })
+        body: JSON.stringify({ postalCode: submittedPostalCode })
       });
+      if (String(postalInput.value || "").trim() !== submittedPostalCode) {
+        result.textContent = "The ZIP changed while checking. Check the current ZIP again.";
+        return;
+      }
       result.textContent = payload.eligible
         ? `Delivery is currently available in ${payload.postalCode}. ${payload.deliveryDay ? `Typical route: ${payload.deliveryDay}.` : ""} ${payload.orderCutoff ? `Order cutoff: ${payload.orderCutoff}.` : ""} ${Number.isFinite(Number(payload.deliveryFeeAmount)) ? `Estimated route fee ${formatMoney(payload.deliveryFeeAmount, payload.currency)} if your full address verifies.` : ""}`
         : payload.previewClosed || !state.waitlistOpen
@@ -511,9 +560,13 @@ function setupDeliveryCheck() {
       const checkoutPostal = document.querySelector('#checkout-details-form input[name="postalCode"]');
       if (checkoutPostal && !checkoutPostal.value) checkoutPostal.value = postalCode;
     } catch (error) {
-      result.textContent = "Service-area checking is temporarily unavailable.";
+      result.textContent = String(postalInput.value || "").trim() === submittedPostalCode
+        ? "Service-area checking is temporarily unavailable."
+        : "The ZIP changed while checking. Check the current ZIP again.";
     } finally {
       button.disabled = false;
+      postalInput.readOnly = false;
+      form.removeAttribute("aria-busy");
     }
   });
 }
@@ -907,12 +960,14 @@ function renderCart() {
     ? `Confirm the verified delivery address: ${[normalizedAddress.line1, normalizedAddress.line2, normalizedAddress.city, normalizedAddress.state, normalizedAddress.postalCode].filter(Boolean).join(", ")}.`
     : "";
   renderCheckoutProgress();
-  document.querySelectorAll("[data-route-badge]").forEach((badge) => {
-    badge.textContent = count;
-    badge.closest("button")?.setAttribute("aria-label", `Cart, ${count} ${count === 1 ? "item" : "items"}`);
+  document.querySelectorAll("[data-open-route]").forEach((trigger) => {
+    if (!(trigger instanceof HTMLElement)) return;
+    trigger.hidden = count === 0;
+    if (trigger instanceof HTMLButtonElement) trigger.disabled = count === 0;
+    trigger.setAttribute("aria-label", `Cart, ${count} ${count === 1 ? "item" : "items"}`);
+    const badge = trigger.querySelector("[data-route-badge]");
+    if (badge) badge.textContent = count;
   });
-  const persistentCart = document.getElementById("persistent-cart");
-  if (persistentCart) persistentCart.hidden = count === 0;
   syncCatalogControls();
 }
 
@@ -988,8 +1043,12 @@ async function handleCheckout() {
     if (!state.checkout.deliveryVerified) {
       const form = document.getElementById("checkout-details-form");
       if (!form.checkValidity()) {
+        state.checkout.busy = false;
+        renderCart();
+        note.textContent = "Enter the verified recipient and physical Colorado delivery address.";
         form.reportValidity();
-        throw userError("Enter the verified recipient and physical Colorado delivery address.");
+        form.querySelector(":invalid")?.focus({ preventScroll: false });
+        return;
       }
       const deliveryPayload = checkoutDeliveryPayload(form);
       const deliveryFingerprint = JSON.stringify(deliveryPayload);

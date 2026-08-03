@@ -1,4 +1,5 @@
 import { getCommerceState, getSubscriptionState, retryAmbiguousPaymentSession, retryStoredStripeEvent } from "./commerce.js";
+import { BUILD_PROVENANCE } from "./build-provenance.js";
 import { REQUIRED_COMMERCE_CONTROLS, configuredPolicyEvidenceRef, decryptText, encryptText, hasConfiguredBusinessContact, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, randomToken, readJson, sha256 } from "./lib.js";
 import { processCommerceOutbox } from "./notifications.js";
 import {
@@ -848,6 +849,10 @@ export async function getOperationsReadiness(request, env) {
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
     releaseBinding: {
+      buildGitCommit: BUILD_PROVENANCE.gitCommit,
+      buildDirty: BUILD_PROVENANCE.gitDirty,
+      buildTimestamp: BUILD_PROVENANCE.builtAt,
+      migrationHead: BUILD_PROVENANCE.migrationHead,
       publicOrigin: String(env.PUBLIC_ORIGIN || "").trim(),
       supportEmail: String(env.SUPPORT_EMAIL || "").trim(),
       businessName: String(env.BUSINESS_NAME || "").trim(),

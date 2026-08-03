@@ -1,7 +1,8 @@
 const config = window.SNUS_CONFIG || { apiBase: "/api/v1" };
 
 const INACTIVITY_LIMIT_MS = 15 * 60 * 1000;
-const state = { token: "", orders: [], routeSlots: [], routeZones: [], inventorySkus: [], inventoryLots: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
+const state = { token: "", authEpoch: 0, orders: [], routeSlots: [], routeZones: [], inventorySkus: [], inventoryLots: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
+const pendingOpsRequests = new Set();
 const auth = document.getElementById("ops-auth");
 const dashboard = document.getElementById("ops-dashboard");
 const authForm = document.getElementById("ops-auth-form");
@@ -36,14 +37,14 @@ authForm.addEventListener("submit", async (event) => {
     authError.textContent = "Enter the complete operations credential.";
     return;
   }
-  state.token = token;
+  const authEpoch = beginOpsSession(token);
   authError.textContent = "";
   try {
     await loadOrders();
     await loadReadiness({ soft: true });
     await loadRouteSlots();
     await loadInventoryLots();
-    if (!state.token) throw Object.assign(new Error("operator_unauthorized"), { userMessage: "The operations credential was not accepted." });
+    if (!state.token || state.authEpoch !== authEpoch) throw Object.assign(new Error("operator_unauthorized"), { userMessage: "The operations credential was not accepted." });
     authForm.reset();
     auth.hidden = true;
     dashboard.hidden = false;
@@ -51,8 +52,10 @@ authForm.addEventListener("submit", async (event) => {
     setConnection(true);
     resetInactivityTimer();
   } catch (error) {
-    state.token = "";
-    authError.textContent = error.userMessage || "The route desk could not be unlocked.";
+    if (state.authEpoch === authEpoch) {
+      invalidateOpsSession();
+      authError.textContent = error.userMessage || "The route desk could not be unlocked.";
+    }
   }
 });
 
@@ -75,6 +78,13 @@ inventoryReceiveForm.addEventListener("input", syncInventoryReceiptVariance);
 inventoryForm.addEventListener("submit", handleInventoryAdjustment);
 document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
 document.addEventListener("keydown", resetInactivityTimer);
+window.addEventListener("pagehide", () => {
+  if (state.token) lockDesk();
+  else scrubSensitiveDesk();
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) lockDesk("Desk locked after navigation.");
+});
 orderList.addEventListener("click", (event) => {
   const trigger = event.target.closest("[data-order-id]");
   if (trigger) loadOrder(trigger.dataset.orderId);
@@ -95,6 +105,7 @@ async function refreshDesk() {
     await loadInventoryLots();
     await loadOrders();
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) lockDesk("Credential expired or invalid.");
   }
 }
@@ -159,6 +170,7 @@ async function handleRouteSlotCreate(event) {
     await loadRouteSlots();
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     routeSlotStatus.textContent = error.userMessage || "The route slot could not be opened.";
   } finally {
@@ -200,6 +212,7 @@ async function handleRouteSlotTransition(event) {
     await loadRouteSlots();
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     routeTransitionStatus.className = "is-error";
     routeTransitionStatus.textContent = error.userMessage || "The route transition could not be recorded. The same transition key is preserved for a safe retry.";
@@ -299,6 +312,7 @@ async function handleInventoryReceipt(event) {
     await loadInventoryLots();
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     inventoryReceiveStatus.className = "is-error";
     inventoryReceiveStatus.textContent = error.userMessage || "The inventory receipt could not be recorded. The same receipt key and timestamps are preserved for a safe retry.";
@@ -363,6 +377,7 @@ async function handleInventoryAdjustment(event) {
     await loadInventoryLots();
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     inventoryStatus.className = "is-error";
     inventoryStatus.textContent = error.userMessage || "The inventory adjustment could not be recorded.";
@@ -399,6 +414,7 @@ async function loadReadiness({ soft = false } = {}) {
     state.readiness = await opsFetch("/internal/readiness");
     renderReadiness();
   } catch (error) {
+    if (isStaleOpsSession(error)) throw error;
     if (!soft || error.status === 401) throw error;
     state.readiness = null;
     renderReadiness();
@@ -418,6 +434,7 @@ async function loadOrders({ append = false } = {}) {
     document.getElementById("ops-updated").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
     if (state.selectedOrderId && state.orders.some((order) => order.id === state.selectedOrderId)) await loadOrder(state.selectedOrderId);
   } catch (error) {
+    if (isStaleOpsSession(error)) throw error;
     if (error.status === 401) {
       lockDesk("Credential expired or invalid.");
       throw error;
@@ -537,6 +554,7 @@ async function pauseCommerce(event) {
       : "New checkout is paused. Existing paid orders and fulfillment remain available.";
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     commercePauseStatus.textContent = error.userMessage || "Checkout could not be paused. Use the deployment emergency switch now.";
   } finally {
@@ -564,6 +582,7 @@ async function runProviderProbe() {
     state.busy = false;
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     providerProbeStatus.className = "ops-inline-status is-error";
     providerProbeStatus.textContent = error.userMessage || "The Stripe webhook probe could not be completed.";
   } finally {
@@ -585,6 +604,7 @@ async function retryPaymentEvent(event) {
       : `${result.eventId} was replayed and remains under recovery; do not fulfill manually.`;
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     notificationStatus.className = "ops-inline-status is-error";
     notificationStatus.textContent = error.userMessage || "The verified payment event could not be replayed.";
@@ -605,6 +625,7 @@ async function retryNotification(event) {
     notificationStatus.textContent = "Notification queued for another delivery attempt.";
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     notificationStatus.className = "ops-inline-status is-error";
     notificationStatus.textContent = error.userMessage || "The notification could not be queued for retry.";
@@ -638,6 +659,7 @@ async function resolveNotification(event) {
       : "The incident is closed with non-secret immutable evidence.";
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     notificationStatus.className = "ops-inline-status is-error";
     notificationStatus.textContent = error.userMessage || "The incident could not be resolved.";
@@ -658,6 +680,7 @@ async function retryCheckoutRecovery(event) {
     notificationStatus.textContent = `${result.reference} was reconciled to Stripe session ${result.providerSessionRef}. The customer can reopen the original checkout while it remains valid.`;
     await loadReadiness({ soft: true });
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     notificationStatus.className = "ops-inline-status is-error";
     notificationStatus.textContent = error.userMessage || "The saved checkout request could not be reconciled. Inventory remains reserved.";
@@ -716,6 +739,7 @@ async function submitCampaign(dryRun) {
       await loadReadiness({ soft: true });
     }
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     campaignStatus.className = "is-error";
     campaignStatus.textContent = error.userMessage || "The drop could not be queued.";
@@ -738,6 +762,7 @@ async function loadOrder(orderId) {
     const order = await opsFetch(`/internal/orders/${encodeURIComponent(orderId)}`);
     renderDetail(order);
   } catch (error) {
+    if (isStaleOpsSession(error)) return;
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     detailPanel.innerHTML = `<p class="ops-empty">${escapeHtml(error.userMessage || "The order could not be loaded.")}</p>`;
   }
@@ -853,6 +878,7 @@ async function handleInventoryDisposition(event) {
     await loadOrdersAfterMutation(orderId);
     await loadReadiness({ soft: true });
   } catch (requestError) {
+    if (isStaleOpsSession(requestError)) return;
     if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
     error.textContent = requestError.userMessage || "The custody event was not recorded.";
   } finally {
@@ -944,6 +970,7 @@ async function handleRouteReassignment(event) {
     await loadRouteSlots();
     await loadReadiness({ soft: true });
   } catch (requestError) {
+    if (isStaleOpsSession(requestError)) return;
     if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
     error.textContent = requestError.userMessage || "The paid route reservation was not moved.";
   } finally {
@@ -1032,6 +1059,7 @@ async function handleTransition(event) {
     await opsFetch(`/internal/deliveries/${encodeURIComponent(form.dataset.deliveryId)}/transitions`, { method: "POST", body: JSON.stringify(payload) });
     await loadOrdersAfterMutation(state.selectedOrderId);
   } catch (requestError) {
+    if (isStaleOpsSession(requestError)) return;
     if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
     error.textContent = requestError.userMessage || "The delivery record was not updated.";
   } finally {
@@ -1058,6 +1086,7 @@ async function handleStatusAccess(event) {
       ? "A replacement link is queued. The current email link remains usable until delivery is accepted."
       : `${Number(result.revoked || 0)} active link${Number(result.revoked || 0) === 1 ? "" : "s"} revoked.`;
   } catch (requestError) {
+    if (isStaleOpsSession(requestError)) return;
     if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
     message.textContent = requestError.userMessage || "Status access could not be changed.";
   } finally {
@@ -1087,6 +1116,7 @@ async function handleSubscriptionAccess(event) {
       : `Management access revoked${Number(result.cancelledPending || 0) ? " and the pending replacement was cancelled" : ""}.`;
     await loadOrder(state.selectedOrderId);
   } catch (requestError) {
+    if (isStaleOpsSession(requestError)) return;
     if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
     message.textContent = requestError.userMessage || "Subscription management access could not be changed.";
   } finally {
@@ -1101,21 +1131,59 @@ async function loadOrdersAfterMutation(orderId) {
 }
 
 async function opsFetch(path, options = {}) {
-  const response = await fetch(`${config.apiBase}${path}`, {
-    credentials: "same-origin",
-    cache: "no-store",
-    ...options,
-    headers: { Accept: "application/json", Authorization: `Bearer ${state.token}`, ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) }
-  });
-  let payload = {};
-  try { payload = await response.json(); } catch { /* Use generic error. */ }
-  if (!response.ok) {
-    const error = new Error(payload.error || `Request failed (${response.status})`);
-    error.status = response.status;
-    error.userMessage = payload.message;
+  const authEpoch = state.authEpoch;
+  const token = state.token;
+  const controller = new AbortController();
+  pendingOpsRequests.add(controller);
+  try {
+    const response = await fetch(`${config.apiBase}${path}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+      ...options,
+      signal: controller.signal,
+      headers: { Accept: "application/json", Authorization: `Bearer ${token}`, ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) }
+    });
+    let payload = {};
+    try { payload = await response.json(); } catch { /* Use generic error. */ }
+    if (authEpoch !== state.authEpoch || token !== state.token) throw staleOpsSessionError();
+    if (!response.ok) {
+      const error = new Error(payload.error || `Request failed (${response.status})`);
+      error.status = response.status;
+      error.userMessage = payload.message;
+      throw error;
+    }
+    return payload;
+  } catch (error) {
+    if (authEpoch !== state.authEpoch || token !== state.token || error?.name === "AbortError") throw staleOpsSessionError();
     throw error;
+  } finally {
+    pendingOpsRequests.delete(controller);
   }
-  return payload;
+}
+
+function beginOpsSession(token) {
+  invalidateOpsSession();
+  state.token = token;
+  return state.authEpoch;
+}
+
+function invalidateOpsSession() {
+  state.authEpoch += 1;
+  state.token = "";
+  for (const controller of pendingOpsRequests) controller.abort();
+  pendingOpsRequests.clear();
+}
+
+function staleOpsSessionError() {
+  const error = new Error("operator_session_changed");
+  error.status = 401;
+  error.code = "operator_session_changed";
+  error.userMessage = "The route desk is locked.";
+  return error;
+}
+
+function isStaleOpsSession(error) {
+  return error?.code === "operator_session_changed";
 }
 
 function statusQuery(filter, cursor = null) {
@@ -1159,7 +1227,7 @@ function setConnection(connected) {
 function lockDesk(message = "") {
   clearTimeout(state.inactivityTimer);
   state.inactivityTimer = null;
-  state.token = "";
+  invalidateOpsSession();
   state.orders = [];
   state.routeSlots = [];
   state.routeZones = [];
@@ -1168,6 +1236,7 @@ function lockDesk(message = "") {
   state.readiness = null;
   state.nextCursor = null;
   state.selectedOrderId = null;
+  scrubSensitiveDesk();
   campaignStatus.className = "";
   campaignStatus.textContent = "";
   dashboard.hidden = true;
@@ -1176,6 +1245,14 @@ function lockDesk(message = "") {
   authError.textContent = message;
   setConnection(false);
   authForm.querySelector("input").focus();
+}
+
+function scrubSensitiveDesk() {
+  orderList.replaceChildren();
+  detailPanel.replaceChildren();
+  document.getElementById("ops-updated").textContent = "";
+  document.getElementById("ops-load-more").hidden = true;
+  authForm.reset();
 }
 
 function resetInactivityTimer() {

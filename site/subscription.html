@@ -11,7 +11,7 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body class="legal-page subscription-page">
-    <a class="skip-link" href="#subscription-content">Skip to renewal details</a>
+    <a class="skip-link" href="#subscription-state">Skip to renewal status</a>
 
     <main class="subscription-shell" id="subscription-main" aria-busy="true">
       <header class="subscription-masthead">
@@ -22,10 +22,11 @@
         <p>Review the plan and latest order here. Billing changes, payment methods, and cancellation open in the processor-hosted portal.</p>
       </header>
 
-      <section class="subscription-loading" id="subscription-loading" role="status">
-        <span class="subscription-loading__dot" aria-hidden="true"></span>
-        <p>Loading the server-confirmed renewal status&hellip;</p>
-      </section>
+      <section class="subscription-state" id="subscription-state" tabindex="-1" aria-label="Renewal status">
+        <section class="subscription-loading" id="subscription-loading" role="status">
+          <span class="subscription-loading__dot" aria-hidden="true"></span>
+          <p>Loading the server-confirmed renewal status&hellip;</p>
+        </section>
 
       <section class="subscription-error" id="subscription-error" role="alert" hidden>
         <p class="kicker">Link unavailable</p>
@@ -90,6 +91,7 @@
           <button class="button button--ink" id="subscription-portal" type="button">Open secure billing portal</button>
           <p class="form-status" id="subscription-action-status" role="status"></p>
         </aside>
+      </section>
       </section>
     </main>
 

@@ -16,6 +16,38 @@ POLICY_RELEASE.evidenceRef = `policy-sha256:${POLICY_RELEASE.sha256}`;
 POLICY_RELEASE.documents.find((document) => document.kind === "privacy").version = "privacy-2026-08-02";
 POLICY_RELEASE.documents.find((document) => document.kind === "terms").version = "terms-2026-08-02";
 
+test("legacy query actions retire to the fragment page and dynamic waitlist responses include HSTS", async () => {
+  const env = { DB: {}, PUBLIC_ORIGIN: ORIGIN };
+  const token = "a".repeat(40);
+  const retired = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/confirm?token=${token}`), env, testContext([]));
+  assert.equal(retired.status, 303);
+  assert.equal(retired.headers.get("Location"), `${ORIGIN}/waitlist-action.html`);
+  assert.equal(retired.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains");
+  assert.equal(retired.headers.get("Referrer-Policy"), "no-referrer");
+
+  const redirect = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/confirm?token=invalid`), env, testContext([]));
+  assert.equal(redirect.status, 303);
+  assert.equal(redirect.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains");
+  assert.equal(redirect.headers.get("Location"), `${ORIGIN}/waitlist-action.html`);
+
+  const oversized = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/confirm`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Content-Length": "1",
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin"
+    },
+    body: `token=${"x".repeat(4096)}`
+  }), env, testContext([]));
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains");
+
+  const insecureRetired = await worker.fetch(new Request(`http://shop.example.com/api/v1/waitlist/confirm?token=${token}`), env, testContext([]));
+  assert.equal(insecureRetired.status, 303);
+  assert.equal(insecureRetired.headers.get("Strict-Transport-Security"), null);
+});
+
 test("closed preview returns a stable route result without a rate-limit secret", async (context) => {
   const { db, native } = createMigratedD1();
   context.after(() => native.close());
@@ -122,7 +154,7 @@ test("pending duplicate joins preserve the live challenge across sequential and 
   const raceEmails = emails.filter((email) => email.email === "race@example.com");
   assert.equal(raceEmails.length, 1);
   const raceMember = native.prepare("SELECT id, confirmation_token_hash, confirmation_expires_at FROM waitlist_members WHERE id != ?").get(member.id);
-  const raceToken = new URL(raceEmails[0].confirmationUrl).searchParams.get("token");
+  const raceToken = new URLSearchParams(new URL(raceEmails[0].confirmationUrl).hash.slice(1)).get("confirm");
   assert.equal(raceMember.confirmation_token_hash, await sha256(raceToken));
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'").get(raceMember.id).count, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ? AND kind = 'joined'").get(raceMember.id).count, 1);
@@ -228,10 +260,8 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(emails[0].businessPostalAddress, "123 Test Street, Denver, CO 80202");
   assert.equal(emails[0].supportEmail, "support@snussupply.co");
   assert.equal(emails[0].nicotineWarning, "WARNING: This product contains nicotine. Nicotine is an addictive chemical.");
-  assert.match(emails[0].confirmationUrl, /^https:\/\/shop\.example\.com\/api\/v1\/waitlist\/confirm\?token=/);
-
-  const confirmationPrompt = await worker.fetch(new Request(emails[0].confirmationUrl), env, testContext(pendingTasks));
-  assert.equal(confirmationPrompt.status, 200);
+  assert.match(emails[0].confirmationUrl, /^https:\/\/shop\.example\.com\/waitlist-action\.html#confirm=/);
+  assert.equal(new URL(emails[0].confirmationUrl).search, "");
   assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "pending");
   const confirmation = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext(pendingTasks));
   assert.equal(confirmation.status, 303);
@@ -395,7 +425,8 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.match(issuedInvite.invite_code_hmac, /^[a-f0-9]{64}$/);
   assert.equal(issuedInvite.invite_campaign_id, "drop-2026-08-03-01");
   assert.ok(Number(issuedInvite.invite_expires_at) > Number(issuedInvite.invite_issued_at));
-  assert.match(emails[1].unsubscribeUrl, /^https:\/\/shop\.example\.com\/api\/v1\/waitlist\/unsubscribe\?token=/);
+  assert.match(emails[1].unsubscribeUrl, /^https:\/\/shop\.example\.com\/waitlist-action\.html#unsubscribe=/);
+  assert.equal(new URL(emails[1].unsubscribeUrl).search, "");
 
   const duplicate = await worker.fetch(campaignRequest(), env, testContext(pendingTasks));
   assert.equal(duplicate.status, 200);
@@ -421,8 +452,6 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
       status, attempts, next_attempt_at, created_at
     ) VALUES (?, ?, 'drop_invite', 'drop-unsubscribe-race', ?, ?, 2, 'pending', 0, ?, ?)
   `).run(queuedBeforeUnsubscribe, memberId, queuedPayload.cipher, queuedPayload.iv, Date.now(), Date.now());
-  const unsubscribePrompt = await worker.fetch(new Request(emails[1].unsubscribeUrl), env, testContext(pendingTasks));
-  assert.equal(unsubscribePrompt.status, 200);
   assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
   const unsubscribe = await worker.fetch(waitlistActionRequest(emails[1].unsubscribeUrl), env, testContext(pendingTasks));
   assert.equal(unsubscribe.status, 303);
@@ -629,6 +658,9 @@ test("maintenance decrypts a pending waitlist outbox item with its previous PII 
   });
   assert.equal(emails.length, 1);
   assert.equal(emails[0].email, "grace@example.com");
+  assert.equal(emails[0].confirmationUrl, `${ORIGIN}/waitlist-action.html#confirm=previous-key-confirmation-token`);
+  assert.equal(emails[0].unsubscribeUrl, `${ORIGIN}/waitlist-action.html#unsubscribe=previous-key-unsubscribe-token`);
+  assert.doesNotMatch(JSON.stringify(emails[0]), /[?&]token=/);
 });
 
 test("waitlist lookup-key rotation recognizes the pending member without rotating its challenge", async (context) => {
@@ -960,14 +992,17 @@ function waitlistSignupRequest(overrides = {}) {
 
 function waitlistActionRequest(url) {
   const parsed = new URL(url);
-  return new Request(`${parsed.origin}${parsed.pathname}`, {
+  const fragment = new URLSearchParams(parsed.hash.slice(1));
+  const action = fragment.has("confirm") ? "confirm" : fragment.has("unsubscribe") ? "unsubscribe" : parsed.pathname.split("/").pop();
+  const token = fragment.get(action) || parsed.searchParams.get("token") || "";
+  return new Request(`${parsed.origin}/api/v1/waitlist/${action}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Origin: ORIGIN,
       "Sec-Fetch-Site": "same-origin"
     },
-    body: new URLSearchParams({ token: parsed.searchParams.get("token") || "" })
+    body: new URLSearchParams({ token })
   });
 }
 

@@ -57,7 +57,9 @@ export async function processWaitlistOutbox(env, outboxId) {
       await env.DB.prepare("DELETE FROM waitlist_outbox WHERE id = ? AND status = 'sending'").bind(row.id).run();
       return;
     }
-    let message = payload;
+    let message = row.kind === "confirmation"
+      ? normalizeWaitlistConfirmationMessage(payload, env.PUBLIC_ORIGIN)
+      : payload;
     if (row.kind === "drop_invite") {
       const inviteIssuedAt = Number(row.created_at);
       const inviteExpiresAt = inviteIssuedAt + MEMBER_INVITE_TTL_MS;
@@ -97,7 +99,7 @@ export async function processWaitlistOutbox(env, outboxId) {
         firstName,
         launchUrl: launchUrl.toString(),
         memberInviteExpiresAt: inviteExpiresAt,
-        unsubscribeUrl: `${publicOrigin}/api/v1/waitlist/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`
+        unsubscribeUrl: `${publicOrigin}/waitlist-action.html#unsubscribe=${encodeURIComponent(unsubscribeToken)}`
       };
     }
     const template = row.kind === "drop_invite" ? "snus-drop-invite" : "snus-waitlist-confirmation";
@@ -152,6 +154,35 @@ export async function processWaitlistOutbox(env, outboxId) {
     }
     console.error("waitlist_email_failed", errorCode);
   }
+}
+
+function normalizeWaitlistConfirmationMessage(payload, configuredOrigin) {
+  const publicOrigin = new URL(configuredOrigin).origin;
+  return {
+    ...payload,
+    confirmationUrl: normalizeWaitlistActionUrl(payload.confirmationUrl, "confirm", publicOrigin),
+    unsubscribeUrl: payload.unsubscribeUrl
+      ? normalizeWaitlistActionUrl(payload.unsubscribeUrl, "unsubscribe", publicOrigin)
+      : null
+  };
+}
+
+function normalizeWaitlistActionUrl(value, action, publicOrigin) {
+  let candidate;
+  try {
+    candidate = new URL(String(value || ""));
+  } catch {
+    throw codedError("waitlist_action_url_invalid");
+  }
+  if (candidate.origin !== publicOrigin) throw codedError("waitlist_action_origin_invalid");
+  const legacyPath = `/api/v1/waitlist/${action}`;
+  const isActionPage = candidate.pathname === "/waitlist-action.html";
+  const isLegacyAction = candidate.pathname === legacyPath;
+  if (!isActionPage && !isLegacyAction) throw codedError("waitlist_action_path_invalid");
+  const fragment = new URLSearchParams(candidate.hash.replace(/^#/, ""));
+  const token = isActionPage ? fragment.get(action) : candidate.searchParams.get("token");
+  if (!token || token.length > 2048) throw codedError("waitlist_action_token_invalid");
+  return `${publicOrigin}/waitlist-action.html#${action}=${encodeURIComponent(token)}`;
 }
 
 async function campaignDeliveryAllowed(env, now) {

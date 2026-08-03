@@ -6,12 +6,16 @@ import {
   hmac,
   hmacText,
   piiKeyForVersion,
+  readBoundedFormData,
+  readJson,
+  readRawBody,
   securityHeaders,
   validateCart,
   validateDeliveryDetails,
   validatePostalCode,
   validateWaitlist,
   verifyTimedSignature,
+  withSecurityHeaders,
   withStaticAssetHeaders
 } from "../worker/lib.js";
 
@@ -142,6 +146,58 @@ test("security headers deny framing and browser capabilities", () => {
   assert.match(headers["Permissions-Policy"], /payment=\(\)/);
 });
 
+test("dynamic security headers send HSTS only for an HTTPS request", () => {
+  const httpsResponse = withSecurityHeaders(new Response("ok"), new URL("https://shop.example.com/api/v1/health"));
+  assert.equal(httpsResponse.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains");
+
+  const httpResponse = withSecurityHeaders(new Response("ok"), new URL("http://shop.example.com/api/v1/health"));
+  assert.equal(httpResponse.headers.get("Strict-Transport-Security"), null);
+
+  const capabilityResponse = withSecurityHeaders(new Response("ok", {
+    headers: { "Referrer-Policy": "no-referrer" }
+  }), new URL("https://shop.example.com/waitlist-action"));
+  assert.equal(capabilityResponse.headers.get("Referrer-Policy"), "no-referrer");
+});
+
+test("JSON body limits cancel a chunked upload with no declared length", async () => {
+  const { request, state } = chunkedRequest(Array.from({ length: 40 }, () => "x".repeat(1024)), {
+    contentType: "application/json"
+  });
+
+  await assert.rejects(() => readJson(request), (error) => error?.status === 413 && error?.code === "request_too_large");
+  assert.equal(state.cancelled, true);
+  assert.ok(state.delivered < 40, `expected early cancellation, received ${state.delivered} chunks`);
+});
+
+test("raw body limits ignore a lying Content-Length and stop streaming", async () => {
+  const { request, state } = chunkedRequest(Array.from({ length: 20 }, () => "1234"), {
+    contentType: "text/plain",
+    contentLength: 1
+  });
+
+  await assert.rejects(() => readRawBody(request, 8), (error) => error?.status === 413 && error?.code === "request_too_large");
+  assert.equal(state.cancelled, true);
+  assert.ok(state.delivered < 20, `expected early cancellation, received ${state.delivered} chunks`);
+});
+
+test("bounded form parsing rejects an oversized chunked form and parses a small one", async () => {
+  const { request, state } = chunkedRequest(["token=", ...Array.from({ length: 20 }, () => "abcdefgh")], {
+    contentType: "application/x-www-form-urlencoded",
+    contentLength: 1
+  });
+
+  await assert.rejects(() => readBoundedFormData(request, 32), (error) => error?.status === 413 && error?.code === "request_too_large");
+  assert.equal(state.cancelled, true);
+  assert.ok(state.delivered < 21, `expected early cancellation, received ${state.delivered} chunks`);
+
+  const small = new Request("https://shop.example.com/api/v1/waitlist/confirm", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: "token=small-token"
+  });
+  assert.equal((await readBoundedFormData(small, 32)).get("token"), "small-token");
+});
+
 test("static responses cache hashed builds aggressively and release documents defensively", () => {
   const buildAsset = withStaticAssetHeaders(
     new Response("compiled", { headers: { ETag: '"asset-v1"' } }),
@@ -177,3 +233,40 @@ test("static responses cache hashed builds aggressively and release documents de
   );
   assert.equal(missing.headers.get("Cache-Control"), "no-store");
 });
+
+function chunkedRequest(chunks, { contentType, contentLength } = {}) {
+  const encodedChunks = chunks.map((chunk) => new TextEncoder().encode(chunk));
+  let delivered = 0;
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (delivered >= encodedChunks.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(encodedChunks[delivered]);
+      delivered += 1;
+    },
+    cancel() {
+      cancelled = true;
+    }
+  });
+  const headers = { "Content-Type": contentType };
+  if (contentLength != null) headers["Content-Length"] = String(contentLength);
+  return {
+    request: new Request("https://shop.example.com/api/v1/test", {
+      method: "POST",
+      headers,
+      body,
+      duplex: "half"
+    }),
+    state: {
+      get delivered() {
+        return delivered;
+      },
+      get cancelled() {
+        return cancelled;
+      }
+    }
+  };
+}
