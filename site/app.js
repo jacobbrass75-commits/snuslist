@@ -2,7 +2,7 @@ const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
 const sessionStore = createSessionStore();
 
 const story = {
-  brand: { name: "Snooze Supply", href: "#world" },
+  brand: { name: "Snus Supply", href: "#world" },
   cta: { label: "Join the List" },
   sceneScroll: 1.1,
   crossfade: 0.22,
@@ -17,23 +17,23 @@ const story = {
       linger: 0.2,
       eyebrow: "A Colorado availability list",
       title: "Sweden-picked. Colorado-dropped.",
-      body: "A private, adults-only service built around verified products and scheduled local delivery in approved Colorado areas.",
-      tags: ["Adults 21+", "Colorado only", "Attended delivery"],
+      body: "A private, adults-only service built around verified products and scheduled, attended delivery to approved Boulder addresses.",
+      tags: ["Adults 21+", "Boulder delivery", "Attended handoff"],
       cta: {
-        primary: { label: "Join The Snooze List", href: "#list", action: "open-list" },
+        primary: { label: "Join The Snus List", href: "#list", action: "open-list" },
         secondary: { label: "Check availability", href: "#shop" }
       }
     },
     {
       id: "list",
-      label: "The Snooze List",
+      label: "The Snus List",
       navLabel: "The List",
       accent: "#8da9a2",
       art: { type: "vault" },
       eyebrow: "Low-key by design",
-      title: "The good list, without the noise.",
-      body: "Join for verified drop and service-area updates. No street address, birth date, ID, or payment details are needed.",
-      tags: ["No purchase required", "Minimal data", "Unsubscribe anytime"],
+      title: "100 people. That’s the whole club.",
+      body: "The Snus List is capped at 100 total places, including confirmation requests. Join for verified drop and Boulder service-area updates—never to reserve a product.",
+      tags: ["100 people maximum", "No purchase required", "Unsubscribe anytime"],
       cta: { primary: { label: "Join the list", href: "#list", action: "open-list" } }
     },
     {
@@ -54,11 +54,11 @@ const story = {
       navLabel: "Delivery",
       accent: "#aabfcc",
       art: { type: "route" },
-      eyebrow: "Colorado, attended",
-      title: "A real handoff, every time.",
-      body: "A verified adult employee delivers inside an approved service area and checks government ID at the door. No shipping or unattended drop-offs.",
-      tags: ["Scheduled windows", "Employee delivery", "ID at handoff"],
-      cta: { primary: { label: "Check your ZIP", href: "#shop" } }
+      eyebrow: "Boulder delivery only",
+      title: "Boulder, not statewide.",
+      body: "We currently deliver only to approved addresses around Boulder and CU Boulder. Eldora and Vail are shown as Colorado landmarks, not service areas. No shipping or unattended drop-offs.",
+      tags: ["Boulder addresses only", "Eldora + Vail landmarks", "ID at handoff"],
+      cta: { primary: { label: "Check Boulder eligibility", href: "#shop" } }
     },
     {
       id: "monthly",
@@ -72,7 +72,7 @@ const story = {
       title: "Hear about the drop. Choose for yourself.",
       body: "Get occasional availability updates. Monthly delivery appears only for eligible products when pricing, terms, and customer controls are active.",
       tags: ["No fake urgency", "Monthly never preselected", "Clear terms"],
-      cta: { primary: { label: "Join The Snooze List", href: "#list", action: "open-list" } }
+      cta: { primary: { label: "Join The Snus List", href: "#list", action: "open-list" } }
     }
   ],
   connectors: []
@@ -129,9 +129,10 @@ loadStorefront();
 
 const waitlistStatus = new URLSearchParams(window.location.search).get("waitlist");
 const waitlistMessage = {
-  confirmed: "Your Snooze List email is confirmed.",
-  unsubscribed: "You have been unsubscribed from The Snooze List.",
-  invalid: "That Snooze List link is invalid or expired. Join again to request a new confirmation email."
+  confirmed: "Your Snus List email is confirmed.",
+  full: "The 100-member Snus List is full. Your request remains pending in case a place opens.",
+  unsubscribed: "You have been unsubscribed from The Snus List.",
+  invalid: "That Snus List link is invalid or expired. Join again to request a new confirmation email."
 }[waitlistStatus];
 if (waitlistMessage) {
   if (ageGate.open) ageGate.addEventListener("close", () => showToast(waitlistMessage), { once: true });
@@ -158,7 +159,7 @@ async function loadStorefront() {
     persistCart();
     state.commerceAvailable = payload.commerce?.available === true;
     state.waitlistOpen = payload.waitlist?.open === true;
-    state.waitlistStatus = state.waitlistOpen ? "open" : "closed";
+    state.waitlistStatus = state.waitlistOpen ? "open" : payload.waitlist?.full === true ? "full" : "closed";
     state.consentVersion = payload.waitlist?.consentVersion || state.consentVersion;
     state.privacyPolicyVersion = payload.commerce?.privacyPolicyVersion || null;
     state.termsVersion = payload.commerce?.termsVersion || null;
@@ -198,9 +199,10 @@ function renderSiteStatus() {
     button.disabled = false;
     const unavailable = state.waitlistStatus !== "open";
     button.setAttribute("aria-disabled", String(unavailable));
-    if (state.waitlistStatus === "loading") button.title = "Checking Snooze List availability.";
-    else if (state.waitlistStatus === "error") button.title = "Snooze List availability could not be checked.";
-    else if (state.waitlistStatus === "closed") button.title = "The Snooze List is not accepting signups in this private preview.";
+    if (state.waitlistStatus === "loading") button.title = "Checking Snus List availability.";
+    else if (state.waitlistStatus === "error") button.title = "Snus List availability could not be checked.";
+    else if (state.waitlistStatus === "full") button.title = "The 100-person Snus List is full.";
+    else if (state.waitlistStatus === "closed") button.title = "The Snus List is not accepting signups in this private preview.";
     else button.removeAttribute("title");
   });
 }
@@ -254,10 +256,12 @@ function setupDialogs() {
       event.preventDefault();
       if (!state.waitlistOpen) {
         const message = state.waitlistStatus === "loading"
-          ? "Still checking Snooze List availability. Try again in a moment."
+          ? "Still checking Snus List availability. Try again in a moment."
           : state.waitlistStatus === "error"
-            ? "Snooze List availability could not be checked. No information was submitted."
-            : "The Snooze List is not accepting signups in this private preview. No information was submitted.";
+            ? "Snus List availability could not be checked. No information was submitted."
+            : state.waitlistStatus === "full"
+              ? "The Snus List is full at 100 people. No information was submitted."
+              : "The Snus List is not accepting signups in this private preview. No information was submitted.";
         showToast(message);
         return;
       }
@@ -348,7 +352,7 @@ function setupWaitlist() {
     } catch (requestError) {
       error.textContent = requestError.userMessage || "The secure signup did not complete. Please try again.";
       submitButton.disabled = false;
-      submitButton.textContent = "Join The Snooze List";
+      submitButton.textContent = "Request one of 100 places";
     }
   });
 
@@ -357,7 +361,7 @@ function setupWaitlist() {
       form.hidden = false;
       success.hidden = true;
       submitButton.disabled = false;
-      submitButton.textContent = "Join The Snooze List";
+      submitButton.textContent = "Request one of 100 places";
     }
   });
 }
@@ -676,7 +680,7 @@ async function handleCheckout() {
       setCheckoutReturnState(
         "reconciling",
         "Payment status is still being checked",
-        "Do not start another payment. Snooze Supply is reconciling the previous secure payment session; contact support if this does not clear shortly.",
+        "Do not start another payment. Snus Supply is reconciling the previous secure payment session; contact support if this does not clear shortly.",
         true
       );
       note.textContent = "The previous payment session still needs confirmation. No new payment was started.";
@@ -869,8 +873,8 @@ async function resumeCheckoutFromReturn() {
         ? "Payment outcome needs review"
         : "Unrecognized payment return";
     let copy = outcome === "cancelled"
-      ? "You left the payment page. Snooze Supply has not confirmed an order or charge. If you completed payment or see a pending charge, do not try again—check your confirmation email or order status, or contact support."
-      : "Snooze Supply could not confirm an order or charge from this return. If you completed payment or see a pending charge, do not try again—check your confirmation email or order status, or contact support.";
+      ? "You left the payment page. Snus Supply has not confirmed an order or charge. If you completed payment or see a pending charge, do not try again—check your confirmation email or order status, or contact support."
+      : "Snus Supply could not confirm an order or charge from this return. If you completed payment or see a pending charge, do not try again—check your confirmation email or order status, or contact support.";
     if (state.checkout.paymentState === "reconciling") {
       copy = "The previous secure payment session is still being reconciled. Do not try again yet; check your confirmation email or order status, or contact support.";
     } else if (restoreError || !state.cart.size) {

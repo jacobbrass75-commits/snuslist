@@ -1,5 +1,5 @@
 /*
- * Snooze Supply's DOM-scene adaptation of oso95/scroll-world.
+ * Snus Supply's DOM-scene adaptation of oso95/scroll-world.
  * The original toolkit is MIT licensed; see ./THIRD_PARTY_NOTICES.md.
  */
 (function () {
@@ -58,8 +58,8 @@
     const topbar = element("header", "sw-topbar");
     const brand = element("a", "sw-brand");
     brand.href = config.brand?.href || "#world";
-    brand.setAttribute("aria-label", "Snooze Supply home");
-    brand.innerHTML = '<span class="sw-brand__stamp" aria-hidden="true">SS<br><i>CO</i></span><span class="sw-brand__words"><strong>Snooze Supply</strong><small>The Snooze List</small></span>';
+    brand.setAttribute("aria-label", "Snus Supply home");
+    brand.innerHTML = '<span class="sw-brand__stamp" aria-hidden="true">SS<br><i>CO</i></span><span class="sw-brand__words"><strong>Snus Supply</strong><small>The Snus List</small></span>';
     topbar.appendChild(brand);
 
     const nav = element("nav", "sw-nav");
@@ -106,6 +106,7 @@
     const dots = [];
     sections.forEach((section, index) => {
       const article = element("article", "sw-copy");
+      if (section.id) article.dataset.section = section.id;
       article.style.setProperty("--scene-accent", section.accent || "#c8d58a");
       const titleTag = index === 0 ? "h1" : "h2";
       article.innerHTML =
@@ -439,7 +440,7 @@
       <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Small-batch finds.<br>Close-to-home drops.</strong></div>
     `,
     vault: `
-      <div class="scene-chip">THE SNOOZE LIST · 100 SPOTS</div>
+      <div class="scene-chip">THE SNUS LIST · 100 PEOPLE MAX</div>
       <div class="vault-shell"><div class="vault-grid"></div><div class="vault-light vault-light--one"></div><div class="vault-light vault-light--two"></div></div>
       <div class="display-shelf display-shelf--top"></div><div class="display-shelf display-shelf--bottom"></div>
       <div class="vault-tins">
@@ -448,7 +449,7 @@
         ${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG / POUCH")}
         ${tin("DUNC ICE", "DC1011", "ice", "4 MG / POUCH")}
       </div>
-      <div class="list-card"><span>FOUNDING MEMBER</span><strong>038</strong><small>NO. / 100</small></div>
+      <div class="list-card"><span>PRIVATE CLUB</span><strong>100</strong><small>PEOPLE · HARD CAP</small></div>
     `,
     finder: `
       <div class="scene-chip">FIND YOUR LANE</div>
@@ -463,12 +464,20 @@
       <div class="spec-card"><small>FORMAT</small><strong>SLIM</strong><small>STRENGTH</small><strong>6 MG</strong></div>
     `,
     route: `
-      <div class="scene-chip">THE ROUTE · COLORADO ONLY</div>
-      <div class="map-plate"><div class="map-grid"></div><span class="map-label">COLORADO</span></div>
-      <div class="route-road route-road--one"></div><div class="route-road route-road--two"></div>
-      <div class="map-pin map-pin--one"><i></i><span>DEN</span></div><div class="map-pin map-pin--two"><i></i><span>FOCO</span></div><div class="map-pin map-pin--three"><i></i><span>GOLDEN</span></div>
-      <div class="delivery-van"><div class="van-top"></div><div class="van-body"><b>SS / CO</b></div><i></i><i></i></div>
-      <div class="handoff-card"><small>ATTENDED DELIVERY</small><strong>WE CHECK ID<br>AT THE DOOR.</strong><span>21+ · NO DOORSTEP DROP</span></div>
+      <div class="scene-chip">BOULDER DELIVERY ONLY · COLORADO LANDMARKS</div>
+      <div class="map-plate">
+        <div class="co-flag" aria-hidden="true"><i></i></div>
+        <div class="map-grid"></div>
+        <div class="front-range" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <svg class="boulder-loop" viewBox="0 0 1000 600" aria-hidden="true"><path d="M650 332 C690 292 776 292 820 336 C860 378 828 438 764 450 C697 462 635 420 650 332 Z" /></svg>
+        <div class="map-pin map-pin--boulder service-area"><i></i><span>BOULDER<small>ACTIVE DELIVERY AREA</small></span></div>
+        <div class="map-pin map-pin--eldora map-pin--landmark"><i></i><span>ELDORA<small>LANDMARK ONLY</small></span></div>
+        <div class="map-pin map-pin--vail map-pin--landmark"><i></i><span>VAIL<small>LANDMARK ONLY</small></span></div>
+        <div class="map-key"><span><i></i>Delivery area</span><span><i></i>Colorado landmark · no delivery</span></div>
+        <span class="map-label">COLORADO</span>
+      </div>
+      <div class="delivery-van"><div class="van-top"></div><div class="van-body"><b>BOULDER / LOCAL</b></div><i></i><i></i></div>
+      <div class="handoff-card"><small>BOULDER AREA ONLY</small><strong>ATTENDED DELIVERY.<br>ID AT THE DOOR.</strong><span>ELDORA + VAIL · LANDMARKS, NOT ROUTES</span></div>
     `,
     bogo: `
       <div class="scene-chip">THE HOUSE PAIR · PREVIEW OFFER</div>
@@ -479,7 +488,7 @@
     `,
     monthly: `
       <div class="scene-chip">MONTHLY NORTHBOUND</div>
-      <div class="parcel"><div class="parcel__lid"><span>SNOOZE SUPPLY</span><small>PACKED FOR THE LIST</small></div><div class="parcel__base"></div></div>
+      <div class="parcel"><div class="parcel__lid"><span>SNUS SUPPLY</span><small>PACKED FOR THE LIST</small></div><div class="parcel__base"></div></div>
       <div class="parcel-tins">
         ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG")}${tin("XQS TROPICAL", "3082", "citrus", "8 MG")}${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG")}
       </div>

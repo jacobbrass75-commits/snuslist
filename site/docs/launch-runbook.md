@@ -1,4 +1,4 @@
-# Snooze Supply launch runbook
+# Snus Supply launch runbook
 
 This is an operational gate, not a legal opinion. Checkout must remain disabled until every required item has an owner, dated evidence, expiry or review date, staging test, and production rollback plan.
 

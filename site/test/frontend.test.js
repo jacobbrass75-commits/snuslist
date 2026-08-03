@@ -20,7 +20,7 @@ test("storefront metadata has durable absolute sharing references and app identi
   assert.match(index, /<link rel="manifest" href="\.\/site\.webmanifest" \/>/);
 
   const manifest = JSON.parse(readFileSync(resolve(root, "public", "site.webmanifest"), "utf8"));
-  assert.equal(manifest.name, "Snooze Supply");
+  assert.equal(manifest.name, "Snus Supply");
   assert.equal(manifest.theme_color, "#0b1714");
   assert.equal(manifest.icons[0].src, "/icon-192.png");
   assert.equal(manifest.icons[1].src, "/icon-512.png");
@@ -28,6 +28,23 @@ test("storefront metadata has durable absolute sharing references and app identi
     assert.ok(existsSync(resolve(root, "public", asset)), `missing optimized identity asset ${asset}`);
   }
   assert.equal(readFileSync(resolve(root, "public", "robots.txt"), "utf8"), "User-agent: *\nDisallow: /\n");
+});
+
+test("customer-facing identity, Boulder map, and 100-person cap are explicit", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
+  const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  assert.match(index, /Snus Supply/);
+  assert.match(index, /The Snus List stops at 100 people/);
+  assert.match(index, /100 places total—never more/);
+  assert.match(app, /Boulder, not statewide\./);
+  assert.match(story, /BOULDER<small>ACTIVE DELIVERY AREA<\/small>/);
+  assert.match(story, /ELDORA<small>LANDMARK ONLY<\/small>/);
+  assert.match(story, /VAIL<small>LANDMARK ONLY<\/small>/);
+  assert.match(story, /Colorado landmark · no delivery/);
+  assert.doesNotMatch(story, />DEN<|>FOCO<|>GOLDEN</);
+  assert.match(worker, /const CLUB_CAPACITY = 100/);
+  assert.match(worker, /full: waitlist\.full/);
 });
 
 test("source HTML does not reference missing local assets", () => {

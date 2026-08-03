@@ -5,12 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex,nofollow,noarchive" />
     <meta name="theme-color" content="#0b1714" />
-    <title>Route desk | Snooze Supply</title>
+    <title>Route desk | Snus Supply</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body class="ops-page">
     <header class="ops-header">
-      <a class="ops-brand" href="./"><strong>SS</strong><span>Snooze Supply<br /><small>Route desk</small></span></a>
+      <a class="ops-brand" href="./"><strong>SS</strong><span>Snus Supply<br /><small>Route desk</small></span></a>
       <div class="ops-header__actions">
         <span class="ops-connection" id="ops-connection"><i></i> Locked</span>
         <button class="text-button" id="ops-lock" type="button" hidden>Lock desk</button>
@@ -46,7 +46,7 @@
           <p class="ops-inline-status" id="ops-notification-status" role="status" aria-live="polite"></p>
         </section>
         <section class="ops-campaign" aria-labelledby="ops-campaign-title">
-          <div class="ops-panel-heading"><div><p class="kicker">Snooze List</p><h2 id="ops-campaign-title">Queue a private drop</h2></div><span>Confirmed members only · max 100</span></div>
+          <div class="ops-panel-heading"><div><p class="kicker">Snus List</p><h2 id="ops-campaign-title">Queue a private drop</h2></div><span>Confirmed members only · max 100</span></div>
           <form id="ops-campaign-form">
             <div class="ops-campaign__fields">
               <label class="field"><span>Campaign reference</span><input name="campaignId" minlength="8" maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{7,79}" required /></label>
@@ -54,7 +54,7 @@
               <label class="field"><span>Update preference</span><select name="cadence" required><option value="drops">Verified drop alerts</option><option value="monthly">Monthly availability summary</option></select></label>
               <label class="field"><span>Flavor audience</span><select name="lane" required><option value="all">All flavor interests</option><option value="mint">Mint</option><option value="citrus">Citrus</option><option value="botanical">Botanical</option><option value="coffee">Coffee</option></select></label>
             </div>
-            <label class="field"><span>Email title</span><input name="title" value="The next Snooze Supply drop is live" minlength="4" maxlength="80" required /></label>
+            <label class="field"><span>Email title</span><input name="title" value="The next Snus Supply drop is live" minlength="4" maxlength="80" required /></label>
             <label class="field"><span>Drop note</span><textarea name="message" rows="4" minlength="10" maxlength="500" placeholder="What landed, who it is for, and when the drop closes." required></textarea></label>
             <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I reviewed this copy and intend to email every eligible confirmed member once.</span></label>
             <div class="ops-campaign__submit"><button class="button button--ghost" id="ops-campaign-preview" type="button">Preview audience</button><button class="button button--cream" type="submit">Queue confirmed-member drop</button><p id="ops-campaign-status" role="status" aria-live="polite"></p></div>

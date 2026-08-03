@@ -13,7 +13,7 @@ const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 export async function createWaitlistCampaign(request, env) {
   await requireOperator(request, env);
   if (env.WAITLIST_ENABLED !== "true") {
-    throw httpError(503, "campaign_switch_disabled", "Drop campaigns are disabled by the Snooze List emergency switch.");
+    throw httpError(503, "campaign_switch_disabled", "Drop campaigns are disabled by the Snus List emergency switch.");
   }
   const input = await readJson(request);
   const campaignId = String(input?.campaignId || "").trim().toLowerCase();
@@ -355,7 +355,8 @@ export async function getOperationsReadiness(request, env) {
   const waitlistEffectiveOpen = settings?.waitlist_open === 1 && waitlistRuntimeConfigured && maintenanceHealthy
     && waitlistPolicyReady
     && Number(settings?.waitlist_legacy || 0) === 0 && Number(settings?.waitlist_stale_consent || 0) === 0
-    && Number(queues?.waitlist_failed || 0) === 0;
+    && Number(queues?.waitlist_failed || 0) === 0
+    && Number(settings?.waitlist_active || 0) + Number(settings?.waitlist_pending || 0) < Math.min(100, Number(settings?.waitlist_capacity || 0));
   const checks = [
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
     readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
@@ -373,8 +374,8 @@ export async function getOperationsReadiness(request, env) {
       staleCheckoutSessions ? `${staleCheckoutSessions} checkout session${staleCheckoutSessions === 1 ? " has" : "s have"} an unresolved provider outcome.` : retryingCheckoutSessions ? `${retryingCheckoutSessions} checkout session${retryingCheckoutSessions === 1 ? " is" : "s are"} inside the recovery window.` : "No checkout sessions have an ambiguous provider outcome.",
       staleCheckoutSessions ? "Reconcile the saved Stripe request before releasing inventory or accepting more orders." : "Retry with the saved request until the provider session is recorded."),
     readinessCheck("maintenance", "Maintenance heartbeat", maintenanceHealthy ? "ready" : "blocked", maintenanceHealthy ? `Last succeeded ${relativeMinutes(now, maintenance.last_success_at)}.` : maintenance?.status === "failed" ? `The last maintenance run failed (${reasonLabel(maintenance.last_error_code)}).` : "No successful maintenance run was recorded in the last 15 minutes.", maintenanceHealthy ? "Keep the one-minute schedule and alert if this check ages out." : "Restore the scheduled worker before opening the list or checkout."),
-    readinessCheck("waitlist", "Snooze List", waitlistEffectiveOpen ? "ready" : settings?.waitlist_open === 1 ? "blocked" : "waiting",
-      `${Number(settings?.waitlist_active || 0)} confirmed, ${Number(settings?.waitlist_pending || 0)} pending, ${Math.max(0, Number(settings?.waitlist_capacity || 0) - Number(settings?.waitlist_active || 0) - Number(settings?.waitlist_pending || 0))} places remaining; ${Number(settings?.waitlist_legacy || 0)} legacy token and ${Number(settings?.waitlist_stale_consent || 0)} stale-consent record${Number(settings?.waitlist_legacy || 0) + Number(settings?.waitlist_stale_consent || 0) === 1 ? "" : "s"}; public signup is ${waitlistEffectiveOpen ? "open" : "closed"}.`,
+    readinessCheck("waitlist", "Snus List", waitlistEffectiveOpen ? "ready" : settings?.waitlist_open === 1 ? "blocked" : "waiting",
+      `${Number(settings?.waitlist_active || 0)} confirmed, ${Number(settings?.waitlist_pending || 0)} pending, ${Math.max(0, Math.min(100, Number(settings?.waitlist_capacity || 0)) - Number(settings?.waitlist_active || 0) - Number(settings?.waitlist_pending || 0))} of 100 maximum places remaining; ${Number(settings?.waitlist_legacy || 0)} legacy token and ${Number(settings?.waitlist_stale_consent || 0)} stale-consent record${Number(settings?.waitlist_legacy || 0) + Number(settings?.waitlist_stale_consent || 0) === 1 ? "" : "s"}; public signup is ${waitlistEffectiveOpen ? "open" : "closed"}.`,
       waitlistEffectiveOpen ? "Monitor confirmation delivery while the list is open." : settings?.waitlist_open === 1 ? "Restore the runtime, maintenance, and email prerequisites or close the database switch." : "Open only after the effective runtime check passes."),
     readinessCheck("subscriptions", "Monthly renewal", subscription.available ? "ready" : "waiting", subscription.available ? `${Number(subscriptions?.active || 0)} active renewal${Number(subscriptions?.active || 0) === 1 ? "" : "s"}.` : `Unavailable: ${reasonLabel(subscription.reason)}.`, "Launch one-time checkout first; enable renewal after a complete portal and renewal test.")
   ];

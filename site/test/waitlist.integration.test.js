@@ -100,11 +100,21 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(confirmation.status, 303);
   assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
   native.prepare("UPDATE site_settings SET waitlist_capacity = 1 WHERE id = 1").run();
+  const fullStatusResponse = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext(pendingTasks));
+  assert.equal(fullStatusResponse.status, 200);
+  assert.deepEqual(await fullStatusResponse.json(), {
+    open: false,
+    full: true,
+    capacity: 1,
+    remaining: 0,
+    consentVersion: "waitlist-2026-08-02"
+  });
   const reconsentAtCapacity = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
   assert.equal(reconsentAtCapacity.status, 202);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members").get().count, 1);
   assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
   assert.equal(emails.length, 1);
+  native.prepare("UPDATE site_settings SET waitlist_capacity = 100 WHERE id = 1").run();
 
   const monthlyMemberId = crypto.randomUUID();
   const [monthlyEmail, monthlyName, monthlyToken] = await Promise.all([

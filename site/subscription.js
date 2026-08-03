@@ -18,7 +18,7 @@ restoreSupportContact();
 hydrateSupportContact();
 
 if (token) loadSubscription();
-else showError("Use the secure management link from your latest Snooze Supply email.", false);
+else showError("Use the secure management link from your latest Snus Supply email.", false);
 
 async function loadSubscription() {
   if (!token) return;

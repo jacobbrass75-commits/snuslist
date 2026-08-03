@@ -41,6 +41,7 @@ const GENERIC_WAITLIST_RESPONSE = {
   accepted: true,
   message: "If the address is eligible, a confirmation email will arrive shortly."
 };
+const CLUB_CAPACITY = 100;
 
 export default {
   async fetch(request, env, ctx) {
@@ -250,14 +251,17 @@ async function storefront(request, env) {
   const offersBySku = new Map();
   for (const offer of offers) if (!offersBySku.has(offer.eligibleSku)) offersBySku.set(offer.eligibleSku, offer);
 
-  const waitlistOpen = Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true" && await waitlistRuntimeReady(env);
+  const waitlist = await waitlistAvailability(env, settings);
 
   return jsonResponse({
     support: {
       email: hasConfiguredBusinessContact(env) ? String(env.SUPPORT_EMAIL).trim() : null
     },
     waitlist: {
-      open: waitlistOpen,
+      open: waitlist.open,
+      full: waitlist.full,
+      capacity: waitlist.capacity,
+      remaining: waitlist.remaining,
       consentVersion: settings?.marketing_consent_version || null,
       turnstileSiteKey: env.TURNSTILE_SITE_KEY || null
     },
@@ -326,8 +330,12 @@ function packageImageForCatalogRow(row) {
 
 async function waitlistStatus(env) {
   const settings = await getSettings(env);
+  const waitlist = await waitlistAvailability(env, settings);
   return jsonResponse({
-    open: Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true" && await waitlistRuntimeReady(env),
+    open: waitlist.open,
+    full: waitlist.full,
+    capacity: waitlist.capacity,
+    remaining: waitlist.remaining,
     consentVersion: settings?.marketing_consent_version || null
   });
 }
@@ -401,7 +409,7 @@ async function joinWaitlist(request, env, ctx) {
     WHERE settings.id = 1
       AND settings.waitlist_open = 1
       AND (
-        (SELECT COUNT(*) FROM waitlist_members WHERE status IN ('pending', 'active')) < settings.waitlist_capacity
+        (SELECT COUNT(*) FROM waitlist_members WHERE status IN ('pending', 'active')) < MIN(settings.waitlist_capacity, 100)
         OR EXISTS (
           SELECT 1 FROM waitlist_members
           WHERE email_lookup_hmac = ? AND status IN ('pending', 'active')
@@ -505,9 +513,18 @@ async function confirmWaitlist(token, env) {
     UPDATE waitlist_members
     SET status = 'active', confirmed_at = ?, confirmation_token_hash = NULL, confirmation_expires_at = NULL, updated_at = ?
     WHERE confirmation_token_hash = ? AND status = 'pending' AND confirmation_expires_at > ?
+      AND (SELECT COUNT(*) FROM waitlist_members WHERE status = 'active') < (
+        SELECT MIN(waitlist_capacity, 100) FROM site_settings WHERE id = 1
+      )
     RETURNING id, consent_version
   `).bind(now, now, tokenHash, now).first();
-  if (!member) return redirectWithWaitlistStatus(env, "invalid");
+  if (!member) {
+    const validPending = await env.DB.prepare(`
+      SELECT 1 AS valid FROM waitlist_members
+      WHERE confirmation_token_hash = ? AND status = 'pending' AND confirmation_expires_at > ?
+    `).bind(tokenHash, now).first();
+    return redirectWithWaitlistStatus(env, validPending ? "full" : "invalid");
+  }
   await env.DB.prepare("INSERT INTO waitlist_events (id, member_id, kind, consent_version, occurred_at) VALUES (?, ?, 'confirmed', ?, ?)")
     .bind(crypto.randomUUID(), member.id, member.consent_version, now).run();
   return redirectWithWaitlistStatus(env, "confirmed");
@@ -762,13 +779,13 @@ function waitlistActionPrompt(url, action, env) {
   const token = url.searchParams.get("token") || "";
   if (token.length < 32 || token.length > 100) return redirectWithWaitlistStatus(env, "invalid");
   const isConfirmation = action === "confirm";
-  const title = isConfirmation ? "Confirm the Snooze List" : "Leave the Snooze List";
+  const title = isConfirmation ? "Confirm the Snus List" : "Leave the Snus List";
   const copy = isConfirmation
-    ? "Confirm that you want private availability notes from Snooze Supply. No purchase is created."
-    : "Confirm that you want to stop every Snooze Supply marketing update. This takes effect immediately.";
+    ? "Confirm that you want private availability notes from Snus Supply. The club has a hard cap of 100 people, and no purchase is created."
+    : "Confirm that you want to stop every Snus Supply marketing update. This takes effect immediately.";
   const button = isConfirmation ? "Confirm my spot" : "Unsubscribe me";
   const actionPath = isConfirmation ? `${API_PREFIX}/waitlist/confirm` : `${API_PREFIX}/waitlist/unsubscribe`;
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${title} | Snooze Supply</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#07110e;color:#f1eee5;font-family:ui-monospace,monospace"><main style="width:min(560px,calc(100% - 40px));padding:48px;border:1px solid #c8d58a;background:#101f1b"><p style="color:#c8d58a;text-transform:uppercase;letter-spacing:.14em">Snooze Supply · Colorado</p><h1 style="font:400 clamp(2.6rem,8vw,5rem)/.95 Georgia,serif">${title}</h1><p style="line-height:1.7;color:rgba(241,238,229,.72)">${copy}</p><form method="post" action="${actionPath}"><input type="hidden" name="token" value="${escapeHtml(token)}"><button type="submit" style="margin-top:18px;padding:16px 20px;border:0;background:#c8d58a;color:#07110e;font:700 .8rem ui-monospace,monospace;cursor:pointer">${button}</button></form></main></body></html>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${title} | Snus Supply</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#07110e;color:#f1eee5;font-family:ui-monospace,monospace"><main style="width:min(560px,calc(100% - 40px));padding:48px;border:1px solid #c8d58a;background:#101f1b"><p style="color:#c8d58a;text-transform:uppercase;letter-spacing:.14em">Snus Supply · Boulder</p><h1 style="font:400 clamp(2.6rem,8vw,5rem)/.95 Georgia,serif">${title}</h1><p style="line-height:1.7;color:rgba(241,238,229,.72)">${copy}</p><form method="post" action="${actionPath}"><input type="hidden" name="token" value="${escapeHtml(token)}"><button type="submit" style="margin-top:18px;padding:16px 20px;border:0;background:#c8d58a;color:#07110e;font:700 .8rem ui-monospace,monospace;cursor:pointer">${button}</button></form></main></body></html>`;
   return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...securityHeaders() } });
 }
 
@@ -789,6 +806,17 @@ function escapeHtml(value) {
 
 async function getSettings(env) {
   return env.DB.prepare("SELECT waitlist_capacity, waitlist_open, marketing_consent_version, privacy_policy_version, terms_version, subscription_terms_version FROM site_settings WHERE id = 1").first();
+}
+
+async function waitlistAvailability(env, settings) {
+  const configuredCapacity = Number(settings?.waitlist_capacity);
+  const capacity = Math.min(CLUB_CAPACITY, Number.isInteger(configuredCapacity) && configuredCapacity > 0 ? configuredCapacity : CLUB_CAPACITY);
+  const row = await env.DB.prepare("SELECT COUNT(*) AS occupied FROM waitlist_members WHERE status IN ('pending', 'active')").first();
+  const occupied = Math.max(0, Number(row?.occupied) || 0);
+  const remaining = Math.max(0, capacity - occupied);
+  const enabled = Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true";
+  const open = enabled && remaining > 0 && await waitlistRuntimeReady(env);
+  return { open, full: enabled && remaining === 0, capacity, remaining };
 }
 
 function requireDatabase(env) {

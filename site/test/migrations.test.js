@@ -26,13 +26,43 @@ test("table rebuild migrations use D1-supported deferred foreign keys", () => {
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 20);
+  assert.equal(migrations.length, 21);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 30);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
+  database.close();
+});
+
+test("waitlist settings and active membership cannot exceed the configured 100-person club cap", () => {
+  const { native: database } = createMigratedD1();
+  assert.throws(
+    () => database.prepare("UPDATE site_settings SET waitlist_capacity = 101 WHERE id = 1").run(),
+    /waitlist_capacity_exceeds_club_cap/
+  );
+  database.prepare("UPDATE site_settings SET waitlist_capacity = 1 WHERE id = 1").run();
+  const insertMember = database.prepare(`
+    INSERT INTO waitlist_members (
+      id, email_lookup_hmac, lookup_key_version, pii_aad_version, pii_key_version,
+      email_cipher, email_iv, postal_code, lanes_json, cadence, age_attested_at,
+      consent_version, consent_at, unsubscribe_token_hash, status, created_at, updated_at
+    ) VALUES (?, ?, 1, 1, 1, 'cipher', 'iv', '80302', '[]', 'drops', 1, 'consent-v1', 1, ?, ?, 1, 1)
+  `);
+  insertMember.run("member_active", "lookup_active", "unsubscribe_active", "active");
+  assert.throws(
+    () => insertMember.run("member_blocked", "lookup_blocked", "unsubscribe_blocked", "active"),
+    /waitlist_active_capacity_exceeded/
+  );
+  insertMember.run("member_pending", "lookup_pending", "unsubscribe_pending", "pending");
+  assert.throws(
+    () => database.prepare("UPDATE waitlist_members SET status = 'active' WHERE id = 'member_pending'").run(),
+    /waitlist_active_capacity_exceeded/
+  );
+  database.prepare("UPDATE waitlist_members SET status = 'unsubscribed' WHERE id = 'member_active'").run();
+  database.prepare("UPDATE waitlist_members SET status = 'active' WHERE id = 'member_pending'").run();
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM waitlist_members WHERE status = 'active'").get().count, 1);
   database.close();
 });
 
@@ -69,7 +99,8 @@ test("provider recovery migration quarantines every unresolved legacy creating c
     WHERE id = 'checkout_legacy_known_session'
   `);
   assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), [
-    "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql"
+    "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql",
+    "0020_waitlist_club_hard_cap.sql"
   ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
@@ -191,7 +222,7 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0011_brainy_madame_hydra.sql", "0012_conscious_mandroid.sql", "0013_worried_strong_guy.sql",
     "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql",
     "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql",
-    "0019_catalog_product_media_authorization.sql"
+    "0019_catalog_product_media_authorization.sql", "0020_waitlist_club_hard_cap.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at

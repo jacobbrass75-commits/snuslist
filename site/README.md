@@ -1,6 +1,6 @@
-# Snooze Supply storefront
+# Snus Supply storefront
 
-Snooze Supply is a private Colorado availability-list and local-delivery storefront for verified adults 21+. The interface is built on the repository's MIT-licensed `scroll-world` engine; the production package adds a same-origin Cloudflare Worker, D1 schema, encrypted waitlist, service-zone checks, server-owned catalog, and fail-closed commerce controls.
+Snus Supply is a private, 100-person Boulder availability club and attended local-delivery storefront for verified adults 21+. The interface is built on the repository's MIT-licensed `scroll-world` engine; the production package adds a same-origin Cloudflare Worker, D1 schema, encrypted waitlist, service-zone checks, server-owned catalog, and fail-closed commerce controls.
 
 The purchase path is implemented but intentionally fail-closed. This repository does not represent a license or payment-processor approval to sell nicotine products.
 
@@ -30,7 +30,7 @@ The build writes a Cloudflare/Sites-compatible package to `dist/`, with browser 
 - `worker/commerce.js`: flow-bound delivery and 21+ grants, atomic inventory reservations, payment events, idempotent one-time/subscription fulfillment, and private order status.
 - `worker/offers.js`: separately gated, server-owned automatic BOGO configuration and checkout snapshots.
 - `worker/subscriptions.js`, `subscription.html`, `subscription.js`: recurring-invoice fulfillment and token-protected Stripe billing management.
-- `worker/operations.js`, `ops.html`, `ops.js`: authenticated route desk, one-send-per-campaign Snooze List drops, minimum-necessary PII decryption, scheduling, employee assignment, handoff checks, and delivery audit transitions.
+- `worker/operations.js`, `ops.html`, `ops.js`: authenticated route desk, one-send-per-campaign Snus List drops, minimum-necessary PII decryption, scheduling, employee assignment, handoff checks, and delivery audit transitions.
 - `worker/notifications.js`: encrypted customer confirmations and operator alerts with durable retry and key-version-aware decryption.
 - `worker/payments/stripe.js`: provider-isolated Stripe Customer and hosted Checkout Session integration using server-owned Price IDs.
 - `worker/lib.js`: validation, security headers, encryption, hashing, and request limits.

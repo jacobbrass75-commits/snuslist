@@ -20,7 +20,7 @@ export const siteSettings = sqliteTable(
   },
   (table) => [
     check("ck_site_settings_singleton", sql`${table.id} = 1`),
-    check("ck_site_settings_capacity", sql`${table.waitlistCapacity} BETWEEN 1 AND 10000`)
+    check("ck_site_settings_capacity", sql`${table.waitlistCapacity} BETWEEN 1 AND 100`)
   ]
 );
 

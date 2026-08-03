@@ -2,8 +2,8 @@
 export const POLICY_RELEASE = {
   "schemaVersion": 1,
   "status": "draft",
-  "sha256": "93a02ca95cab941929194c3c36b28d6e17e0a52dc28d1c2b3024d5df6bbeee4c",
-  "evidenceRef": "policy-sha256:93a02ca95cab941929194c3c36b28d6e17e0a52dc28d1c2b3024d5df6bbeee4c",
+  "sha256": "bd96b87f6179226df1b1cc1340891163a66082f0939092a6cd53bf1dd4be182b",
+  "evidenceRef": "policy-sha256:bd96b87f6179226df1b1cc1340891163a66082f0939092a6cd53bf1dd4be182b",
   "documents": [
     {
       "kind": "privacy",
