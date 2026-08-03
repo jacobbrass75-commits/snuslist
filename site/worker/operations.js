@@ -322,7 +322,53 @@ export async function getOperationsReadiness(request, env) {
     `).all()
   ]);
   const subscription = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
+  const routeCapacity = await env.DB.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM delivery_route_slots slot
+        WHERE slot.status = 'open' AND slot.cutoff_at >= ? AND slot.starts_at > ? AND slot.ends_at <= ?
+          AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
+            WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity) AS available_slots,
+      (SELECT COUNT(*) FROM delivery_route_slots slot
+        WHERE (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) > slot.stop_capacity) AS over_capacity_slots,
+      (SELECT COUNT(*) FROM delivery_route_slots left_slot
+        JOIN delivery_route_slots right_slot ON right_slot.id > left_slot.id
+          AND right_slot.assigned_employee_ref = left_slot.assigned_employee_ref
+          AND right_slot.status IN ('open', 'in_progress') AND left_slot.status IN ('open', 'in_progress')
+          AND left_slot.starts_at < right_slot.ends_at AND left_slot.ends_at > right_slot.starts_at) AS driver_conflicts,
+      (SELECT COUNT(*) FROM delivery_route_reservations reservation
+        JOIN checkout_attempts checkout ON checkout.id = reservation.checkout_id
+        WHERE reservation.status = 'held' AND reservation.hold_expires_at <= ?
+          AND checkout.status IN ('expired', 'failed')) AS stale_holds
+  `).bind(
+    now + 60 * 60 * 1000, now + 60 * 60 * 1000, now + OPERATING_HORIZON_MS, now
+  ).first();
+  const inventoryCustody = await env.DB.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM (
+        SELECT orders.id, item.lot_id, SUM(item.quantity) AS allocated_quantity,
+          COALESCE((SELECT SUM(movement.quantity) FROM inventory_custody_movements movement
+            WHERE movement.order_id = orders.id AND movement.lot_id = item.lot_id AND movement.from_bucket = 'allocated'), 0) AS resolved_quantity
+        FROM orders JOIN order_items item ON item.order_id = orders.id
+        WHERE orders.status IN ('paid_exception', 'cancelled', 'refunded', 'disputed')
+          AND NOT EXISTS (SELECT 1 FROM audit_events event
+            WHERE event.object_type = 'order' AND event.object_ref = orders.id AND event.action = 'delivery.delivered')
+        GROUP BY orders.id, item.lot_id
+        HAVING resolved_quantity < allocated_quantity
+      )) AS unresolved_allocations,
+      (SELECT COUNT(*) FROM (
+        SELECT order_id, lot_id,
+          SUM(CASE WHEN to_bucket = 'quarantine' THEN quantity ELSE 0 END)
+          - SUM(CASE WHEN from_bucket = 'quarantine' THEN quantity ELSE 0 END) AS quarantine_quantity,
+          MIN(CASE WHEN to_bucket = 'quarantine' THEN recorded_at END) AS opened_at
+        FROM inventory_custody_movements GROUP BY order_id, lot_id
+        HAVING quarantine_quantity > 0 AND opened_at <= ?
+      )) AS stale_quarantine,
+      (SELECT COUNT(*) FROM inventory_lots
+        WHERE quantity_available > 0 AND expires_at IS NOT NULL AND expires_at <= ?) AS expired_available_lots
+  `).bind(now - 24 * 60 * 60 * 1000, now).first();
   const paymentMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : "unconfigured";
+  const webhookRotation = webhookRotationReadiness(env, now);
   const configuredControls = new Map((controls.results || []).map((row) => [row.control, row]));
   const missingControls = REQUIRED_COMMERCE_CONTROLS.filter((control) => {
     const row = configuredControls.get(control);
@@ -375,8 +421,23 @@ export async function getOperationsReadiness(request, env) {
   const checks = [
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
     readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
+    readinessCheck("webhook_rotation", "Webhook secret rotation", webhookRotation.status, webhookRotation.detail, webhookRotation.action),
     readinessCheck("controls", "Compliance evidence", missingControls.length ? "blocked" : "ready", missingControls.length ? `${missingControls.length} required control${missingControls.length === 1 ? "" : "s"} need current evidence.` : "All required controls have current evidence through the operating horizon.", missingControls.length ? `Review: ${missingControls.map(reasonLabel).join(", ")}.` : "Re-review before any evidence expires."),
     readinessCheck("inventory", "Verified inventory", Number(stock?.sku_count || 0) > 0 && Number(stock?.units || 0) > 0 ? "ready" : "blocked", `${Number(stock?.sku_count || 0)} saleable SKU${Number(stock?.sku_count || 0) === 1 ? "" : "s"}; ${Number(stock?.units || 0)} verified unit${Number(stock?.units || 0) === 1 ? "" : "s"}.`, "Keep supplier invoice, lot, authority, product-media approval, price, and expiry records current."),
+    readinessCheck(
+      "inventory_custody",
+      "Inventory custody",
+      Number(inventoryCustody?.unresolved_allocations || 0) === 0 && Number(inventoryCustody?.stale_quarantine || 0) === 0 && Number(inventoryCustody?.expired_available_lots || 0) === 0 ? "ready" : "blocked",
+      `${Number(inventoryCustody?.unresolved_allocations || 0)} unresolved terminal allocation${Number(inventoryCustody?.unresolved_allocations || 0) === 1 ? "" : "s"}; ${Number(inventoryCustody?.stale_quarantine || 0)} quarantine case${Number(inventoryCustody?.stale_quarantine || 0) === 1 ? "" : "s"} older than 24 hours; ${Number(inventoryCustody?.expired_available_lots || 0)} expired lot${Number(inventoryCustody?.expired_available_lots || 0) === 1 ? "" : "s"} still marked available.`,
+      "Record lot-specific custody evidence. Returned product must enter quarantine before any inspected restock."
+    ),
+    readinessCheck(
+      "route_capacity",
+      "Attended route capacity",
+      Number(routeCapacity?.available_slots || 0) > 0 && Number(routeCapacity?.over_capacity_slots || 0) === 0 && Number(routeCapacity?.driver_conflicts || 0) === 0 && Number(routeCapacity?.stale_holds || 0) === 0 ? "ready" : "blocked",
+      `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
+      "Open an evidenced Boulder route with an eligible driver and clear every capacity or hold exception before checkout."
+    ),
     readinessCheck("product_media", "Product photography", (mediaExceptions.results || []).length ? "blocked" : "ready", (mediaExceptions.results || []).length ? `${mediaExceptions.results.length} active SKU${mediaExceptions.results.length === 1 ? " needs" : "s need"} current product-specific photo authorization.` : "Every active SKU has current product-specific photo authorization through the operating horizon.", (mediaExceptions.results || []).length ? "Review the affected SKU records before enabling checkout." : "Re-review each authorization before it expires."),
     readinessCheck("notifications", "Notification delivery", failedNotifications ? "blocked" : pendingNotifications ? "warning" : "ready", failedNotifications ? `${failedNotifications} notification${failedNotifications === 1 ? "" : "s"} exhausted delivery attempts.` : pendingNotifications ? `${pendingNotifications} notification${pendingNotifications === 1 ? "" : "s"} waiting to send.` : "No delayed or terminal notifications.", failedNotifications ? "Resolve terminal email failures before accepting more orders." : "Monitor during every live drop."),
     readinessCheck("paid_exceptions", "Payment exceptions", paidExceptions ? "blocked" : "ready", paidExceptions
@@ -477,6 +538,43 @@ function readinessCheck(id, label, status, detail, action) {
   return { id, label, status, detail, action };
 }
 
+function webhookRotationReadiness(env, now) {
+  const maximumOverlap = 7 * 24 * 60 * 60 * 1000;
+  const configurations = [
+    ["Stripe", env.PAYMENT_WEBHOOK_SECRET, env.PAYMENT_WEBHOOK_SECRET_PREVIOUS, env.PAYMENT_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT],
+    ["Age verification", env.AGE_VERIFICATION_WEBHOOK_SECRET, env.AGE_VERIFICATION_WEBHOOK_SECRET_PREVIOUS, env.AGE_VERIFICATION_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT]
+  ];
+  const active = [];
+  const invalid = [];
+  for (const [label, current, previousValue, expiryValue] of configurations) {
+    const previous = String(previousValue || "");
+    const expiryText = String(expiryValue || "").trim();
+    if (!previous && !expiryText) continue;
+    const numeric = Number(expiryText);
+    const expiresAt = expiryText ? (Number.isFinite(numeric) ? numeric : Date.parse(expiryText)) : NaN;
+    if (!previous || !expiryText || previous === String(current || "") || !Number.isFinite(expiresAt) || expiresAt <= now || expiresAt > now + maximumOverlap) {
+      invalid.push(label);
+    } else {
+      active.push(`${label} until ${new Date(expiresAt).toISOString()}`);
+    }
+  }
+  if (invalid.length) return {
+    status: "blocked",
+    detail: `Invalid or expired overlap configuration: ${invalid.join(", ")}.`,
+    action: "Set a distinct previous secret with a future expiry no more than seven days away, or remove both previous-secret fields."
+  };
+  if (active.length) return {
+    status: "warning",
+    detail: `Rotation overlap active: ${active.join("; ")}.`,
+    action: "Remove the previous secret and its expiry immediately after the overlap window."
+  };
+  return {
+    status: "ready",
+    detail: "No previous webhook secret is retained.",
+    action: "Use a short, explicitly expiring overlap for the next planned rotation."
+  };
+}
+
 function reasonLabel(value) {
   return String(value || "configuration").replaceAll("_", " ");
 }
@@ -555,6 +653,261 @@ export async function retryOperationsNotification(request, env, queue, outboxId)
   return jsonResponse({ queued: true, queue, id: outboxId });
 }
 
+export async function listDeliveryRouteSlots(request, env, url) {
+  await requireOperator(request, env);
+  const now = Date.now();
+  const through = clampInteger(url.searchParams.get("through"), now, now + 30 * 24 * 60 * 60 * 1000, now + OPERATING_HORIZON_MS);
+  const [rows, zones] = await Promise.all([env.DB.prepare(`
+    SELECT slot.id, slot.zone_id, zone.locality, zone.postal_code,
+      slot.starts_at, slot.ends_at, slot.cutoff_at, slot.stop_capacity, slot.status,
+      slot.assigned_employee_ref, slot.evidence_ref, slot.created_at, slot.updated_at,
+      COALESCE(SUM(CASE WHEN reservation.status IN ('held', 'confirmed') THEN 1 ELSE 0 END), 0) AS reserved_stops
+    FROM delivery_route_slots slot
+    JOIN delivery_zones zone ON zone.id = slot.zone_id
+    LEFT JOIN delivery_route_reservations reservation ON reservation.slot_id = slot.id
+    WHERE slot.ends_at >= ? AND slot.starts_at <= ?
+    GROUP BY slot.id
+    ORDER BY slot.starts_at, slot.id
+  `).bind(now - 24 * 60 * 60 * 1000, through).all(), env.DB.prepare(`
+    SELECT zone.id, zone.locality, zone.postal_code
+    FROM delivery_zones zone JOIN retail_locations location ON location.id = zone.retail_location_id
+    WHERE zone.status = 'active' AND zone.effective_at <= ?
+      AND (zone.expires_at IS NULL OR zone.expires_at > ?)
+      AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
+    ORDER BY zone.locality, zone.postal_code
+  `).bind(now, through, through, through).all()]);
+  return jsonResponse({
+    generatedAt: now,
+    zones: (zones.results || []).map((zone) => ({ id: zone.id, locality: zone.locality, postalCode: zone.postal_code })),
+    slots: (rows.results || []).map((row) => ({
+      id: row.id,
+      zoneId: row.zone_id,
+      locality: row.locality,
+      postalCode: row.postal_code,
+      startsAt: row.starts_at,
+      endsAt: row.ends_at,
+      cutoffAt: row.cutoff_at,
+      stopCapacity: Number(row.stop_capacity),
+      reservedStops: Number(row.reserved_stops),
+      remainingStops: Math.max(0, Number(row.stop_capacity) - Number(row.reserved_stops)),
+      status: row.status,
+      assignedEmployeeRef: row.assigned_employee_ref,
+      evidenceRef: row.evidence_ref,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    }))
+  });
+}
+
+export async function createDeliveryRouteSlot(request, env) {
+  await requireOperator(request, env);
+  const input = await readJson(request);
+  const now = Date.now();
+  const zoneId = String(input?.zoneId || "").trim();
+  if (!/^[A-Za-z0-9._:-]{2,80}$/.test(zoneId)) throw httpError(400, "invalid_zone_id", "Enter a valid active delivery-zone reference.");
+  const startsAt = parseTimestamp(input?.startsAt);
+  const endsAt = parseTimestamp(input?.endsAt);
+  const cutoffAt = parseTimestamp(input?.cutoffAt);
+  const stopCapacity = Number(input?.stopCapacity);
+  const employeeRef = validateEmployeeRef(input?.employeeRef, env);
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
+  if (startsAt < now + 60 * 60 * 1000 || startsAt > now + OPERATING_HORIZON_MS) {
+    throw httpError(400, "route_slot_start_invalid", "Start the route between one hour and 14 days from now.");
+  }
+  if (endsAt < startsAt + 30 * 60 * 1000 || endsAt > startsAt + 12 * 60 * 60 * 1000) {
+    throw httpError(400, "route_slot_end_invalid", "Use a route window between 30 minutes and 12 hours.");
+  }
+  if (cutoffAt < now + 15 * 60 * 1000 || cutoffAt > startsAt - 15 * 60 * 1000) {
+    throw httpError(400, "route_slot_cutoff_invalid", "Set a future cutoff at least 15 minutes before the route starts.");
+  }
+  if (!Number.isInteger(stopCapacity) || stopCapacity < 1 || stopCapacity > 100) {
+    throw httpError(400, "route_slot_capacity_invalid", "Route capacity must be between 1 and 100 attended stops.");
+  }
+  if (evidenceRef.length < 8 || evidenceRef.length > 200) throw httpError(400, "route_slot_evidence_required", "Attach the reviewed route evidence reference.");
+  if (!/^[a-z0-9][a-z0-9._:-]{11,99}$/.test(idempotencyKey)) throw httpError(400, "route_slot_idempotency_required", "Use a stable 12–100 character idempotency key.");
+  const zone = await env.DB.prepare(`
+    SELECT zone.id FROM delivery_zones zone
+    JOIN retail_locations location ON location.id = zone.retail_location_id
+    WHERE zone.id = ? AND zone.status = 'active' AND zone.effective_at <= ?
+      AND (zone.expires_at IS NULL OR zone.expires_at > ?)
+      AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
+  `).bind(zoneId, now, endsAt, endsAt, endsAt).first();
+  if (!zone) throw httpError(409, "route_slot_zone_unavailable", "That zone is not authorized through the end of this route.");
+  const existing = await env.DB.prepare("SELECT * FROM delivery_route_slots WHERE idempotency_key = ?").bind(idempotencyKey).first();
+  if (existing) {
+    if (
+      existing.zone_id !== zoneId || Number(existing.starts_at) !== startsAt || Number(existing.ends_at) !== endsAt ||
+      Number(existing.cutoff_at) !== cutoffAt || Number(existing.stop_capacity) !== stopCapacity ||
+      existing.assigned_employee_ref !== employeeRef || existing.evidence_ref !== evidenceRef
+    ) throw httpError(409, "route_slot_idempotency_conflict", "That idempotency key already describes a different route slot.");
+    return jsonResponse({ created: false, duplicate: true, slotId: existing.id, status: existing.status });
+  }
+  const slotId = crypto.randomUUID();
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO delivery_route_slots (
+          id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+          assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
+      `).bind(slotId, zoneId, startsAt, endsAt, cutoffAt, stopCapacity, employeeRef, evidenceRef, idempotencyKey, now, now),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'route.slot_opened', 'delivery_route_slot', ?, ?, ?)
+      `).bind(crypto.randomUUID(), slotId, JSON.stringify({ zoneId, startsAt, endsAt, cutoffAt, stopCapacity, employeeRef, evidenceRef }), now)
+    ]);
+  } catch (error) {
+    if (/route_driver_overlap/i.test(String(error?.message || error))) {
+      throw httpError(409, "route_driver_overlap", "That driver already has an overlapping active route.");
+    }
+    throw error;
+  }
+  return jsonResponse({ created: true, duplicate: false, slotId, status: "open" }, 201);
+}
+
+export async function recordInventoryDisposition(request, env, orderId) {
+  await requireOperator(request, env);
+  validateId(orderId, "order");
+  const input = await readJson(request);
+  const lotId = String(input?.lotId || "").trim();
+  const fromBucket = String(input?.fromBucket || "").trim().toLowerCase();
+  const toBucket = String(input?.toBucket || "").trim().toLowerCase();
+  const quantity = Number(input?.quantity);
+  const reasonCode = String(input?.reasonCode || "").trim().toLowerCase();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
+  const recordedAt = Date.now();
+  const existing = await env.DB.prepare(`
+    SELECT id, payload_digest, occurred_at, recorded_at FROM inventory_custody_movements WHERE idempotency_key = ?
+  `).bind(idempotencyKey).first();
+  const occurredAt = input?.occurredAt == null ? Number(existing?.occurred_at || recordedAt) : parseTimestamp(input.occurredAt);
+  const transitions = new Set([
+    "allocated:quarantine", "allocated:damaged", "allocated:destroyed", "allocated:returned_supplier", "allocated:not_recovered",
+    "customer:quarantine",
+    "quarantine:available", "quarantine:damaged", "quarantine:destroyed", "quarantine:returned_supplier"
+  ]);
+  if (!/^[A-Za-z0-9._:-]{2,100}$/.test(lotId)) throw httpError(400, "invalid_lot_id", "Choose a valid lot from this order.");
+  if (!transitions.has(`${fromBucket}:${toBucket}`)) throw httpError(400, "inventory_transition_invalid", "Choose a permitted custody transition; returned product must enter quarantine before restock.");
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) throw httpError(400, "inventory_quantity_invalid", "Enter a whole-unit disposition quantity between 1 and 100.");
+  if (!/^[a-z0-9][a-z0-9._:-]{2,79}$/.test(reasonCode)) throw httpError(400, "inventory_reason_invalid", "Enter a stable reason code between 3 and 80 characters.");
+  if (evidenceRef.length < 8 || evidenceRef.length > 200) throw httpError(400, "inventory_evidence_required", "Attach the inspection, refund, or destruction evidence reference.");
+  if (!/^[a-z0-9][a-z0-9._:-]{11,99}$/.test(idempotencyKey)) throw httpError(400, "inventory_idempotency_required", "Use a stable 12–100 character idempotency key.");
+  if (!existing && (occurredAt < recordedAt - 30 * 24 * 60 * 60 * 1000 || occurredAt > recordedAt + 5 * 60 * 1000)) {
+    throw httpError(400, "inventory_occurrence_invalid", "The custody event must be within the last 30 days and not in the future.");
+  }
+  const canonical = JSON.stringify({ orderId, lotId, fromBucket, toBucket, quantity, reasonCode, evidenceRef, occurredAt });
+  const payloadDigest = await sha256(canonical);
+  if (existing) {
+    if (existing.payload_digest !== payloadDigest) throw httpError(409, "inventory_idempotency_conflict", "That idempotency key already records a different custody event.");
+    return jsonResponse({ recorded: false, duplicate: true, movementId: existing.id, recordedAt: existing.recorded_at });
+  }
+  const movementId = crypto.randomUUID();
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO inventory_custody_movements (
+          id, idempotency_key, payload_digest, order_id, lot_id, from_bucket, to_bucket,
+          quantity, reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'operator:route-desk', ?, ?)
+      `).bind(movementId, idempotencyKey, payloadDigest, orderId, lotId, fromBucket, toBucket, quantity, reasonCode, evidenceRef, occurredAt, recordedAt),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'inventory.custody_recorded', 'order', ?, ?, ?)
+      `).bind(crypto.randomUUID(), orderId, JSON.stringify({ movementId, lotId, fromBucket, toBucket, quantity, reasonCode, evidenceRef }), recordedAt)
+    ]);
+  } catch (error) {
+    if (/inventory_custody_unavailable/i.test(String(error?.message || error))) {
+      throw httpError(409, "inventory_custody_unavailable", "That quantity is not available in the selected custody bucket. Refresh the order and reconcile the earlier movement first.");
+    }
+    throw error;
+  }
+  return jsonResponse({ recorded: true, duplicate: false, movementId, recordedAt }, 201);
+}
+
+export async function listInventoryLots(request, env, url) {
+  await requireOperator(request, env);
+  const includeEmpty = url.searchParams.get("include_empty") === "true";
+  const rows = await env.DB.prepare(`
+    SELECT lot.id, lot.sku, sku.display_name, lot.lot_code, lot.supplier_invoice_ref,
+      lot.quantity_received, lot.quantity_available, lot.received_at, lot.expires_at, lot.updated_at,
+      (SELECT COUNT(*) FROM inventory_reservations reservation
+        WHERE reservation.lot_id = lot.id AND reservation.status = 'reserved') AS active_reservations,
+      (SELECT COUNT(*) FROM inventory_lot_adjustments adjustment WHERE adjustment.lot_id = lot.id) AS adjustment_count
+    FROM inventory_lots lot JOIN catalog_skus sku ON sku.sku = lot.sku
+    WHERE (? = 1 OR lot.quantity_available > 0)
+    ORDER BY CASE WHEN lot.expires_at IS NULL THEN 1 ELSE 0 END, lot.expires_at, sku.display_name, lot.lot_code
+    LIMIT 250
+  `).bind(includeEmpty ? 1 : 0).all();
+  return jsonResponse({
+    generatedAt: Date.now(),
+    lots: (rows.results || []).map((row) => ({
+      id: row.id,
+      sku: row.sku,
+      displayName: row.display_name,
+      lotCode: row.lot_code,
+      supplierInvoiceRef: row.supplier_invoice_ref,
+      quantityReceived: Number(row.quantity_received),
+      quantityAvailable: Number(row.quantity_available),
+      receivedAt: row.received_at,
+      expiresAt: row.expires_at,
+      activeReservations: Number(row.active_reservations),
+      adjustmentCount: Number(row.adjustment_count),
+      updatedAt: row.updated_at
+    }))
+  });
+}
+
+export async function recordInventoryLotAdjustment(request, env, lotId) {
+  await requireOperator(request, env);
+  const input = await readJson(request);
+  const kind = String(input?.kind || "").trim().toLowerCase();
+  const quantity = Number(input?.quantity);
+  const reasonCode = String(input?.reasonCode || "").trim().toLowerCase();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
+  const recordedAt = Date.now();
+  const existing = await env.DB.prepare("SELECT id, payload_digest, occurred_at, recorded_at FROM inventory_lot_adjustments WHERE idempotency_key = ?")
+    .bind(idempotencyKey).first();
+  const occurredAt = input?.occurredAt == null ? Number(existing?.occurred_at || recordedAt) : parseTimestamp(input.occurredAt);
+  if (!/^[A-Za-z0-9._:-]{2,100}$/.test(lotId)) throw httpError(400, "invalid_lot_id", "Choose a valid inventory lot.");
+  if (!new Set(["damage", "destroy", "expire", "count_decrease", "count_increase"]).has(kind)) throw httpError(400, "inventory_adjustment_kind_invalid", "Choose damage, destroy, expire, or a witnessed count correction.");
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000) throw httpError(400, "inventory_quantity_invalid", "Enter a whole-unit adjustment quantity between 1 and 1,000.");
+  if (!/^[a-z0-9][a-z0-9._:-]{2,79}$/.test(reasonCode)) throw httpError(400, "inventory_reason_invalid", "Enter a stable reason code between 3 and 80 characters.");
+  if (evidenceRef.length < 8 || evidenceRef.length > 200) throw httpError(400, "inventory_evidence_required", "Attach the count sheet, damage, destruction, or expiry evidence reference.");
+  if (!/^[a-z0-9][a-z0-9._:-]{11,99}$/.test(idempotencyKey)) throw httpError(400, "inventory_idempotency_required", "Use a stable 12–100 character idempotency key.");
+  if (!existing && (occurredAt < recordedAt - 30 * 24 * 60 * 60 * 1000 || occurredAt > recordedAt + 5 * 60 * 1000)) {
+    throw httpError(400, "inventory_occurrence_invalid", "The inventory event must be within the last 30 days and not in the future.");
+  }
+  const canonical = JSON.stringify({ lotId, kind, quantity, reasonCode, evidenceRef, occurredAt });
+  const payloadDigest = await sha256(canonical);
+  if (existing) {
+    if (existing.payload_digest !== payloadDigest) throw httpError(409, "inventory_idempotency_conflict", "That idempotency key already records a different lot adjustment.");
+    return jsonResponse({ recorded: false, duplicate: true, adjustmentId: existing.id, recordedAt: existing.recorded_at });
+  }
+  const adjustmentId = crypto.randomUUID();
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO inventory_lot_adjustments (
+          id, idempotency_key, payload_digest, lot_id, kind, quantity, reason_code,
+          evidence_ref, actor_ref, occurred_at, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'operator:route-desk', ?, ?)
+      `).bind(adjustmentId, idempotencyKey, payloadDigest, lotId, kind, quantity, reasonCode, evidenceRef, occurredAt, recordedAt),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'inventory.lot_adjusted', 'inventory_lot', ?, ?, ?)
+      `).bind(crypto.randomUUID(), lotId, JSON.stringify({ adjustmentId, kind, quantity, reasonCode, evidenceRef }), recordedAt)
+    ]);
+  } catch (error) {
+    if (/inventory_adjustment_unavailable/i.test(String(error?.message || error))) {
+      throw httpError(409, "inventory_adjustment_unavailable", "That adjustment is not valid for the lot's current available balance or expiry evidence.");
+    }
+    throw error;
+  }
+  return jsonResponse({ recorded: true, duplicate: false, adjustmentId, recordedAt }, 201);
+}
+
 export async function listOperationsOrders(request, env, url) {
   await requireOperator(request, env);
   const requested = url.searchParams.getAll("status").filter((status) => ALL_ORDER_STATUSES.has(status));
@@ -615,12 +968,14 @@ export async function getOperationsOrder(request, env, orderId) {
     SELECT orders.*, delivery.id AS delivery_id, delivery.invoice_number, delivery.status AS delivery_status,
       delivery.assigned_employee_ref, delivery.scheduled_at, delivery.delivered_at, delivery.id_type_checked,
       delivery.recipient_age_checked_at, delivery.address_verified_at, delivery.failed_reason,
-      zone.locality, zone.delivery_day, zone.order_cutoff, location.display_name AS retail_location
+      delivery.route_slot_id, slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at, slot.cutoff_at AS route_cutoff_at,
+      zone.id AS zone_id, zone.locality, zone.delivery_day, zone.order_cutoff, location.display_name AS retail_location
     FROM orders
     JOIN deliveries delivery ON delivery.order_id = orders.id
     LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
     LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
     JOIN delivery_zones zone ON zone.id = COALESCE(checkout.delivery_zone_id, subscription.delivery_zone_id)
+    LEFT JOIN delivery_route_slots slot ON slot.id = delivery.route_slot_id
     JOIN retail_locations location ON location.id = orders.source_retail_location_id
     WHERE orders.id = ?
   `).bind(orderId).first();
@@ -632,7 +987,7 @@ export async function getOperationsOrder(request, env, orderId) {
     decryptOptional(row.customer_phone_cipher, row.customer_phone_iv, piiKeyForVersion(env, row.pii_key_version), `order:${orderId}:phone`),
     decryptOptional(row.delivery_address_cipher, row.delivery_address_iv, piiKeyForVersion(env, row.pii_key_version), `order:${orderId}:address`)
   ]);
-  const [items, events] = await Promise.all([
+  const [items, events, routeSlots, custodyMovements] = await Promise.all([
     env.DB.prepare(`
       SELECT sku, product_name, quantity, unit_amount, lot_id
       FROM order_items WHERE order_id = ? ORDER BY product_name
@@ -640,6 +995,21 @@ export async function getOperationsOrder(request, env, orderId) {
     env.DB.prepare(`
       SELECT action, actor_ref, metadata_json, occurred_at
       FROM audit_events WHERE object_ref = ? ORDER BY occurred_at
+    `).bind(orderId).all(),
+    env.DB.prepare(`
+      SELECT slot.id, slot.starts_at, slot.ends_at, slot.cutoff_at, slot.stop_capacity,
+        slot.assigned_employee_ref,
+        (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) AS reserved_stops
+      FROM delivery_route_slots slot
+      WHERE slot.zone_id = ? AND slot.status = 'open' AND slot.starts_at >= ? AND slot.ends_at <= ?
+        AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
+      ORDER BY slot.starts_at LIMIT 20
+    `).bind(row.zone_id, Date.now() + 15 * 60 * 1000, Date.now() + OPERATING_HORIZON_MS).all(),
+    env.DB.prepare(`
+      SELECT id, lot_id, from_bucket, to_bucket, quantity, reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
+      FROM inventory_custody_movements WHERE order_id = ? ORDER BY recorded_at, id
     `).bind(orderId).all()
   ]);
   await env.DB.prepare(`
@@ -657,7 +1027,25 @@ export async function getOperationsOrder(request, env, orderId) {
     serviceZip: row.service_zip,
     ageVerificationRef: row.age_verification_ref,
     retailLocation: row.retail_location,
-    route: { locality: row.locality, deliveryDay: row.delivery_day, orderCutoff: row.order_cutoff },
+    route: {
+      locality: row.locality,
+      deliveryDay: row.delivery_day,
+      orderCutoff: row.order_cutoff,
+      slotId: row.route_slot_id,
+      startsAt: row.route_starts_at,
+      endsAt: row.route_ends_at,
+      cutoffAt: row.route_cutoff_at
+    },
+    availableRouteSlots: (routeSlots.results || []).filter((slot) => new Set(String(env.DELIVERY_EMPLOYEE_REFS || "").split(",").map((value) => value.trim()).filter(Boolean)).has(slot.assigned_employee_ref)).map((slot) => ({
+      id: slot.id,
+      startsAt: slot.starts_at,
+      endsAt: slot.ends_at,
+      cutoffAt: slot.cutoff_at,
+      stopCapacity: Number(slot.stop_capacity),
+      reservedStops: Number(slot.reserved_stops),
+      remainingStops: Math.max(0, Number(slot.stop_capacity) - Number(slot.reserved_stops)),
+      assignedEmployeeRef: slot.assigned_employee_ref
+    })),
     totals: {
       breakdownAvailable: row.payment_breakdown_authority !== "unavailable",
       breakdownAuthority: row.payment_breakdown_authority || null,
@@ -670,6 +1058,18 @@ export async function getOperationsOrder(request, env, orderId) {
       currency: row.currency
     },
     items: items.results || [],
+    inventoryCustody: (custodyMovements.results || []).map((movement) => ({
+      id: movement.id,
+      lotId: movement.lot_id,
+      fromBucket: movement.from_bucket,
+      toBucket: movement.to_bucket,
+      quantity: Number(movement.quantity),
+      reasonCode: movement.reason_code,
+      evidenceRef: movement.evidence_ref,
+      actorRef: movement.actor_ref,
+      occurredAt: movement.occurred_at,
+      recordedAt: movement.recorded_at
+    })),
     delivery: {
       id: row.delivery_id,
       invoiceNumber: row.invoice_number,
@@ -804,13 +1204,16 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       orders.recipient_name_cipher, orders.recipient_name_iv, orders.customer_email_cipher, orders.customer_email_iv,
       orders.pii_key_version AS order_pii_key_version,
       zone.status AS zone_status, zone.effective_at AS zone_effective_at, zone.expires_at AS zone_expires_at,
-      zone.delivery_day,
+      zone.id AS zone_id, zone.delivery_day,
+      slot.id AS route_slot_id, slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at,
+      slot.status AS route_slot_status, slot.assigned_employee_ref AS route_employee_ref,
       location.status AS location_status, location.license_expires_at, location.delivery_permit_expires_at
     FROM deliveries delivery
     JOIN orders ON orders.id = delivery.order_id
     LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
     LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
     JOIN delivery_zones zone ON zone.id = COALESCE(checkout.delivery_zone_id, subscription.delivery_zone_id)
+    LEFT JOIN delivery_route_slots slot ON slot.id = delivery.route_slot_id
     JOIN retail_locations location ON location.id = orders.source_retail_location_id
     WHERE delivery.id = ?
   `).bind(deliveryId).first();
@@ -820,25 +1223,56 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
   }
 
   let statement;
+  let notificationScheduledAt = delivery.scheduled_at;
+  const beforeTransition = [];
+  const afterTransition = [];
   if (action === "schedule") {
     if (!["pending", "failed"].includes(delivery.status)) throw invalidTransition();
-    const employeeRef = validateEmployeeRef(input.employeeRef, env);
-    const scheduledAt = parseTimestamp(input.scheduledAt);
-    if (scheduledAt < now + 15 * 60 * 1000 || scheduledAt > now + OPERATING_HORIZON_MS) {
-      throw httpError(409, "schedule_outside_operating_window", "Choose a time inside the active 14-day operating window.");
+    const requestedSlotId = delivery.status === "failed" ? String(input.routeSlotId || "").trim() : delivery.route_slot_id;
+    if (!/^[A-Za-z0-9._:-]{2,80}$/.test(String(requestedSlotId || ""))) {
+      throw httpError(400, "route_slot_required", "Choose an available attended route slot.");
     }
+    const routeSlot = await env.DB.prepare(`
+      SELECT slot.* FROM delivery_route_slots slot
+      WHERE slot.id = ? AND slot.zone_id = ?
+        AND slot.status IN (${delivery.status === "failed" ? "'open'" : "'open', 'closed'"})
+        AND slot.starts_at >= ? AND slot.ends_at <= ?
+    `).bind(requestedSlotId, delivery.zone_id, now + 15 * 60 * 1000, now + OPERATING_HORIZON_MS).first();
+    if (!routeSlot) throw httpError(409, "route_slot_unavailable", "That attended route is no longer available for this delivery.");
+    const employeeRef = validateEmployeeRef(routeSlot.assigned_employee_ref, env);
+    const scheduledAt = Number(routeSlot.starts_at);
+    notificationScheduledAt = scheduledAt;
     await requireDeliveryAuthorization(delivery, env, scheduledAt);
+    if (delivery.status === "failed") {
+      beforeTransition.push(env.DB.prepare(`
+        INSERT INTO delivery_route_reservations (
+          id, slot_id, checkout_id, order_id, delivery_id, status, hold_expires_at, created_at, updated_at
+        ) SELECT ?, ?, orders.checkout_id, orders.id, delivery.id, 'confirmed', ?, ?, ?
+        FROM deliveries delivery JOIN orders ON orders.id = delivery.order_id
+        WHERE delivery.id = ? AND delivery.status = 'failed' AND orders.checkout_id IS NOT NULL
+      `).bind(crypto.randomUUID(), routeSlot.id, Number(routeSlot.starts_at), now, now, deliveryId));
+    }
     statement = env.DB.prepare(`
       UPDATE deliveries
-      SET status = 'scheduled', assigned_employee_ref = ?, scheduled_at = ?, delivered_at = NULL,
+      SET status = 'scheduled', route_slot_id = ?, assigned_employee_ref = ?, scheduled_at = ?, delivered_at = NULL,
         id_type_checked = NULL, recipient_age_checked_at = NULL, address_verified_at = NULL,
         failed_reason = NULL, updated_at = ?
       WHERE id = ? AND status IN ('pending', 'failed')
         AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status IN ('paid_pending_review', 'failed_delivery'))
-    `).bind(employeeRef, scheduledAt, now, deliveryId);
+        AND EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          JOIN orders ON orders.id = deliveries.order_id
+          WHERE reservation.checkout_id = orders.checkout_id
+            AND reservation.slot_id = ? AND reservation.delivery_id = deliveries.id
+            AND reservation.status = 'confirmed'
+        )
+    `).bind(routeSlot.id, employeeRef, scheduledAt, now, deliveryId, routeSlot.id);
   } else if (action === "start") {
     assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "scheduled") throw invalidTransition();
+    if (!delivery.route_slot_id || now < Number(delivery.route_starts_at) - 60 * 60 * 1000 || now >= Number(delivery.route_ends_at)) {
+      throw httpError(409, "route_dispatch_window_closed", "Begin this attended route no earlier than one hour before its assigned window and before it ends.");
+    }
     await requireDeliveryAuthorization(delivery, env, now);
     statement = env.DB.prepare(`
       UPDATE deliveries SET status = 'out_for_delivery', updated_at = ?
@@ -846,6 +1280,10 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
         AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'scheduled')
     `)
       .bind(now, deliveryId);
+    afterTransition.push(env.DB.prepare(`
+      UPDATE delivery_route_slots SET status = 'in_progress', updated_at = ?
+      WHERE id = ? AND status IN ('open', 'closed')
+    `).bind(now, delivery.route_slot_id));
   } else if (action === "delivered") {
     assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
@@ -861,6 +1299,10 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       WHERE id = ? AND status = 'out_for_delivery'
         AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'out_for_delivery')
     `).bind(now, idType, now, now, now, deliveryId);
+    afterTransition.push(env.DB.prepare(`
+      UPDATE delivery_route_reservations SET status = 'completed', updated_at = ?
+      WHERE delivery_id = ? AND slot_id = ? AND status = 'confirmed'
+    `).bind(now, deliveryId, delivery.route_slot_id));
   } else if (action === "failed") {
     assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
@@ -871,6 +1313,10 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       WHERE id = ? AND status = 'out_for_delivery'
         AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'out_for_delivery')
     `).bind(reason, now, deliveryId);
+    afterTransition.push(env.DB.prepare(`
+      UPDATE delivery_route_reservations SET status = 'failed', updated_at = ?
+      WHERE delivery_id = ? AND slot_id = ? AND status = 'confirmed'
+    `).bind(now, deliveryId, delivery.route_slot_id));
   } else {
     throw httpError(400, "invalid_delivery_action", "Choose a valid delivery action.");
   }
@@ -886,7 +1332,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
   if (!recipientName || !email) throw httpError(409, "delivery_contact_unavailable", "Customer contact details are unavailable. Reconcile this order before changing its route status.");
   const outboxId = crypto.randomUUID();
   const subjectRef = `${delivery.id}:${nextStatus}:${now}`;
-  const scheduledAt = action === "schedule" ? parseTimestamp(input.scheduledAt) : delivery.scheduled_at;
+  const scheduledAt = notificationScheduledAt;
   const encrypted = await encryptText(JSON.stringify({
     template: "snooze-delivery-update",
     email,
@@ -897,8 +1343,11 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     deliveryDay: delivery.delivery_day || null,
     message: deliveryUpdateMessage(nextStatus, scheduledAt)
   }), currentKey, `commerce-outbox:${outboxId}`);
+  const transitionIndex = beforeTransition.length;
   const results = await env.DB.batch([
+    ...beforeTransition,
     statement,
+    ...afterTransition,
     env.DB.prepare(`
       INSERT INTO commerce_outbox (
         id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
@@ -909,7 +1358,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       ON CONFLICT(subject_ref, kind) DO NOTHING
     `).bind(outboxId, subjectRef, encrypted.cipher, encrypted.iv, currentKeyVersion, now, now, deliveryId, nextStatus, now)
   ]);
-  if (Number(results[0]?.meta?.changes || 0) !== 1) throw httpError(409, "delivery_changed", "The delivery changed. Refresh before trying again.");
+  if (Number(results[transitionIndex]?.meta?.changes || 0) !== 1) throw httpError(409, "delivery_changed", "The delivery changed. Refresh before trying again.");
   const stored = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'delivery_update'")
     .bind(subjectRef).first();
   if (stored?.id) ctx?.waitUntil(processCommerceOutbox(env, stored.id));

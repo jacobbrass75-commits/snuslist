@@ -110,6 +110,9 @@ const state = {
     ageVerified: false,
     ageStatus: null,
     route: null,
+    turnstileRequired: false,
+    turnstileSiteKey: null,
+    turnstileToken: "",
     paymentState: "not_started",
     returnState: null
   }
@@ -179,6 +182,8 @@ async function loadStorefront() {
     state.consentVersion = payload.waitlist?.consentVersion || state.consentVersion;
     state.privacyPolicyVersion = payload.commerce?.privacyPolicyVersion || null;
     state.termsVersion = payload.commerce?.termsVersion || null;
+    state.checkout.turnstileRequired = Boolean(payload.commerce?.turnstileSiteKey);
+    state.checkout.turnstileSiteKey = payload.commerce?.turnstileSiteKey || null;
     state.subscriptions.available = payload.subscriptions?.available === true;
     state.subscriptions.termsVersion = payload.subscriptions?.termsVersion || null;
     state.subscriptions.cadenceDays = Number(payload.subscriptions?.cadenceDays) || null;
@@ -186,7 +191,9 @@ async function loadStorefront() {
       state.purchase.mode === "subscription" &&
       (!state.subscriptions.available || state.purchase.termsVersion !== state.subscriptions.termsVersion)
     ) clearPurchaseChoice();
-    if (payload.waitlist?.turnstileSiteKey) setupTurnstile(payload.waitlist.turnstileSiteKey);
+    if (payload.waitlist?.turnstileSiteKey || payload.commerce?.turnstileSiteKey) {
+      setupTurnstile(payload.waitlist?.turnstileSiteKey || payload.commerce?.turnstileSiteKey);
+    }
     state.storefrontLoaded = true;
     renderCatalog(payload.commerce?.message);
   } catch (error) {
@@ -467,6 +474,7 @@ function setupTurnstile(siteKey) {
     try {
       const widgetId = window.turnstile?.render(container, {
         sitekey: siteKey,
+        action: "waitlist",
         theme: "light",
         callback: (token) => {
           document.querySelector('input[name="turnstileToken"]').value = token;
@@ -480,6 +488,7 @@ function setupTurnstile(siteKey) {
         "error-callback": () => showTurnstileError(container, siteKey)
       });
       if (widgetId !== undefined) container.dataset.widgetId = String(widgetId);
+      renderCheckoutTurnstile(siteKey);
     } catch {
       showTurnstileError(container, siteKey);
     }
@@ -496,6 +505,55 @@ function setupTurnstile(siteKey) {
   script.defer = true;
   script.onerror = () => showTurnstileError(container, siteKey);
   document.head.appendChild(script);
+}
+
+function renderCheckoutTurnstile(siteKey = state.checkout.turnstileSiteKey) {
+  const container = document.getElementById("checkout-turnstile-container");
+  if (!container || !siteKey || !state.checkout.turnstileRequired || state.checkout.flowReady || !window.turnstile) return;
+  if (container.dataset.ready) return;
+  container.hidden = false;
+  container.dataset.ready = "true";
+  try {
+    const widgetId = window.turnstile.render(container, {
+      sitekey: siteKey,
+      action: "checkout_flow",
+      theme: "light",
+      callback: (token) => {
+        state.checkout.turnstileToken = token;
+        document.getElementById("checkout-note").textContent = "Secure check complete. Continue when your delivery details are ready.";
+        renderCart();
+      },
+      "expired-callback": () => {
+        state.checkout.turnstileToken = "";
+        renderCart();
+      },
+      "error-callback": () => {
+        state.checkout.turnstileToken = "";
+        container.dataset.ready = "error";
+        document.getElementById("checkout-note").textContent = "Secure checkout protection could not load. No order was submitted.";
+        renderCart();
+      }
+    });
+    if (widgetId !== undefined) container.dataset.widgetId = String(widgetId);
+  } catch {
+    container.dataset.ready = "error";
+    document.getElementById("checkout-note").textContent = "Secure checkout protection could not load. No order was submitted.";
+  }
+}
+
+function resetCheckoutTurnstile() {
+  const container = document.getElementById("checkout-turnstile-container");
+  state.checkout.turnstileToken = "";
+  if (!container) return;
+  try {
+    if (container.dataset.widgetId) window.turnstile?.remove(container.dataset.widgetId);
+  } catch {
+    // The provider can already have removed an expired widget.
+  }
+  container.replaceChildren();
+  delete container.dataset.ready;
+  delete container.dataset.widgetId;
+  if (state.checkout.turnstileRequired && !state.checkout.flowReady) renderCheckoutTurnstile();
 }
 
 function showTurnstileError(container, siteKey) {
@@ -702,8 +760,13 @@ function renderCart() {
 
   const checkoutPanel = document.getElementById("checkout-panel");
   checkoutPanel.hidden = count === 0 || !state.commerceAvailable;
+  if (!checkoutPanel.hidden && state.checkout.turnstileRequired && !state.checkout.flowReady) {
+    renderCheckoutTurnstile();
+  }
   const checkoutButton = document.getElementById("checkout-button");
-  checkoutButton.disabled = count === 0 || !state.commerceAvailable || state.checkout.busy || (monthlyMode && !state.purchase.recurringConsent);
+  checkoutButton.disabled = count === 0 || !state.commerceAvailable || state.checkout.busy ||
+    (monthlyMode && !state.purchase.recurringConsent) ||
+    (state.checkout.turnstileRequired && !state.checkout.flowReady && !state.checkout.turnstileToken);
   checkoutButton.textContent = checkoutButtonLabel();
   document.getElementById("checkout-details-form").setAttribute("aria-busy", String(state.checkout.busy));
   const route = document.getElementById("checkout-route");
@@ -770,8 +833,19 @@ async function handleCheckout() {
     }
     clearCheckoutReturnState();
     if (!state.checkout.flowReady) {
-      const flow = await apiFetch("/checkout/flows", { method: "POST", body: "{}" });
+      if (state.checkout.turnstileRequired && !state.checkout.turnstileToken) {
+        note.textContent = "Complete the secure checkout check before continuing.";
+        state.checkout.busy = false;
+        renderCart();
+        document.getElementById("checkout-turnstile-container")?.focus();
+        return;
+      }
+      const flow = await apiFetch("/checkout/flows", {
+        method: "POST",
+        body: JSON.stringify({ turnstileToken: state.checkout.turnstileToken || null })
+      });
       state.checkout.flowReady = true;
+      resetCheckoutTurnstile();
       state.privacyPolicyVersion = flow.privacyPolicyVersion;
       state.termsVersion = flow.termsVersion;
     }

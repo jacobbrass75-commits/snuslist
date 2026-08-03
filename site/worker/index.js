@@ -34,7 +34,7 @@ import {
   reconcileExpiredStripeCheckouts,
   storefrontCheckoutContext
 } from "./commerce.js";
-import { createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listOperationsOrders, manageOperationsOrderStatusAccess, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, transitionDelivery } from "./operations.js";
+import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, recordInventoryDisposition, recordInventoryLotAdjustment, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, transitionDelivery } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
@@ -129,6 +129,25 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return listOperationsOrders(request, env, url);
   }
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/route-slots`) {
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return listDeliveryRouteSlots(request, env, url);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/route-slots`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return createDeliveryRouteSlot(request, env);
+  }
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/inventory/lots`) {
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return listInventoryLots(request, env, url);
+  }
+  const inventoryLotAdjustmentMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/inventory/lots/([A-Za-z0-9._:-]{2,100})/adjustments$`));
+  if (request.method === "POST" && inventoryLotAdjustmentMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return recordInventoryLotAdjustment(request, env, inventoryLotAdjustmentMatch[1]);
+  }
   const operationsOrderMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/orders/([0-9a-f-]{36})$`, "i"));
   if (request.method === "GET" && operationsOrderMatch) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
@@ -140,6 +159,12 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return manageOperationsOrderStatusAccess(request, env, orderStatusAccessMatch[1], ctx);
   }
+  const inventoryDispositionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/orders/([0-9a-f-]{36})/inventory-dispositions$`, "i"));
+  if (request.method === "POST" && inventoryDispositionMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return recordInventoryDisposition(request, env, inventoryDispositionMatch[1]);
+  }
   const deliveryTransitionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/deliveries/([0-9a-f-]{36})/transitions$`, "i"));
   if (request.method === "POST" && deliveryTransitionMatch) {
     assertSameOrigin(request);
@@ -150,6 +175,8 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/flows`) {
     assertSameOrigin(request);
     await enforceRateLimit(request, env, "checkout-flow", 20, 15 * 60 * 1000);
+    const input = await readJson(request);
+    await verifyTurnstile(input?.turnstileToken, request, env, "checkout_flow");
     return createCheckoutFlow(request, env);
   }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/delivery-grants`) {
@@ -164,6 +191,7 @@ async function routeApi(request, env, ctx, url) {
   }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/checkout/status`) {
     assertSameOrigin(request);
+    await enforceRateLimit(request, env, "checkout-status", 60, 15 * 60 * 1000);
     return checkoutFlowStatus(request, env);
   }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/sessions`) {
@@ -286,6 +314,9 @@ async function storefront(request, env) {
     },
     commerce: {
       available: publicCommerceAvailable,
+      turnstileSiteKey: publicCommerceAvailable && env.REQUIRE_TURNSTILE === "true"
+        ? env.TURNSTILE_SITE_KEY || null
+        : null,
       message: publicCommerceAvailable
         ? "Verified inventory is available."
         : commerce.available
@@ -367,7 +398,7 @@ async function joinWaitlist(request, env, ctx) {
   const input = await readJson(request);
   const data = validateWaitlist(input, settings.marketing_consent_version);
   await enforceRateLimit(request, env, "waitlist", 8, 15 * 60 * 1000);
-  await verifyTurnstile(input.turnstileToken, request, env);
+  await verifyTurnstile(input.turnstileToken, request, env, "waitlist");
   if (data.website) return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
 
   if (!env.EMAIL_PROVIDER_ENDPOINT || !env.EMAIL_PROVIDER_TOKEN || !env.PUBLIC_ORIGIN) {
@@ -626,9 +657,9 @@ async function enforceRateLimit(request, env, scope, limit, windowMs) {
   if (Number(row?.hits || 0) > limit) throw httpError(429, "rate_limited", "Too many requests. Try again later.");
 }
 
-async function verifyTurnstile(token, request, env) {
+async function verifyTurnstile(token, request, env, expectedAction = null) {
   if (!env.TURNSTILE_SECRET_KEY) {
-    if (env.REQUIRE_TURNSTILE === "true") throw httpError(503, "bot_protection_unconfigured", "Signup is temporarily unavailable.");
+    if (env.REQUIRE_TURNSTILE === "true") throw httpError(503, "bot_protection_unconfigured", "Secure request protection is temporarily unavailable.");
     return;
   }
   if (!token) throw httpError(400, "bot_check_required", "Complete the anti-bot check.");
@@ -643,7 +674,18 @@ async function verifyTurnstile(token, request, env) {
     body
   });
   const result = response.ok ? await response.json() : { success: false };
-  if (!result.success) throw httpError(400, "bot_check_failed", "The anti-bot check failed. Try again.");
+  let expectedHostname;
+  try {
+    expectedHostname = new URL(env.PUBLIC_ORIGIN || request.url).hostname.toLowerCase();
+  } catch {
+    throw httpError(503, "bot_protection_unconfigured", "Secure request protection is temporarily unavailable.");
+  }
+  const resultHostname = String(result.hostname || "").toLowerCase();
+  if (
+    !result.success ||
+    (expectedAction && result.action !== expectedAction) ||
+    (expectedAction && resultHostname !== expectedHostname)
+  ) throw httpError(400, "bot_check_failed", "The anti-bot check failed. Try again.");
 }
 
 async function runMaintenance(env, ctx) {
@@ -666,9 +708,14 @@ async function runMaintenance(env, ctx) {
       env.DB.prepare("UPDATE checkout_flows SET status = 'expired', last_seen_at = ? WHERE status IN ('active', 'checkout_created') AND expires_at <= ?").bind(now, now),
       env.DB.prepare("UPDATE verification_grants SET status = 'expired' WHERE status IN ('pending', 'verified') AND expires_at <= ?").bind(now),
         env.DB.prepare("UPDATE verification_grants SET payload_cipher = NULL, payload_iv = NULL WHERE kind = 'delivery' AND status IN ('failed', 'expired') AND payload_cipher IS NOT NULL"),
-        env.DB.prepare(`
+      env.DB.prepare(`
           UPDATE inventory_reservations SET status = 'expired', released_at = ?
           WHERE status = 'reserved' AND expires_at <= ?
+            AND checkout_id IN (SELECT id FROM checkout_attempts WHERE status = 'expired')
+        `).bind(now, now),
+      env.DB.prepare(`
+          UPDATE delivery_route_reservations SET status = 'expired', updated_at = ?
+          WHERE status = 'held' AND hold_expires_at <= ?
             AND checkout_id IN (SELECT id FROM checkout_attempts WHERE status = 'expired')
         `).bind(now, now),
       env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'pending' AND confirmation_expires_at <= ?").bind(now),

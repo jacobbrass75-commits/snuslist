@@ -151,6 +151,31 @@ export const deliveryZones = sqliteTable(
   ]
 );
 
+export const deliveryRouteSlots = sqliteTable(
+  "delivery_route_slots",
+  {
+    id: text("id").primaryKey(),
+    zoneId: text("zone_id").notNull().references(() => deliveryZones.id),
+    startsAt: integer("starts_at", { mode: "timestamp_ms" }).notNull(),
+    endsAt: integer("ends_at", { mode: "timestamp_ms" }).notNull(),
+    cutoffAt: integer("cutoff_at", { mode: "timestamp_ms" }).notNull(),
+    stopCapacity: integer("stop_capacity").notNull(),
+    status: text("status").notNull().default("draft"),
+    assignedEmployeeRef: text("assigned_employee_ref").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    ...timestamps
+  },
+  (table) => [
+    index("idx_route_slots_zone_window").on(table.zoneId, table.status, table.cutoffAt, table.startsAt),
+    index("idx_route_slots_employee_window").on(table.assignedEmployeeRef, table.status, table.startsAt, table.endsAt),
+    uniqueIndex("uq_route_slots_idempotency").on(table.idempotencyKey),
+    check("ck_route_slot_window", sql`${table.cutoffAt} < ${table.startsAt} AND ${table.startsAt} < ${table.endsAt}`),
+    check("ck_route_slot_capacity", sql`${table.stopCapacity} BETWEEN 1 AND 100`),
+    check("ck_route_slot_status", sql`${table.status} IN ('draft', 'open', 'closed', 'in_progress', 'completed', 'cancelled')`)
+  ]
+);
+
 export const catalogSkus = sqliteTable(
   "catalog_skus",
   {
@@ -257,6 +282,7 @@ export const verificationGrants = sqliteTable(
     callbackStateHash: text("callback_state_hash"),
     status: text("status").notNull().default("pending"),
     zoneId: text("zone_id").references(() => deliveryZones.id),
+    routeSlotId: text("route_slot_id").references(() => deliveryRouteSlots.id),
     payloadKeyVersion: integer("payload_key_version"),
     payloadCipher: text("payload_cipher"),
     payloadIv: text("payload_iv"),
@@ -283,6 +309,7 @@ export const checkoutAttempts = sqliteTable(
     ageGrantId: text("age_grant_id").notNull().references(() => verificationGrants.id),
     deliveryGrantId: text("delivery_grant_id").notNull().references(() => verificationGrants.id),
     deliveryZoneId: text("delivery_zone_id").notNull().references(() => deliveryZones.id),
+    routeSlotId: text("route_slot_id").references(() => deliveryRouteSlots.id),
     retailLocationId: text("retail_location_id").notNull().references(() => retailLocations.id),
     idempotencyHash: text("idempotency_hash").notNull(),
     requestFingerprint: text("request_fingerprint").notNull(),
@@ -578,6 +605,7 @@ export const deliveries = sqliteTable(
     orderId: text("order_id").notNull().references(() => orders.id),
     invoiceNumber: text("invoice_number").notNull(),
     orderReceivedAt: integer("order_received_at", { mode: "timestamp_ms" }).notNull(),
+    routeSlotId: text("route_slot_id").references(() => deliveryRouteSlots.id),
     assignedEmployeeRef: text("assigned_employee_ref"),
     scheduledAt: integer("scheduled_at", { mode: "timestamp_ms" }),
     deliveredAt: integer("delivered_at", { mode: "timestamp_ms" }),
@@ -597,6 +625,79 @@ export const deliveries = sqliteTable(
     uniqueIndex("uq_deliveries_invoice").on(table.invoiceNumber),
     index("idx_deliveries_status_scheduled").on(table.status, table.scheduledAt),
     check("ck_deliveries_status", sql`${table.status} IN ('pending', 'scheduled', 'out_for_delivery', 'delivered', 'failed', 'cancelled')`)
+  ]
+);
+
+export const deliveryRouteReservations = sqliteTable(
+  "delivery_route_reservations",
+  {
+    id: text("id").primaryKey(),
+    slotId: text("slot_id").notNull().references(() => deliveryRouteSlots.id),
+    checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id, { onDelete: "cascade" }),
+    orderId: text("order_id").references(() => orders.id),
+    deliveryId: text("delivery_id").references(() => deliveries.id),
+    status: text("status").notNull().default("held"),
+    holdExpiresAt: integer("hold_expires_at", { mode: "timestamp_ms" }).notNull(),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("uq_route_reservation_checkout_slot").on(table.checkoutId, table.slotId),
+    index("idx_route_reservations_slot_status").on(table.slotId, table.status, table.holdExpiresAt),
+    check("ck_route_reservation_status", sql`${table.status} IN ('held', 'confirmed', 'released', 'expired', 'completed', 'failed', 'cancelled')`),
+    check("ck_route_reservation_expiry", sql`${table.holdExpiresAt} > ${table.createdAt}`)
+  ]
+);
+
+export const inventoryCustodyMovements = sqliteTable(
+  "inventory_custody_movements",
+  {
+    id: text("id").primaryKey(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    payloadDigest: text("payload_digest").notNull(),
+    orderId: text("order_id").notNull().references(() => orders.id),
+    lotId: text("lot_id").notNull().references(() => inventoryLots.id),
+    fromBucket: text("from_bucket").notNull(),
+    toBucket: text("to_bucket").notNull(),
+    quantity: integer("quantity").notNull(),
+    reasonCode: text("reason_code").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    actorRef: text("actor_ref").notNull(),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_inventory_custody_idempotency").on(table.idempotencyKey),
+    index("idx_inventory_custody_order_lot").on(table.orderId, table.lotId, table.recordedAt),
+    index("idx_inventory_custody_bucket").on(table.toBucket, table.recordedAt),
+    check("ck_inventory_custody_quantity", sql`${table.quantity} > 0`),
+    check("ck_inventory_custody_transition", sql`
+      (${table.fromBucket} = 'allocated' AND ${table.toBucket} IN ('quarantine', 'damaged', 'destroyed', 'returned_supplier', 'not_recovered'))
+      OR (${table.fromBucket} = 'customer' AND ${table.toBucket} = 'quarantine')
+      OR (${table.fromBucket} = 'quarantine' AND ${table.toBucket} IN ('available', 'damaged', 'destroyed', 'returned_supplier'))
+    `)
+  ]
+);
+
+export const inventoryLotAdjustments = sqliteTable(
+  "inventory_lot_adjustments",
+  {
+    id: text("id").primaryKey(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    payloadDigest: text("payload_digest").notNull(),
+    lotId: text("lot_id").notNull().references(() => inventoryLots.id),
+    kind: text("kind").notNull(),
+    quantity: integer("quantity").notNull(),
+    reasonCode: text("reason_code").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    actorRef: text("actor_ref").notNull(),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_inventory_lot_adjustment_idempotency").on(table.idempotencyKey),
+    index("idx_inventory_lot_adjustment_lot").on(table.lotId, table.recordedAt),
+    check("ck_inventory_adjustment_kind", sql`${table.kind} IN ('damage', 'destroy', 'expire', 'count_decrease', 'count_increase')`),
+    check("ck_inventory_adjustment_quantity", sql`${table.quantity} > 0`)
   ]
 );
 

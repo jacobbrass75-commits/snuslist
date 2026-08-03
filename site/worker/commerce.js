@@ -42,6 +42,32 @@ const PROVIDER_SESSION_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
 const PAYMENT_EVENT_PAYLOAD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const WEBHOOK_ROTATION_MAX_OVERLAP_MS = 7 * 24 * 60 * 60 * 1000;
+
+function validWebhookRotation(currentSecret, previousSecret, previousExpiresAt, now = Date.now()) {
+  const previous = String(previousSecret || "");
+  const expiryConfigured = String(previousExpiresAt || "").trim();
+  if (!previous && !expiryConfigured) return true;
+  if (!previous || !expiryConfigured || previous === String(currentSecret || "")) return false;
+  const expiresAt = parseWebhookRotationExpiry(expiryConfigured);
+  return Number.isFinite(expiresAt) && expiresAt > now && expiresAt <= now + WEBHOOK_ROTATION_MAX_OVERLAP_MS;
+}
+
+async function verifyRotatingTimedSignature(payload, signatureHeader, currentSecret, previousSecret, previousExpiresAt) {
+  if (currentSecret && await verifyTimedSignature(payload, signatureHeader, currentSecret)) return true;
+  const previous = String(previousSecret || "");
+  if (!previous || previous === String(currentSecret || "")) return false;
+  const expiresAt = parseWebhookRotationExpiry(previousExpiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+  return verifyTimedSignature(payload, signatureHeader, previous);
+}
+
+function parseWebhookRotationExpiry(value) {
+  const text = String(value || "").trim();
+  if (!text) return NaN;
+  const numeric = Number(text);
+  return Number.isFinite(numeric) ? numeric : Date.parse(text);
+}
 
 export async function getCommerceState(env, now = Date.now(), requiredThrough = now, reservedCheckoutId = null) {
   const operationalThrough = Math.max(requiredThrough, now + DELIVERY_OPERATING_HORIZON_MS);
@@ -58,6 +84,13 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   ];
   if (env.LIVE_CHECKOUT_ENABLED !== "true") return { available: false, reason: "kill_switch" };
   if (requiredEnv.some((key) => !env[key])) return { available: false, reason: "adapter_configuration" };
+  if (env.REQUIRE_TURNSTILE === "true" && (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY)) {
+    return { available: false, reason: "bot_protection" };
+  }
+  if (
+    !validWebhookRotation(env.PAYMENT_WEBHOOK_SECRET, env.PAYMENT_WEBHOOK_SECRET_PREVIOUS, env.PAYMENT_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT, now) ||
+    !validWebhookRotation(env.AGE_VERIFICATION_WEBHOOK_SECRET, env.AGE_VERIFICATION_WEBHOOK_SECRET_PREVIOUS, env.AGE_VERIFICATION_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT, now)
+  ) return { available: false, reason: "webhook_secret_rotation" };
   if (env.PAYMENT_PROVIDER !== "stripe") return { available: false, reason: "unsupported_payment_provider" };
   const expectedMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : null;
   if (expectedMode === "test" && env.ALLOW_TEST_CHECKOUT !== "true") return { available: false, reason: "test_checkout_switch" };
@@ -155,12 +188,32 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   `).bind(env.SOURCE_RETAIL_LOCATION_ID, operationalThrough, operationalThrough).first();
   if (!location) return { available: false, reason: "retail_location" };
 
+  const employeeRefs = deliveryEmployeeRefs(env);
   const route = await env.DB.prepare(`
-    SELECT id FROM delivery_zones
-    WHERE retail_location_id = ? AND status = 'active' AND effective_at <= ?
-      AND (expires_at IS NULL OR expires_at > ?)
-    LIMIT 1
-  `).bind(location.id, now, operationalThrough).first();
+    SELECT zone.id, slot.id AS route_slot_id, slot.starts_at, slot.ends_at, slot.cutoff_at
+    FROM delivery_zones zone
+    JOIN delivery_route_slots slot ON slot.zone_id = zone.id
+    WHERE zone.retail_location_id = ? AND zone.status = 'active' AND zone.effective_at <= ?
+      AND (zone.expires_at IS NULL OR zone.expires_at > ?)
+      AND slot.ends_at <= ? AND slot.assigned_employee_ref IN (${employeeRefs.map(() => "?").join(",")})
+      AND (
+        (? IS NOT NULL AND EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          WHERE reservation.checkout_id = ? AND reservation.slot_id = slot.id
+            AND reservation.status IN ('held', 'confirmed')
+        ))
+        OR (
+          slot.status = 'open' AND slot.cutoff_at >= ? AND slot.starts_at > ?
+          AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
+            WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
+        )
+      )
+    ORDER BY slot.starts_at LIMIT 1
+  `).bind(
+    location.id, now, operationalThrough, operationalThrough,
+    ...employeeRefs, reservedCheckoutId, reservedCheckoutId,
+    now + SESSION_TTL_MS + RESERVATION_GRACE_MS, now + SESSION_TTL_MS + RESERVATION_GRACE_MS
+  ).first();
   if (!route) return { available: false, reason: "service_zone" };
 
   const saleable = await env.DB.prepare(`
@@ -316,6 +369,18 @@ export async function createDeliveryGrant(request, env) {
   }
   const expiresAt = Math.min(providerExpiresAt, flow.expires_at);
   if (expiresAt <= now + SESSION_TTL_MS) throw httpError(502, "delivery_grant_too_short", "Address verification did not remain valid long enough. Try again.");
+  const routeSlots = await env.DB.prepare(`
+    SELECT slot.id, slot.starts_at, slot.ends_at, slot.cutoff_at, slot.assigned_employee_ref
+    FROM delivery_route_slots slot
+    WHERE slot.zone_id = ? AND slot.status = 'open'
+      AND slot.cutoff_at >= ? AND slot.starts_at > ?
+      AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
+        WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
+    ORDER BY slot.starts_at LIMIT 12
+  `).bind(zone.id, expiresAt + RESERVATION_GRACE_MS, expiresAt + RESERVATION_GRACE_MS).all();
+  const eligibleEmployees = new Set(deliveryEmployeeRefs(env));
+  const routeSlot = (routeSlots.results || []).find((slot) => eligibleEmployees.has(slot.assigned_employee_ref));
+  if (!routeSlot) throw httpError(409, "route_capacity_unavailable", "No attended Boulder route has capacity inside this checkout window. Try again later.");
   const payload = { ...details, address: normalized };
   const encrypted = await encryptText(JSON.stringify(payload), env.PII_ENCRYPTION_KEY, grantAad(flow.id, grantId, "delivery"));
   const providerRef = boundedProviderRef(adapterResult.reference);
@@ -324,11 +389,11 @@ export async function createDeliveryGrant(request, env) {
       .bind(flow.id),
     env.DB.prepare(`
       INSERT INTO verification_grants (
-        id, flow_id, kind, provider, provider_ref, status, zone_id, payload_key_version, payload_cipher, payload_iv,
+        id, flow_id, kind, provider, provider_ref, status, zone_id, route_slot_id, payload_key_version, payload_cipher, payload_iv,
         result_digest, verified_at, expires_at
-      ) VALUES (?, ?, 'delivery', ?, ?, 'verified', ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, 'delivery', ?, ?, 'verified', ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
-      grantId, flow.id, env.DELIVERY_VERIFICATION_PROVIDER, providerRef, zone.id,
+      grantId, flow.id, env.DELIVERY_VERIFICATION_PROVIDER, providerRef, zone.id, routeSlot.id,
       Number(env.PII_KEY_VERSION || 1), encrypted.cipher, encrypted.iv,
       await sha256(JSON.stringify({ reference: providerRef, address: normalized })), now, expiresAt
     ),
@@ -343,6 +408,8 @@ export async function createDeliveryGrant(request, env) {
       locality: zone.locality,
       deliveryDay: zone.delivery_day,
       orderCutoff: zone.order_cutoff,
+      scheduledStart: routeSlot.starts_at,
+      scheduledEnd: routeSlot.ends_at,
       deliveryFeeAmount: zone.delivery_fee_amount,
       currency: "usd"
     },
@@ -426,7 +493,13 @@ export async function createAgeGrant(request, env) {
 export async function handleAgeWebhook(request, env) {
   const rawBody = await readRawBody(request);
   const signature = request.headers.get("X-Snooze-Signature");
-  if (!await verifyTimedSignature(rawBody, signature, env.AGE_VERIFICATION_WEBHOOK_SECRET)) {
+  if (!await verifyRotatingTimedSignature(
+    rawBody,
+    signature,
+    env.AGE_VERIFICATION_WEBHOOK_SECRET,
+    env.AGE_VERIFICATION_WEBHOOK_SECRET_PREVIOUS,
+    env.AGE_VERIFICATION_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT
+  )) {
     throw httpError(400, "invalid_webhook_signature", "Invalid signature.");
   }
   let event;
@@ -607,6 +680,7 @@ export async function createPaymentSession(request, env) {
     ageGrantId: grants.age.id,
     deliveryGrantId: grants.delivery.id,
     deliveryZoneId: grants.delivery.zone_id,
+    routeSlotId: grants.delivery.route_slot_id,
     privacyPolicyVersion: commerce.privacyPolicyVersion,
     termsVersion: commerce.termsVersion
   }));
@@ -625,6 +699,7 @@ export async function createPaymentSession(request, env) {
       age_grant_id: grants.age.id,
       delivery_grant_id: grants.delivery.id,
       delivery_zone_id: grants.delivery.zone_id,
+      route_slot_id: grants.delivery.route_slot_id,
       retail_location_id: grants.delivery.retail_location_id,
       idempotency_hash: idempotencyHash,
       request_fingerprint: fingerprint,
@@ -634,19 +709,26 @@ export async function createPaymentSession(request, env) {
     };
     const statements = [env.DB.prepare(`
       INSERT INTO checkout_attempts (
-        id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, retail_location_id,
+        id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, route_slot_id, retail_location_id,
         idempotency_hash, request_fingerprint, promotion_id, promotion_code, promotion_coupon_ref,
         promotion_config_digest, recurring_consent_at, subscription_terms_version, payment_provider, status, mode,
         subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
         privacy_policy_version, terms_version, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, ?, 0, ?, 'usd', ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, ?, 0, ?, 'usd', ?, ?, ?, ?, ?)
     `).bind(
-      attempt.id, flow.id, grants.age.id, grants.delivery.id, grants.delivery.zone_id, grants.delivery.retail_location_id,
+      attempt.id, flow.id, grants.age.id, grants.delivery.id, grants.delivery.zone_id, grants.delivery.route_slot_id, grants.delivery.retail_location_id,
       idempotencyHash, fingerprint, promotion?.id || null, promotion?.code || null, promotion?.stripeCouponRef || null,
       promotion?.configurationDigest || null, cart.mode === "subscription" ? now : null, cart.subscriptionTermsVersion,
       env.PAYMENT_PROVIDER, cart.mode, subtotalAmount, discountAmount,
       deliveryAmount, totalAmount,
       commerce.privacyPolicyVersion, commerce.termsVersion, now, now, sessionExpiresAt
+    ), env.DB.prepare(`
+      INSERT INTO delivery_route_reservations (
+        id, slot_id, checkout_id, status, hold_expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, 'held', ?, ?, ?)
+    `).bind(
+      crypto.randomUUID(), grants.delivery.route_slot_id, attempt.id,
+      sessionExpiresAt + RESERVATION_GRACE_MS, now, now
     )];
     for (const line of catalog) {
       statements.push(env.DB.prepare(`
@@ -671,6 +753,9 @@ export async function createPaymentSession(request, env) {
       const message = String(error?.message || error);
       if (/inventory_unavailable/i.test(message)) {
         throw httpError(409, "inventory_changed", "An item just sold out. Refresh your cart.");
+      }
+      if (/route_capacity_unavailable/i.test(message)) {
+        throw httpError(409, "route_capacity_unavailable", "That attended route just filled. Verify the delivery address again for another route.");
       }
       if (!/checkout_attempts\.flow_id|uq_checkout_flow/i.test(message)) throw error;
       const winningAttempt = await findReservedCheckoutAttempt(flow.id, env, now);
@@ -760,6 +845,13 @@ export async function createPaymentSession(request, env) {
         env.DB.prepare(`
           UPDATE inventory_reservations SET status = 'released', released_at = ?
           WHERE checkout_id = ? AND status = 'reserved' AND EXISTS (
+            SELECT 1 FROM checkout_attempts
+            WHERE id = ? AND status = 'failed' AND provider_last_error_code = ? AND updated_at = ?
+          )
+        `).bind(failedAt, attempt.id, attempt.id, errorCode, failedAt),
+        env.DB.prepare(`
+          UPDATE delivery_route_reservations SET status = 'released', updated_at = ?
+          WHERE checkout_id = ? AND status = 'held' AND EXISTS (
             SELECT 1 FROM checkout_attempts
             WHERE id = ? AND status = 'failed' AND provider_last_error_code = ? AND updated_at = ?
           )
@@ -988,6 +1080,13 @@ async function dispatchPreparedPaymentSession(checkoutId, env, options = {}) {
         )
       `).bind(failedAt, checkoutId, checkoutId, errorCode, failedAt),
       env.DB.prepare(`
+        UPDATE delivery_route_reservations SET status = 'released', updated_at = ?
+        WHERE checkout_id = ? AND status = 'held' AND EXISTS (
+          SELECT 1 FROM checkout_attempts
+          WHERE id = ? AND status = 'failed' AND provider_last_error_code = ? AND updated_at = ?
+        )
+      `).bind(failedAt, checkoutId, checkoutId, errorCode, failedAt),
+      env.DB.prepare(`
         UPDATE checkout_flows SET status = 'cancelled', last_seen_at = ?
         WHERE id = ? AND status = 'active' AND EXISTS (
           SELECT 1 FROM checkout_attempts
@@ -1058,7 +1157,13 @@ async function dispatchPreparedPaymentSession(checkoutId, env, options = {}) {
 export async function handleStripeWebhook(request, env, ctx) {
   if (!env.PAYMENT_WEBHOOK_SECRET) throw httpError(503, "webhook_unconfigured", "Webhook unavailable.");
   const rawBody = await readRawBody(request);
-  if (!await verifyTimedSignature(rawBody, request.headers.get("Stripe-Signature"), env.PAYMENT_WEBHOOK_SECRET)) {
+  if (!await verifyRotatingTimedSignature(
+    rawBody,
+    request.headers.get("Stripe-Signature"),
+    env.PAYMENT_WEBHOOK_SECRET,
+    env.PAYMENT_WEBHOOK_SECRET_PREVIOUS,
+    env.PAYMENT_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT
+  )) {
     throw httpError(400, "invalid_webhook_signature", "Invalid signature.");
   }
   let event;
@@ -1800,6 +1905,7 @@ async function fulfillStripeCheckout(event, env) {
     grantAad(attempt.flow_id, attempt.delivery_grant_id, "delivery")
   ));
   const orderId = crypto.randomUUID();
+  const deliveryId = crypto.randomUUID();
   const subscriptionId = isSubscription ? crypto.randomUUID() : null;
   const manageToken = isSubscription ? randomToken() : null;
   const manageTokenHash = isSubscription ? await sha256(manageToken) : null;
@@ -1911,13 +2017,18 @@ async function fulfillStripeCheckout(event, env) {
       `).bind(orderId, attempt.id),
       env.DB.prepare(`
         INSERT INTO deliveries (
-          id, order_id, invoice_number, order_received_at, status, delivery_address_cipher, delivery_address_iv,
+          id, order_id, invoice_number, order_received_at, route_slot_id, status, delivery_address_cipher, delivery_address_iv,
           pii_key_version, created_at, updated_at, retention_delete_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
       `).bind(
-        crypto.randomUUID(), orderId, invoiceNumber, attempt.created_at, addressEncrypted.cipher, addressEncrypted.iv,
+        deliveryId, orderId, invoiceNumber, attempt.created_at, attempt.route_slot_id, addressEncrypted.cipher, addressEncrypted.iv,
         Number(env.PII_KEY_VERSION || 1), now, now, now + RETENTION_MS
       ),
+      env.DB.prepare(`
+        UPDATE delivery_route_reservations
+        SET status = 'confirmed', order_id = ?, delivery_id = ?, updated_at = ?
+        WHERE checkout_id = ? AND slot_id = ? AND status = 'held'
+      `).bind(orderId, deliveryId, now, attempt.id, attempt.route_slot_id),
       env.DB.prepare(`
         INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
         VALUES (?, ?, ?, 'email', ?, ?)
@@ -2222,13 +2333,18 @@ async function markPaidException(checkoutId, eventId, code, env, session = null)
     `).bind(orderId, checkoutId),
     env.DB.prepare(`
       INSERT INTO deliveries (
-        id, order_id, invoice_number, order_received_at, status, failed_reason,
+        id, order_id, invoice_number, order_received_at, route_slot_id, status, failed_reason,
         delivery_address_cipher, delivery_address_iv, pii_key_version, created_at, updated_at, retention_delete_at
-      ) VALUES (?, ?, ?, ?, 'cancelled', ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, 'cancelled', ?, ?, ?, ?, ?, ?, ?)
     `).bind(
-      deliveryId, orderId, invoiceNumber, attempt.created_at, normalizedCode,
+      deliveryId, orderId, invoiceNumber, attempt.created_at, attempt.route_slot_id, normalizedCode,
       addressEncrypted.cipher, addressEncrypted.iv, Number(env.PII_KEY_VERSION || 1), now, now, now + RETENTION_MS
     ),
+    env.DB.prepare(`
+      UPDATE delivery_route_reservations
+      SET status = 'cancelled', order_id = ?, delivery_id = ?, updated_at = ?
+      WHERE checkout_id = ? AND slot_id = ? AND status = 'held'
+    `).bind(orderId, deliveryId, now, checkoutId, attempt.route_slot_id),
     env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, ?, 'checkout.paid_exception', 'checkout', ?, ?, ?)")
       .bind(crypto.randomUUID(), eventId ? "payment:webhook" : "system:maintenance", checkoutId, JSON.stringify({ eventId, code: normalizedCode, orderId }), now),
     env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, ?, 'order.paid_exception', 'order', ?, ?, ?)")
@@ -2322,6 +2438,8 @@ async function recordUnmaterializedPaidException(
       WHERE id = ? AND status IN ('creating', 'created', 'expired', 'failed')
     `).bind(providerPaymentRef, now, attempt.id),
     env.DB.prepare("UPDATE inventory_reservations SET status = 'consumed', consumed_at = ? WHERE checkout_id = ? AND status = 'reserved'")
+      .bind(now, attempt.id),
+    env.DB.prepare("UPDATE delivery_route_reservations SET status = 'released', updated_at = ? WHERE checkout_id = ? AND status = 'held'")
       .bind(now, attempt.id),
     env.DB.prepare(`
       UPDATE verification_grants
@@ -2480,6 +2598,8 @@ export async function reconcileExpiredStripeCheckouts(env, now = Date.now()) {
       await env.DB.batch([
         env.DB.prepare("UPDATE inventory_reservations SET status = 'expired', released_at = ? WHERE checkout_id = ? AND status = 'reserved' AND expires_at <= ?")
           .bind(now, attempt.id, now),
+        env.DB.prepare("UPDATE delivery_route_reservations SET status = 'expired', updated_at = ? WHERE checkout_id = ? AND status = 'held' AND hold_expires_at <= ?")
+          .bind(now, attempt.id, now),
         env.DB.prepare("UPDATE checkout_attempts SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'created'")
           .bind(now, attempt.id),
         env.DB.prepare("UPDATE checkout_flows SET status = 'expired', last_seen_at = ? WHERE id = ? AND status = 'checkout_created'")
@@ -2534,6 +2654,13 @@ export async function expireAbandonedCreatingCheckouts(env, now = Date.now()) {
       env.DB.prepare(`
         UPDATE inventory_reservations SET status = 'expired', released_at = ?
         WHERE checkout_id = ? AND status = 'reserved' AND expires_at <= ? AND EXISTS (
+          SELECT 1 FROM checkout_attempts
+          WHERE id = ? AND status = 'expired' AND provider_last_error_code = 'local_creation_abandoned' AND updated_at = ?
+        )
+      `).bind(now, attempt.id, now, attempt.id, now),
+      env.DB.prepare(`
+        UPDATE delivery_route_reservations SET status = 'expired', updated_at = ?
+        WHERE checkout_id = ? AND status = 'held' AND hold_expires_at <= ? AND EXISTS (
           SELECT 1 FROM checkout_attempts
           WHERE id = ? AND status = 'expired' AND provider_last_error_code = 'local_creation_abandoned' AND updated_at = ?
         )
@@ -2604,6 +2731,8 @@ async function closeFailedCheckout(event, env) {
     env.DB.prepare("UPDATE checkout_attempts SET status = ?, updated_at = ? WHERE id = ? AND status IN ('creating', 'created')")
       .bind(event.type === "checkout.session.expired" ? "expired" : "failed", now, attempt.id),
     env.DB.prepare("UPDATE inventory_reservations SET status = ?, released_at = ? WHERE checkout_id = ? AND status = 'reserved'")
+      .bind(event.type === "checkout.session.expired" ? "expired" : "released", now, attempt.id),
+    env.DB.prepare("UPDATE delivery_route_reservations SET status = ?, updated_at = ? WHERE checkout_id = ? AND status = 'held'")
       .bind(event.type === "checkout.session.expired" ? "expired" : "released", now, attempt.id),
     env.DB.prepare("UPDATE checkout_flows SET status = ?, last_seen_at = ? WHERE id = ? AND status IN ('active', 'checkout_created')")
       .bind(event.type === "checkout.session.expired" ? "expired" : "cancelled", now, attempt.flow_id),
@@ -2950,18 +3079,36 @@ async function requireVerifiedGrants(flowId, env, grantValidThrough, operational
   `).bind(flowId, grantValidThrough).all();
   const age = (grants.results || []).find((grant) => grant.kind === "age");
   const delivery = (grants.results || []).find((grant) => grant.kind === "delivery");
-  if (!age || !delivery || !delivery.zone_id || !delivery.payload_cipher) {
+  if (!age || !delivery || !delivery.zone_id || !delivery.route_slot_id || !delivery.payload_cipher) {
     throw httpError(428, "verification_required", "Complete address and identity verification before checkout.");
   }
   if (age.provider !== env.AGE_VERIFICATION_PROVIDER || delivery.provider !== env.DELIVERY_VERIFICATION_PROVIDER) {
     throw httpError(428, "verification_provider_changed", "Verification settings changed. Verify again.");
   }
   const zone = await env.DB.prepare(`
-    SELECT zone.id FROM delivery_zones zone JOIN retail_locations location ON location.id = zone.retail_location_id
+    SELECT zone.id FROM delivery_zones zone
+    JOIN retail_locations location ON location.id = zone.retail_location_id
+    JOIN delivery_route_slots slot ON slot.id = ? AND slot.zone_id = zone.id
     WHERE zone.id = ? AND zone.status = 'active' AND zone.effective_at <= ?
       AND (zone.expires_at IS NULL OR zone.expires_at > ?)
       AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
-  `).bind(delivery.zone_id, Date.now(), operationalThrough, operationalThrough, operationalThrough).first();
+      AND (
+        EXISTS (
+          SELECT 1 FROM checkout_attempts checkout
+          JOIN delivery_route_reservations reservation ON reservation.checkout_id = checkout.id
+          WHERE checkout.flow_id = ? AND checkout.route_slot_id = slot.id
+            AND reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')
+        )
+        OR (
+          slot.status = 'open' AND slot.cutoff_at >= ? AND slot.starts_at > ?
+          AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
+            WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
+        )
+      )
+  `).bind(
+    delivery.route_slot_id, delivery.zone_id, Date.now(), operationalThrough, operationalThrough, operationalThrough,
+    flowId, grantValidThrough + RESERVATION_GRACE_MS, grantValidThrough + RESERVATION_GRACE_MS
+  ).first();
   if (!zone) throw httpError(428, "delivery_grant_expired", "The delivery route changed. Verify the address again.");
   return { age, delivery };
 }
@@ -3072,11 +3219,17 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
       FROM checkout_attempts checkout
       JOIN retail_locations location ON location.id = checkout.retail_location_id
       JOIN delivery_zones zone ON zone.id = checkout.delivery_zone_id
+      JOIN delivery_route_reservations route_reservation ON route_reservation.checkout_id = checkout.id
+        AND route_reservation.slot_id = checkout.route_slot_id
+      JOIN delivery_route_slots route_slot ON route_slot.id = checkout.route_slot_id
+        AND route_slot.zone_id = zone.id
       WHERE checkout.id = ? AND checkout.status = 'created'
         AND location.status = 'active'
         AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
         AND zone.retail_location_id = location.id AND zone.status = 'active'
         AND zone.effective_at <= ? AND (zone.expires_at IS NULL OR zone.expires_at > ?)
+        AND route_reservation.status = 'held' AND route_reservation.hold_expires_at >= ?
+        AND route_slot.status IN ('open', 'closed') AND route_slot.starts_at > ?
         AND EXISTS (SELECT 1 FROM checkout_lines WHERE checkout_id = checkout.id)
         AND NOT EXISTS (
           SELECT 1
@@ -3108,7 +3261,7 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
     `).bind(
       attempt.id,
       operationalThrough, operationalThrough,
-      now, operationalThrough,
+      now, operationalThrough, now, now,
       operationalThrough, operationalThrough, operationalThrough
     ).first()
   ]);

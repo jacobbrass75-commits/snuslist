@@ -362,8 +362,9 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
     body: { action: "schedule", employeeRef: "driver-monthly-1", scheduledAt: Date.now() + 60 * 60 * 1000 }
   });
-  assert.equal(scheduleResponse.status, 200, await scheduleResponse.clone().text());
-  assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(renewalOrder.deliveryId).status, "scheduled");
+  assert.equal(scheduleResponse.status, 400, await scheduleResponse.clone().text());
+  assert.equal((await scheduleResponse.json()).error, "route_slot_required");
+  assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(renewalOrder.deliveryId).status, "pending");
 
   const failedInvoiceEvent = JSON.stringify({
     id: "evt_invoicepaymentfailed123",
@@ -611,6 +612,13 @@ function seedSubscriptionCommerce(database, now) {
     ) VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active',
       'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
   `).run(now - 1000, through, now, now);
+  database.prepare(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES ('route_slot_1', 'zone_1', ?, ?, ?, 20, 'open', 'driver-monthly-1',
+      'route_evidence_1', 'subscription-route-slot-0001', ?, ?)
+  `).run(now + 2 * 24 * 60 * 60 * 1000, now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000, now + 24 * 60 * 60 * 1000, now, now);
   const controls = [
     "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog", "product_media_rights",
     "tax_configuration", "age_verification", "service_zone", "notification_delivery", "subscription_approval"

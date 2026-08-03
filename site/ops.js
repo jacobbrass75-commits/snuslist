@@ -1,7 +1,7 @@
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
 
 const INACTIVITY_LIMIT_MS = 15 * 60 * 1000;
-const state = { token: "", orders: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
+const state = { token: "", orders: [], routeSlots: [], routeZones: [], inventoryLots: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
 const auth = document.getElementById("ops-auth");
 const dashboard = document.getElementById("ops-dashboard");
 const authForm = document.getElementById("ops-auth-form");
@@ -11,8 +11,14 @@ const detailPanel = document.getElementById("ops-detail");
 const notificationStatus = document.getElementById("ops-notification-status");
 const campaignForm = document.getElementById("ops-campaign-form");
 const campaignStatus = document.getElementById("ops-campaign-status");
+const routeSlotForm = document.getElementById("ops-route-slot-form");
+const routeSlotStatus = document.getElementById("ops-route-slot-status");
+const inventoryForm = document.getElementById("ops-inventory-form");
+const inventoryStatus = document.getElementById("ops-inventory-status");
 
 campaignForm.elements.campaignId.value = `drop-${new Date().toISOString().slice(0, 10)}-01`;
+setRouteSlotDefaults();
+setInventoryAdjustmentKey();
 
 authForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -26,6 +32,8 @@ authForm.addEventListener("submit", async (event) => {
   try {
     await loadOrders();
     await loadReadiness({ soft: true });
+    await loadRouteSlots();
+    await loadInventoryLots();
     if (!state.token) throw Object.assign(new Error("operator_unauthorized"), { userMessage: "The operations credential was not accepted." });
     authForm.reset();
     auth.hidden = true;
@@ -46,6 +54,8 @@ document.getElementById("ops-load-more").addEventListener("click", () => loadOrd
 document.getElementById("ops-notification-failures").addEventListener("click", retryNotification);
 document.getElementById("ops-payment-event-recoveries").addEventListener("click", retryPaymentEvent);
 document.getElementById("ops-checkout-recoveries").addEventListener("click", retryCheckoutRecovery);
+routeSlotForm.addEventListener("submit", handleRouteSlotCreate);
+inventoryForm.addEventListener("submit", handleInventoryAdjustment);
 document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
 document.addEventListener("keydown", resetInactivityTimer);
 orderList.addEventListener("click", (event) => {
@@ -53,6 +63,7 @@ orderList.addEventListener("click", (event) => {
   if (trigger) loadOrder(trigger.dataset.orderId);
 });
 detailPanel.addEventListener("submit", handleTransition);
+detailPanel.addEventListener("submit", handleInventoryDisposition);
 detailPanel.addEventListener("click", handleStatusAccess);
 campaignForm.addEventListener("submit", handleCampaign);
 document.getElementById("ops-campaign-preview").addEventListener("click", () => submitCampaign(true));
@@ -61,10 +72,135 @@ async function refreshDesk() {
   if (!state.token || state.busy) return;
   try {
     await loadReadiness({ soft: true });
+    await loadRouteSlots();
+    await loadInventoryLots();
     await loadOrders();
   } catch (error) {
     if (error.status === 401) lockDesk("Credential expired or invalid.");
   }
+}
+
+async function loadRouteSlots() {
+  if (!state.token) return;
+  const payload = await opsFetch("/internal/route-slots");
+  state.routeSlots = payload.slots || [];
+  state.routeZones = payload.zones || [];
+  const zoneSelect = routeSlotForm.elements.zoneId;
+  const selected = zoneSelect.value;
+  zoneSelect.innerHTML = state.routeZones.map((zone) => `<option value="${escapeAttribute(zone.id)}">${escapeHtml(zone.locality)} · ${escapeHtml(zone.postalCode)}</option>`).join("");
+  if (state.routeZones.some((zone) => zone.id === selected)) zoneSelect.value = selected;
+  zoneSelect.disabled = !state.routeZones.length || state.busy;
+  document.getElementById("ops-route-slot-summary").textContent = `${state.routeSlots.filter((slot) => slot.status === "open").length} open · ${state.routeSlots.reduce((sum, slot) => sum + Number(slot.remainingStops || 0), 0)} stops available`;
+  document.getElementById("ops-route-slot-list").innerHTML = state.routeSlots.length
+    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
+    : '<p class="ops-note">No route slots are open. Checkout remains blocked.</p>';
+}
+
+async function handleRouteSlotCreate(event) {
+  event.preventDefault();
+  routeSlotStatus.textContent = "";
+  if (!routeSlotForm.checkValidity()) {
+    routeSlotForm.reportValidity();
+    return;
+  }
+  if (state.busy) return;
+  const values = new FormData(routeSlotForm);
+  setBusy(true);
+  try {
+    const result = await opsFetch("/internal/route-slots", {
+      method: "POST",
+      body: JSON.stringify({
+        zoneId: values.get("zoneId"),
+        employeeRef: values.get("employeeRef"),
+        startsAt: new Date(values.get("startsAt")).getTime(),
+        endsAt: new Date(values.get("endsAt")).getTime(),
+        cutoffAt: new Date(values.get("cutoffAt")).getTime(),
+        stopCapacity: Number(values.get("stopCapacity")),
+        evidenceRef: values.get("evidenceRef"),
+        idempotencyKey: values.get("idempotencyKey")
+      })
+    });
+    routeSlotStatus.textContent = result.duplicate ? "That exact route was already open." : "Attended route opened and capacity is now authoritative.";
+    routeSlotForm.elements.confirmed.checked = false;
+    await loadRouteSlots();
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    routeSlotStatus.textContent = error.userMessage || "The route slot could not be opened.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function loadInventoryLots() {
+  if (!state.token) return;
+  const payload = await opsFetch("/internal/inventory/lots?include_empty=true");
+  state.inventoryLots = payload.lots || [];
+  const lotSelect = inventoryForm.elements.lotId;
+  const selected = lotSelect.value;
+  lotSelect.innerHTML = state.inventoryLots.map((lot) => `<option value="${escapeAttribute(lot.id)}">${escapeHtml(lot.displayName)} · ${escapeHtml(lot.lotCode)} · ${Number(lot.quantityAvailable)} available</option>`).join("");
+  if (state.inventoryLots.some((lot) => lot.id === selected)) lotSelect.value = selected;
+  lotSelect.disabled = !state.inventoryLots.length || state.busy;
+  const totalAvailable = state.inventoryLots.reduce((sum, lot) => sum + Number(lot.quantityAvailable || 0), 0);
+  document.getElementById("ops-inventory-summary").textContent = `${totalAvailable} available · ${state.inventoryLots.length} lot${state.inventoryLots.length === 1 ? "" : "s"}`;
+  document.getElementById("ops-inventory-list").innerHTML = state.inventoryLots.length
+    ? state.inventoryLots.map((lot) => `<div><span><strong>${escapeHtml(lot.displayName)}</strong><small>Lot ${escapeHtml(lot.lotCode)} · ${Number(lot.quantityAvailable)}/${Number(lot.quantityReceived)} available · ${Number(lot.activeReservations)} active reservation${Number(lot.activeReservations) === 1 ? "" : "s"}</small></span><time>${lot.expiresAt ? `Expires ${escapeHtml(formatDateTime(lot.expiresAt))}` : "No expiry recorded"}</time></div>`).join("")
+    : '<p class="ops-note">No inventory lots are recorded. Checkout remains blocked.</p>';
+}
+
+async function handleInventoryAdjustment(event) {
+  event.preventDefault();
+  inventoryStatus.className = "";
+  inventoryStatus.textContent = "";
+  if (!inventoryForm.checkValidity()) {
+    inventoryForm.reportValidity();
+    return;
+  }
+  if (state.busy) return;
+  const values = new FormData(inventoryForm);
+  const lotId = String(values.get("lotId") || "");
+  setBusy(true);
+  try {
+    const result = await opsFetch(`/internal/inventory/lots/${encodeURIComponent(lotId)}/adjustments`, {
+      method: "POST",
+      body: JSON.stringify({
+        kind: values.get("kind"),
+        quantity: Number(values.get("quantity")),
+        reasonCode: values.get("reasonCode"),
+        evidenceRef: values.get("evidenceRef"),
+        idempotencyKey: values.get("idempotencyKey")
+      })
+    });
+    inventoryStatus.className = "is-success";
+    inventoryStatus.textContent = result.duplicate ? "That exact adjustment was already recorded." : "The immutable lot adjustment was recorded.";
+    inventoryForm.elements.confirmed.checked = false;
+    if (!result.duplicate) setInventoryAdjustmentKey();
+    await loadInventoryLots();
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    inventoryStatus.className = "is-error";
+    inventoryStatus.textContent = error.userMessage || "The inventory adjustment could not be recorded.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+function setInventoryAdjustmentKey() {
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+  const suffix = crypto.randomUUID().slice(0, 8);
+  inventoryForm.elements.idempotencyKey.value = `lot-adjustment-${stamp}-${suffix}`;
+}
+
+function setRouteSlotDefaults() {
+  const start = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
+  start.setHours(17, 0, 0, 0);
+  const end = new Date(start.getTime() + 3 * 60 * 60 * 1000);
+  const cutoff = new Date(start.getTime() - 24 * 60 * 60 * 1000);
+  routeSlotForm.elements.startsAt.value = toLocalInput(start);
+  routeSlotForm.elements.endsAt.value = toLocalInput(end);
+  routeSlotForm.elements.cutoffAt.value = toLocalInput(cutoff);
+  routeSlotForm.elements.idempotencyKey.value = `boulder-route-${start.toISOString().slice(0, 16).replace(/[:T]/g, "-")}`;
 }
 
 async function loadReadiness({ soft = false } = {}) {
@@ -343,10 +479,71 @@ function renderDetail(order) {
       ${order.totals.refundedAmount ? `<div><span>Refunded</span><strong>−${formatMoney(order.totals.refundedAmount, order.totals.currency)}</strong></div>` : ""}
       <div class="ops-items__total"><span>${breakdownAvailable ? "Total paid" : "Provider-reported charge"}</span><strong>${formatMoney(order.totals.totalAmount, order.totals.currency)}</strong></div>
     </div>
+    ${renderInventoryCustody(order)}
     ${renderStatusAccessActions(order)}
     ${renderActions(order)}
     <div class="ops-history"><h3>Audit trail</h3>${order.events.map((event) => `<div><span>${escapeHtml(statusLabel(event.action))}<small>Actor: ${escapeHtml(statusLabel(event.actorRef))}${event.metadata?.assignedEmployeeRef ? ` · Assigned: ${escapeHtml(event.metadata.assignedEmployeeRef)}` : ""}</small></span><time>${escapeHtml(formatDateTime(event.occurredAt))}</time></div>`).join("") || "<p>No events recorded.</p>"}</div>
   `;
+}
+
+function renderInventoryCustody(order) {
+  const terminal = ["paid_exception", "cancelled", "refunded", "disputed"].includes(order.status);
+  const movements = order.inventoryCustody || [];
+  return `<section class="ops-action" data-inventory-panel>
+    <h3>Inventory custody</h3>
+    <p>Refunds do not restock product. Record every terminal lot outcome; any physical return must enter quarantine before inspected restock.</p>
+    ${movements.length ? `<div class="ops-history">${movements.map((movement) => `<div><span>${Number(movement.quantity)} × ${escapeHtml(movement.lotId)}<small>${escapeHtml(statusLabel(movement.fromBucket))} → ${escapeHtml(statusLabel(movement.toBucket))} · ${escapeHtml(movement.reasonCode)} · ${escapeHtml(movement.evidenceRef)}</small></span><time>${escapeHtml(formatDateTime(movement.occurredAt))}</time></div>`).join("")}</div>` : '<p class="ops-note">No custody movement recorded for this order.</p>'}
+    ${terminal ? `<form data-inventory-disposition data-order-id-value="${escapeAttribute(order.id)}">
+      <input name="idempotencyKey" type="hidden" value="${escapeAttribute(`inventory-${order.id}-${Date.now()}`.toLowerCase())}" />
+      <div class="ops-action__fields">
+        <label class="field"><span>Lot</span><select name="lotId" required>${order.items.map((item) => `<option value="${escapeAttribute(item.lot_id)}">${escapeHtml(item.product_name)} · ${escapeHtml(item.lot_id)} · ${Number(item.quantity)} units</option>`).join("")}</select></label>
+        <label class="field"><span>Quantity</span><input name="quantity" type="number" min="1" max="100" step="1" value="1" required /></label>
+        <label class="field"><span>From custody</span><select name="fromBucket" required><option value="allocated">Allocated route stock</option><option value="customer">Customer return</option><option value="quarantine">Quarantine</option></select></label>
+        <label class="field"><span>Outcome</span><select name="toBucket" required><option value="quarantine">Quarantine intake</option><option value="available">Inspected restock</option><option value="damaged">Damaged</option><option value="destroyed">Destroyed</option><option value="returned_supplier">Returned to supplier</option><option value="not_recovered">Not recovered</option></select></label>
+        <label class="field"><span>Reason code</span><input name="reasonCode" value="terminal-order-review" minlength="3" maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{2,79}" required /></label>
+        <label class="field"><span>Evidence reference</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="inspection-2026-..." required /></label>
+      </div>
+      <label class="check-row check-row--light"><input name="confirmed" type="checkbox" required /><span>I inspected the lot and this custody record is accurate.</span></label>
+      <button class="button button--ink" type="submit">Record immutable custody event</button><p class="form-error" role="alert"></p>
+    </form>` : '<p class="ops-note">Custody disposition opens only after the order reaches a terminal financial state.</p>'}
+  </section>`;
+}
+
+async function handleInventoryDisposition(event) {
+  const form = event.target.closest("form[data-inventory-disposition]");
+  if (!form) return;
+  event.preventDefault();
+  const error = form.querySelector(".form-error");
+  error.textContent = "";
+  if (!form.checkValidity()) {
+    form.reportValidity();
+    return;
+  }
+  if (state.busy) return;
+  const values = new FormData(form);
+  const orderId = form.dataset.orderIdValue;
+  setBusy(true);
+  try {
+    await opsFetch(`/internal/orders/${encodeURIComponent(orderId)}/inventory-dispositions`, {
+      method: "POST",
+      body: JSON.stringify({
+        lotId: values.get("lotId"),
+        quantity: Number(values.get("quantity")),
+        fromBucket: values.get("fromBucket"),
+        toBucket: values.get("toBucket"),
+        reasonCode: values.get("reasonCode"),
+        evidenceRef: values.get("evidenceRef"),
+        idempotencyKey: values.get("idempotencyKey")
+      })
+    });
+    await loadOrdersAfterMutation(orderId);
+    await loadReadiness({ soft: true });
+  } catch (requestError) {
+    if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
+    error.textContent = requestError.userMessage || "The custody event was not recorded.";
+  } finally {
+    setBusy(false);
+  }
 }
 
 function renderStatusAccessActions(order) {
@@ -361,14 +558,20 @@ function renderStatusAccessActions(order) {
 function renderActions(order) {
   const delivery = order.delivery;
   if (["pending", "failed"].includes(delivery.status)) {
-    const defaultTime = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    defaultTime.setMinutes(0, 0, 0);
+    const isReschedule = delivery.status === "failed";
+    if (!isReschedule && !order.route?.slotId) {
+      return `<div class="ops-action ops-action--warning"><h3>Capacity allocation required</h3><p>This order has no authoritative route claim and cannot be scheduled. Reconcile it as a paid exception; monthly renewals remain disabled until pre-charge route allocation exists.</p></div>`;
+    }
+    const slotOptions = (order.availableRouteSlots || []).map((slot) => `<option value="${escapeAttribute(slot.id)}">${escapeHtml(formatDateTime(slot.startsAt))} · ${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.remainingStops)} stop${Number(slot.remainingStops) === 1 ? "" : "s"} left</option>`).join("");
+    if (isReschedule && !slotOptions) {
+      return `<div class="ops-action ops-action--warning"><h3>New route required</h3><p>No open Boulder route has capacity for another attended attempt. Open an evidenced route slot before rescheduling.</p></div>`;
+    }
     return `<form class="ops-action" data-delivery-id="${escapeAttribute(delivery.id)}" data-action="schedule">
-      <h3>${delivery.status === "failed" ? "Reschedule delivery" : "Schedule delivery"}</h3>
-      <div class="ops-action__fields">
-        <label class="field"><span>Employee reference</span><input name="employeeRef" value="${escapeAttribute(delivery.assignedEmployeeRef || "")}" maxlength="80" required /></label>
-        <label class="field"><span>Delivery time (Mountain Time)</span><input name="scheduledAt" type="datetime-local" value="${toLocalInput(defaultTime)}" required /></label>
-      </div><button class="button button--ink" type="submit">Confirm schedule</button><p class="form-error" role="alert"></p>
+      <h3>${isReschedule ? "Reschedule delivery" : "Confirm assigned route"}</h3>
+      ${isReschedule
+        ? `<label class="field"><span>Available attended route</span><select name="routeSlotId" required>${slotOptions}</select></label>`
+        : `<p>${order.route?.startsAt ? `Assigned for <strong>${escapeHtml(formatDateTime(order.route.startsAt))}</strong>` : "The paid order is missing its authoritative route slot."}${delivery.assignedEmployeeRef ? ` with ${escapeHtml(delivery.assignedEmployeeRef)}` : ""}.</p>`}
+      <button class="button button--ink" type="submit">${isReschedule ? "Claim new route capacity" : "Confirm schedule"}</button><p class="form-error" role="alert"></p>
     </form>`;
   }
   if (delivery.status === "scheduled") {
@@ -411,7 +614,7 @@ async function handleTransition(event) {
   const values = new FormData(form);
   const action = form.dataset.action;
   const payload = { action, employeeRef: values.get("employeeRef") };
-  if (action === "schedule") payload.scheduledAt = new Date(values.get("scheduledAt")).getTime();
+  if (action === "schedule" && values.get("routeSlotId")) payload.routeSlotId = values.get("routeSlotId");
   if (action === "delivered") {
     payload.idTypeChecked = values.get("idTypeChecked");
     payload.recipientAgeConfirmed = values.get("recipientAgeConfirmed") === "on";
@@ -502,6 +705,10 @@ function statusQuery(filter, cursor = null) {
 function setBusy(busy) {
   state.busy = busy;
   document.querySelectorAll(".ops-dashboard button, .ops-dashboard input, .ops-dashboard select, .ops-dashboard textarea").forEach((element) => { element.disabled = busy; });
+  if (!busy) {
+    routeSlotForm.elements.zoneId.disabled = !state.routeZones.length;
+    inventoryForm.elements.lotId.disabled = !state.inventoryLots.length;
+  }
 }
 
 function setConnection(connected) {
@@ -515,6 +722,9 @@ function lockDesk(message = "") {
   state.inactivityTimer = null;
   state.token = "";
   state.orders = [];
+  state.routeSlots = [];
+  state.routeZones = [];
+  state.inventoryLots = [];
   state.readiness = null;
   state.nextCursor = null;
   state.selectedOrderId = null;

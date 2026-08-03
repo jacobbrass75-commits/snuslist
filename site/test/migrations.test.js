@@ -26,10 +26,10 @@ test("table rebuild migrations use D1-supported deferred foreign keys", () => {
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 23);
+  assert.equal(migrations.length, 25);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 31);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 35);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
@@ -104,7 +104,8 @@ test("provider recovery migration quarantines every unresolved legacy creating c
   assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), [
     "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql",
     "0020_waitlist_club_hard_cap.sql", "0021_payment_recovery_and_order_access.sql",
-    "0022_subscription_manage_token_lifecycle.sql"
+    "0022_subscription_manage_token_lifecycle.sql", "0023_delivery_route_capacity.sql",
+    "0024_inventory_custody_ledger.sql"
   ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
@@ -227,7 +228,8 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql",
     "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql",
     "0019_catalog_product_media_authorization.sql", "0020_waitlist_club_hard_cap.sql",
-    "0021_payment_recovery_and_order_access.sql", "0022_subscription_manage_token_lifecycle.sql"
+    "0021_payment_recovery_and_order_access.sql", "0022_subscription_manage_token_lifecycle.sql",
+    "0023_delivery_route_capacity.sql", "0024_inventory_custody_ledger.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at
@@ -548,6 +550,108 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   database.exec("UPDATE inventory_reservations SET status = 'consumed', consumed_at = 3 WHERE id = 'reservation_3'");
   assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 7);
   assert.throws(() => database.exec("INSERT INTO inventory_reservations VALUES ('reservation_4', 'checkout_1', 'lot_1', 1, 'reserved', 1, 9999999999999, NULL, NULL)"), /inventory_fulfillment_locked/);
+  database.exec(`
+    INSERT INTO inventory_lot_adjustments (
+      id, idempotency_key, payload_digest, lot_id, kind, quantity, reason_code,
+      evidence_ref, actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'adjustment_damage_1', 'inventory-adjustment-test-0001',
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'lot_1', 'damage', 2, 'damaged-seal', 'damage-photo-0001',
+      'operator:route-desk', 10, 10
+    )
+  `);
+  assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 5);
+  assert.throws(() => database.exec(`
+    INSERT INTO inventory_lot_adjustments VALUES (
+      'adjustment_excess', 'inventory-adjustment-test-0002',
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      'lot_1', 'destroy', 6, 'destroyed-test', 'destruction-record-0002',
+      'operator:route-desk', 11, 11
+    )
+  `), /inventory_adjustment_unavailable/);
+  assert.throws(() => database.exec(`
+    INSERT INTO inventory_lot_adjustments VALUES (
+      'adjustment_early_expiry', 'inventory-adjustment-test-0003',
+      'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+      'lot_1', 'expire', 1, 'expiry-test', 'expiry-record-0003',
+      'operator:route-desk', 12, 12
+    )
+  `), /inventory_adjustment_unavailable/);
+  database.exec(`
+    INSERT INTO inventory_lot_adjustments VALUES (
+      'adjustment_count_1', 'inventory-adjustment-test-0004',
+      'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+      'lot_1', 'count_increase', 2, 'witnessed-count', 'count-sheet-0004',
+      'operator:route-desk', 13, 13
+    )
+  `);
+  assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 7);
+  assert.throws(() => database.exec("UPDATE inventory_lot_adjustments SET quantity = 1 WHERE id = 'adjustment_damage_1'"), /inventory_adjustment_update_forbidden/);
+  assert.throws(() => database.exec("DELETE FROM inventory_lot_adjustments WHERE id = 'adjustment_damage_1'"), /inventory_adjustment_delete_forbidden/);
+  database.close();
+});
+
+test("attended route slots enforce capacity, driver separation, and immutable holds", () => {
+  const { native: database } = createMigratedD1();
+  database.exec(`
+    INSERT INTO retail_locations VALUES ('loc_route', 'Snus Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
+    INSERT INTO delivery_zones VALUES ('zone_route', 'loc_route', '80302', 'Boulder', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL);
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES ('slot_route_1', 'zone_route', 1000, 2000, 500, 1, 'open', 'driver_route_1', 'evidence_route_1', 'route-slot-test-0001', 1, 1);
+  `);
+  assert.throws(() => database.exec(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES ('slot_overlap', 'zone_route', 1500, 2500, 600, 1, 'open', 'driver_route_1', 'evidence_route_2', 'route-slot-test-0002', 1, 1)
+  `), /route_driver_overlap/);
+  database.exec(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES ('slot_adjacent', 'zone_route', 2000, 3000, 1500, 1, 'open', 'driver_route_1', 'evidence_route_3', 'route-slot-test-0003', 1, 1);
+  `);
+
+  for (const suffix of ["one", "two"]) {
+    database.exec(`
+      INSERT INTO checkout_flows (id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
+      VALUES ('flow_route_${suffix}', 'cookie_route_${suffix}', 'active', 1, 1, 9999999999999);
+      INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, verified_at, expires_at)
+      VALUES ('age_route_${suffix}', 'flow_route_${suffix}', 'age', 'age-provider', 'age-ref-${suffix}', 'verified', 1, 9999999999999);
+      INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, zone_id, route_slot_id, verified_at, expires_at)
+      VALUES ('delivery_route_${suffix}', 'flow_route_${suffix}', 'delivery', 'address-provider', 'delivery-ref-${suffix}', 'verified', 'zone_route', 'slot_route_1', 1, 9999999999999);
+      INSERT INTO checkout_attempts (
+        id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, route_slot_id, retail_location_id,
+        idempotency_hash, request_fingerprint, payment_provider, status, mode,
+        subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
+        privacy_policy_version, terms_version, created_at, updated_at, expires_at
+      ) VALUES (
+        'checkout_route_${suffix}', 'flow_route_${suffix}', 'age_route_${suffix}', 'delivery_route_${suffix}', 'zone_route', 'slot_route_1', 'loc_route',
+        'idem_route_${suffix}', 'fingerprint_route_${suffix}', 'stripe', 'creating', 'one_time',
+        0, 0, 0, 0, 0, 'usd', 'privacy-final', 'terms-final', 10, 10, 400
+      );
+    `);
+  }
+  database.exec(`
+    INSERT INTO delivery_route_reservations (id, slot_id, checkout_id, status, hold_expires_at, created_at, updated_at)
+    VALUES ('route_hold_one', 'slot_route_1', 'checkout_route_one', 'held', 400, 10, 10)
+  `);
+  assert.throws(() => database.exec(`
+    INSERT INTO delivery_route_reservations (id, slot_id, checkout_id, status, hold_expires_at, created_at, updated_at)
+    VALUES ('route_hold_two', 'slot_route_1', 'checkout_route_two', 'held', 400, 10, 10)
+  `), /route_capacity_unavailable/);
+  assert.throws(() => database.exec("DELETE FROM delivery_route_reservations WHERE id = 'route_hold_one'"), /route_reservation_delete_forbidden/);
+  database.exec("UPDATE delivery_route_reservations SET status = 'released', updated_at = 11 WHERE id = 'route_hold_one'");
+  database.exec(`
+    INSERT INTO delivery_route_reservations (id, slot_id, checkout_id, status, hold_expires_at, created_at, updated_at)
+    VALUES ('route_hold_two', 'slot_route_1', 'checkout_route_two', 'held', 400, 10, 10)
+  `);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM delivery_route_reservations WHERE status = 'held'").get().count, 1);
+  assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
+  assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   database.close();
 });
 

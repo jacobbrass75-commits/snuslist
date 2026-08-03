@@ -53,6 +53,8 @@ Null, incomplete, expired, revoked, or operating-horizon-short media evidence is
 
 For a new grant, renewal, image replacement, or revocation: deactivate the SKU first; update the exact authorized asset and its immutable evidence record; record both per-SKU fields atomically; run the product-source audit and verify `/ops.html`; then reactivate only after owner review. For emergency removal, disable both the SKU and `LIVE_CHECKOUT_ENABLED` until the customer catalog and every promotional copy of the asset have been purged and rebuilt.
 
+Every physical loss or count correction must be entered through the route desk's immutable lot-adjustment ledger with a witnessed count sheet, damage photo, destruction record, or expiry record. A refund never restocks a can. Terminal-order stock moves through the separate custody ledger: customer returns must enter `quarantine`, and only a later evidenced inspection may move them to `available`. Reconcile the route-desk custody warnings before launch or restart.
+
 ## 3. Payments
 
 - Obtain written approval from the selected processor for the fully disclosed nicotine business and delivery model.
@@ -60,6 +62,7 @@ For a new grant, renewal, image replacement, or revocation: deactivate the SKU f
 - Use hosted checkout, server-owned prices, idempotency keys, signed raw-body webhooks, and idempotent fulfillment.
 - Test success, decline, delayed payment, duplicate and out-of-order webhook, expired session, partial refund, full refund, dispute, and processor outage cases. Confirm a partial refund records the cumulative amount without changing fulfillment state, while a full refund or dispute cancels every non-delivered route state and cannot be overwritten by a later delivery transition.
 - Configure fixed Stripe Price IDs for each exact SKU, automatic-tax product codes, the delivery tax code, expected live/test mode, and a raw-body webhook secret.
+- Rotate Stripe and age-verification webhook secrets with the optional previous-secret fields only. The old and current values must differ, the overlap must have an explicit future expiry, and the overlap may not exceed seven days. Verify both signatures during the window, verify the expired value is rejected, then remove both previous-secret fields.
 - Subscribe the webhook to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.created`, and `charge.dispute.closed`.
 - Verify that paid-exception records quarantine inventory and trigger an operator alert and reconciliation procedure; never ask the customer to pay again while status is uncertain.
 - Treat every route-desk `Checkout-session recovery` warning as unresolved provider state. Keep the reserved lot in place, use the displayed full Stripe lookup UUID (`metadata[checkout_id]` / `client_reference_id`), and use `Replay saved request` so the application submits the exact stored body and idempotency key. A legacy row without a snapshot is manual-lookup-only. Do not create a replacement checkout, release inventory, delete the provider Customer, or ask for another payment until Stripe or an authenticated webhook establishes the authoritative Session state. A recovery older than five minutes is a launch blocker; record the reconciliation result and incident owner.
@@ -80,11 +83,13 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 - Issue a unique internal employee reference to every eligible driver and load only active references into `DELIVERY_EMPLOYEE_REFS`. Test the route desk's pending → scheduled → out-for-delivery → delivered/failed transitions, ineligible/mismatch rejection, rescheduling, and audit trail. Put the route desk behind an additional identity-aware access layer before public launch; its bearer credential and roster are controls, not substitutes for workforce authentication.
 - Until per-person workforce authentication is integrated, delivery-transition audit rows identify the authenticated principal as `operator:route-desk` and preserve the assigned employee separately in metadata. Never represent assignment as proof of who performed the API action; retain the identity-aware access log alongside the application audit trail.
 
+Open an evidenced route slot before checkout: exact Boulder zone, start, end, cutoff, eligible driver, and attended-stop capacity. Checkout claims one database-enforced hold, a full route rejects the purchase before Stripe, scheduling ignores browser-supplied employees/times, route start is blocked until one hour before the assigned window, and a failed attempt must claim new capacity. Close or replace a route slot when the driver or operating evidence changes; do not edit booked windows in place.
+
 Evidence maps to `age_verification` and `service_zone`.
 
 ## 5. Waitlist and privacy
 
-- Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs.
+- Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs. Use the exact actions `waitlist` and `checkout_flow`; verify the response hostname exactly matches `PUBLIC_ORIGIN`. Missing, reused, wrong-action, or wrong-host tokens must create neither a member nor a checkout flow.
 - Verify double opt-in, generic duplicate/full responses, a working unsubscribe action in every marketing message, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
 - Send the real confirmation, order, operator, and subscription templates through the production adapter to controlled customer and operator inboxes. Record the dated result as the `notification_delivery` compliance control; an empty queue is not delivery evidence.
 - During PII-key rotation, retain each prior `PII_ENCRYPTION_KEY_V<n>` and `PII_LOOKUP_HMAC_KEY_V<n>` until its versioned waitlist, checkout, order, and outbox rows have been re-encrypted or deleted under the retention schedule. Re-consent any pre-AAD waitlist row before making it campaign-eligible.
@@ -95,6 +100,8 @@ Evidence maps to `age_verification` and `service_zone`.
 ## 6. Promotions and recurring orders
 
 Promotions and recurring orders are implemented behind separate launch controls. Leave both disabled until this section is complete.
+
+Recurring billing must remain disabled until a reviewed pre-charge capacity allocator claims an eligible future route for every renewal. The current implementation deliberately converts a paid renewal without authoritative route capacity into a non-routable paid exception; this prevents unsafe fulfillment but is not an acceptable recurring-sales operating model.
 
 - Obtain written counsel and processor approval for the exact BOGO and recurring-sale terms. Record those approvals as unexpired `promotion_approval` and `subscription_approval` controls.
 - For BOGO, create a Stripe coupon whose amount/product scope exactly matches the eligible SKU. Seed only the supported buy-one/get-one `fixed_bundle` configuration, verify its schedule and evidence reference, and turn on `PROMOTIONS_ENABLED` last. Confirm quantity one has no discount, quantity two has one exact unit discounted, other quantities do not qualify, and a browser-supplied coupon is ignored.
@@ -115,7 +122,7 @@ Promotions and recurring orders are implemented behind separate launch controls.
 6. Review all policy pages and remove `noindex` only when the public operation is authorized.
 7. Configure the platform scheduled handler every minute or use an authenticated maintenance call; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed. Bounded batches intentionally spread a 100-member private drop over several invocations.
 8. Confirm the production Worker is on Workers Paid before setting `WORKERS_PAID_PLAN_CONFIRMED=true`; the application stays fail-closed on the 50-query D1 Free limit.
-8. Document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED` immediately.
-9. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, and invoice-backed lots. Never seed fictional production inventory.
-10. Enable required D1 compliance controls with evidence and expiry dates.
-11. Enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, and delivery records.
+9. Document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED` immediately.
+10. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, invoice-backed lots, and evidenced attended route slots. Never seed fictional production inventory or capacity.
+11. Enable required D1 compliance controls with evidence and expiry dates.
+12. Enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, route-capacity, and delivery records.

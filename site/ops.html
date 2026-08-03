@@ -46,6 +46,40 @@
           <div class="ops-checkout-recoveries" id="ops-checkout-recoveries" aria-live="polite"></div>
           <p class="ops-inline-status" id="ops-notification-status" role="status" aria-live="polite"></p>
         </section>
+        <section class="ops-campaign" aria-labelledby="ops-route-slots-title">
+          <div class="ops-panel-heading"><div><p class="kicker">Boulder capacity</p><h2 id="ops-route-slots-title">Attended route slots</h2></div><span id="ops-route-slot-summary">Loading…</span></div>
+          <div class="ops-history" id="ops-route-slot-list" aria-live="polite"></div>
+          <form id="ops-route-slot-form">
+            <div class="ops-campaign__fields">
+              <label class="field"><span>Approved zone</span><select name="zoneId" required></select></label>
+              <label class="field"><span>Driver reference</span><input name="employeeRef" maxlength="80" required /></label>
+              <label class="field"><span>Route starts (Mountain Time)</span><input name="startsAt" type="datetime-local" required /></label>
+              <label class="field"><span>Route ends</span><input name="endsAt" type="datetime-local" required /></label>
+              <label class="field"><span>Checkout cutoff</span><input name="cutoffAt" type="datetime-local" required /></label>
+              <label class="field"><span>Attended stop capacity</span><input name="stopCapacity" type="number" min="1" max="100" step="1" value="10" required /></label>
+              <label class="field"><span>Route evidence reference</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="driver-roster-and-route-2026-..." required /></label>
+              <label class="field"><span>Idempotency key</span><input name="idempotencyKey" minlength="12" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{11,99}" required /></label>
+            </div>
+            <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I reviewed the driver, Boulder zone, capacity, cutoff, and operating evidence.</span></label>
+            <div class="ops-campaign__submit"><button class="button button--cream" type="submit">Open evidenced route</button><p id="ops-route-slot-status" role="status" aria-live="polite"></p></div>
+          </form>
+        </section>
+        <section class="ops-campaign" aria-labelledby="ops-inventory-title">
+          <div class="ops-panel-heading"><div><p class="kicker">Lot control</p><h2 id="ops-inventory-title">Available inventory</h2></div><span id="ops-inventory-summary">Loading…</span></div>
+          <div class="ops-history" id="ops-inventory-list" aria-live="polite"></div>
+          <form id="ops-inventory-form">
+            <div class="ops-campaign__fields">
+              <label class="field"><span>Inventory lot</span><select name="lotId" required></select></label>
+              <label class="field"><span>Adjustment</span><select name="kind" required><option value="damage">Damage</option><option value="destroy">Destroyed</option><option value="expire">Expired</option><option value="count_decrease">Count correction −</option><option value="count_increase">Count correction +</option></select></label>
+              <label class="field"><span>Quantity</span><input name="quantity" type="number" min="1" max="1000" step="1" value="1" required /></label>
+              <label class="field"><span>Reason code</span><input name="reasonCode" value="physical-count" minlength="3" maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{2,79}" required /></label>
+              <label class="field"><span>Evidence reference</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="count-sheet-2026-..." required /></label>
+              <label class="field"><span>Idempotency key</span><input name="idempotencyKey" minlength="12" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{11,99}" required /></label>
+            </div>
+            <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I physically verified this lot and attached the supporting record.</span></label>
+            <div class="ops-campaign__submit"><button class="button button--cream" type="submit">Record immutable adjustment</button><p id="ops-inventory-status" role="status" aria-live="polite"></p></div>
+          </form>
+        </section>
         <section class="ops-campaign" aria-labelledby="ops-campaign-title">
           <div class="ops-panel-heading"><div><p class="kicker">Snus List</p><h2 id="ops-campaign-title">Queue a private drop</h2></div><span>Confirmed members only · max 100</span></div>
           <form id="ops-campaign-form">
