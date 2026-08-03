@@ -255,6 +255,13 @@ export async function retrieveStripeSubscription(subscriptionId, env, fetchImpl 
   return stripeRequest(`/subscriptions/${encodeURIComponent(subscriptionId)}`, { method: "GET" }, env, fetchImpl);
 }
 
+export async function retrieveStripeWebhookEndpoint(endpointId, env, fetchImpl = fetch) {
+  if (!/^we_[A-Za-z0-9]+$/.test(endpointId || "")) {
+    throw providerError("stripe_invalid_webhook_endpoint", "Invalid webhook endpoint reference.");
+  }
+  return stripeRequest(`/webhook_endpoints/${encodeURIComponent(endpointId)}`, { method: "GET" }, env, fetchImpl);
+}
+
 export async function pauseStripeSubscriptionCollection(input, env, fetchImpl = fetch) {
   if (
     !/^sub_[A-Za-z0-9]+$/.test(input?.subscriptionRef || "") ||

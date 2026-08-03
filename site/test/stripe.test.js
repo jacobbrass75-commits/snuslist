@@ -7,7 +7,8 @@ import {
   retrieveStripeCharge,
   retrieveStripeInvoice,
   retrieveStripeSession,
-  retrieveStripeSubscription
+  retrieveStripeSubscription,
+  retrieveStripeWebhookEndpoint
 } from "../worker/payments/stripe.js";
 
 const env = {
@@ -341,6 +342,18 @@ test("Stripe retrieval uses an authenticated server request", async () => {
     return Response.json({ id: "ch_disputed123", payment_intent: "pi_abc123" });
   });
   assert.equal(charge.payment_intent, "pi_abc123");
+  const endpoint = await retrieveStripeWebhookEndpoint("we_checkout123", env, async (url, options) => {
+    assert.match(url, /webhook_endpoints\/we_checkout123$/);
+    assert.equal(options.method, "GET");
+    assert.equal(options.headers.Authorization, `Bearer ${env.PAYMENT_PROVIDER_SECRET}`);
+    assert.equal(options.headers["Stripe-Version"], env.PAYMENT_PROVIDER_API_VERSION);
+    return Response.json({ id: "we_checkout123", object: "webhook_endpoint", status: "enabled" });
+  });
+  assert.equal(endpoint.status, "enabled");
+  await assert.rejects(
+    () => retrieveStripeWebhookEndpoint("not-an-endpoint", env, async () => Response.json({})),
+    (error) => error.code === "stripe_invalid_webhook_endpoint"
+  );
 });
 
 test("Stripe invoice retrieval and hosted portal stay server authenticated", async () => {

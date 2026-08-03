@@ -34,7 +34,7 @@ import {
   reconcileExpiredStripeCheckouts,
   storefrontCheckoutContext
 } from "./commerce.js";
-import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, recordInventoryDisposition, recordInventoryLotAdjustment, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, transitionDelivery } from "./operations.js";
+import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
@@ -102,6 +102,11 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return getOperationsReadiness(request, env);
   }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/provider-probes/stripe-webhook`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 60, 15 * 60 * 1000);
+    return runStripeWebhookProbe(request, env);
+  }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/waitlist/campaigns`) {
     assertSameOrigin(request);
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
@@ -138,9 +143,20 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return createDeliveryRouteSlot(request, env);
   }
+  const routeSlotTransitionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/route-slots/([A-Za-z0-9._:-]{2,80})/transitions$`));
+  if (request.method === "POST" && routeSlotTransitionMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return transitionDeliveryRouteSlot(request, env, routeSlotTransitionMatch[1]);
+  }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/inventory/lots`) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return listInventoryLots(request, env, url);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/inventory/lots`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return receiveInventoryLot(request, env);
   }
   const inventoryLotAdjustmentMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/inventory/lots/([A-Za-z0-9._:-]{2,100})/adjustments$`));
   if (request.method === "POST" && inventoryLotAdjustmentMatch) {
@@ -274,6 +290,7 @@ async function storefront(request, env) {
       AND (i.quantity_available > 0 OR EXISTS (
         SELECT 1 FROM owned_reservations owned_candidate WHERE owned_candidate.lot_id = i.id
       ))
+      AND EXISTS (SELECT 1 FROM inventory_lot_receipts receipt WHERE receipt.lot_id = i.id)
       AND length(trim(i.supplier_invoice_ref)) > 0 AND length(trim(i.lot_code)) > 0
       AND (i.expires_at IS NULL OR i.expires_at > ?)
     LEFT JOIN owned_reservations owned ON owned.lot_id = i.id
@@ -658,10 +675,8 @@ async function enforceRateLimit(request, env, scope, limit, windowMs) {
 }
 
 async function verifyTurnstile(token, request, env, expectedAction = null) {
-  if (!env.TURNSTILE_SECRET_KEY) {
-    if (env.REQUIRE_TURNSTILE === "true") throw httpError(503, "bot_protection_unconfigured", "Secure request protection is temporarily unavailable.");
-    return;
-  }
+  if (env.REQUIRE_TURNSTILE !== "true") return;
+  if (!env.TURNSTILE_SECRET_KEY || !env.TURNSTILE_SITE_KEY) throw httpError(503, "bot_protection_unconfigured", "Secure request protection is temporarily unavailable.");
   if (!token) throw httpError(400, "bot_check_required", "Complete the anti-bot check.");
   const body = new URLSearchParams({
     secret: env.TURNSTILE_SECRET_KEY,

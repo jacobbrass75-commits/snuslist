@@ -37,6 +37,7 @@ test("customer-facing identity, Boulder map, and 100-person cap are explicit", (
   const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
   assert.match(index, /Snus Supply/);
   assert.match(index, /The Snus List stops at 100 people/);
+  assert.doesNotMatch([index, app, story, worker].join("\n"), /\bSnooze (?:Supply|List)\b/i);
   assert.match(index, /100 places total—never more/);
   assert.match(app, /Boulder, not statewide\./);
   assert.match(story, /BOULDER<small>ACTIVE DELIVERY AREA<\/small>/);
@@ -254,6 +255,22 @@ test("route desk renders SKU-specific product-media blockers safely", () => {
   assert.match(opsHtml, /id="ops-payment-event-recoveries"/);
   assert.match(ops, /data-retry-payment-event/);
   assert.match(ops, /verified encrypted payload/i);
+});
+
+test("route desk exposes receipt-backed inventory and evidenced route lifecycle controls", () => {
+  const opsHtml = readFileSync(resolve(root, "ops.html"), "utf8");
+  const ops = readFileSync(resolve(root, "ops.js"), "utf8");
+  assert.match(opsHtml, /id="ops-inventory-receive-form"/);
+  assert.match(opsHtml, /Quantity physically counted/);
+  assert.match(opsHtml, /Exact package expiry/);
+  assert.match(ops, /receiptVerified/);
+  assert.match(ops, /UNRECEIPTED/);
+  assert.match(opsHtml, /id="ops-route-transition-form"/);
+  assert.match(opsHtml, /Closing stops new bookings/);
+  assert.match(ops, /availableActions/);
+  assert.match(ops, /route-slots\/\$\{encodeURIComponent\(slotId\)\}\/transitions/);
+  assert.match(opsHtml, /id="ops-provider-probe"/);
+  assert.match(ops, /provider-probes\/stripe-webhook/);
 });
 
 test("every displayed pouch uses an exact cited product package image", () => {

@@ -40,6 +40,11 @@
         <section class="ops-readiness" aria-labelledby="ops-readiness-title">
           <div class="ops-panel-heading"><div><p class="kicker">Owner preflight</p><h2 id="ops-readiness-title">Launch readiness</h2></div><strong id="ops-readiness-summary">Checking…</strong></div>
           <div class="ops-readiness__grid" id="ops-readiness-checks" aria-live="polite"></div>
+          <div class="ops-provider-probe">
+            <div><strong>Stripe webhook preflight</strong><span id="ops-provider-probe-detail">No current read-only probe result.</span></div>
+            <button class="button button--cream" id="ops-provider-probe" type="button">Verify Stripe endpoint</button>
+          </div>
+          <p class="ops-inline-status" id="ops-provider-probe-status" role="status" aria-live="polite"></p>
           <div class="ops-product-media" id="ops-product-media" aria-live="polite"></div>
           <div class="ops-notification-failures" id="ops-notification-failures" aria-live="polite"></div>
           <div class="ops-payment-event-recoveries" id="ops-payment-event-recoveries" aria-live="polite"></div>
@@ -63,10 +68,45 @@
             <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I reviewed the driver, Boulder zone, capacity, cutoff, and operating evidence.</span></label>
             <div class="ops-campaign__submit"><button class="button button--cream" type="submit">Open evidenced route</button><p id="ops-route-slot-status" role="status" aria-live="polite"></p></div>
           </form>
+          <form id="ops-route-transition-form" class="ops-route-transition">
+            <p class="ops-receipt-note">Closing stops new bookings while preserving scheduled stops. Cancellation is available only when the route has no held or confirmed stops.</p>
+            <div class="ops-campaign__fields">
+              <label class="field"><span>Active route</span><select name="slotId" required></select></label>
+              <label class="field"><span>Route action</span><select name="action" required></select></label>
+              <label class="field"><span>Reason code</span><input name="reasonCode" minlength="3" maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{2,79}" value="booking-cutoff" required /></label>
+              <label class="field"><span>Closure or cancellation evidence</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="route-close-or-cancel-record-..." required /></label>
+              <label class="field"><span>Transition idempotency key</span><input name="idempotencyKey" minlength="12" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{11,99}" readonly required /></label>
+            </div>
+            <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I reviewed current bookings and understand that a cancelled route cannot be reopened.</span></label>
+            <div class="ops-campaign__submit"><button class="button button--cream" type="submit">Record route transition</button><p id="ops-route-transition-status" role="status" aria-live="polite"></p></div>
+          </form>
+        </section>
+        <section class="ops-campaign ops-inventory-receive" aria-labelledby="ops-inventory-receive-title">
+          <div class="ops-panel-heading"><div><p class="kicker">Invoice-backed intake</p><h2 id="ops-inventory-receive-title">Receive a sealed lot</h2></div><span>Accepted units become saleable</span></div>
+          <form id="ops-inventory-receive-form">
+            <p class="ops-receipt-note">Record the physical count against the supplier invoice before this stock can be offered. A failed request keeps the same receipt key and timestamps so it can be retried safely.</p>
+            <div class="ops-campaign__fields">
+              <label class="field"><span>Approved catalog SKU</span><select name="sku" required></select></label>
+              <label class="field"><span>Manufacturer lot code</span><input name="lotCode" minlength="2" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._:/-]{1,99}" autocomplete="off" required /></label>
+              <label class="field"><span>Supplier invoice reference</span><input name="supplierInvoiceRef" minlength="8" maxlength="200" placeholder="invoice-2026-..." autocomplete="off" required /></label>
+              <label class="field"><span>Receiving evidence reference</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="receiving-photo-or-count-sheet-..." autocomplete="off" required /></label>
+              <label class="field"><span>Quantity invoiced</span><input name="quantityInvoiced" type="number" min="1" max="10000" step="1" value="1" required /></label>
+              <label class="field"><span>Quantity physically counted</span><input name="quantityCounted" type="number" min="0" max="10000" step="1" value="1" required /></label>
+              <label class="field"><span>Quantity accepted</span><input name="quantityAccepted" type="number" min="1" max="10000" step="1" value="1" required /></label>
+              <label class="field"><span>Quantity rejected</span><input name="quantityRejected" type="number" min="0" max="10000" step="1" value="0" required /></label>
+              <label class="field"><span>Received at (Mountain Time)</span><input name="receivedAt" type="datetime-local" required /></label>
+              <label class="field"><span>Exact package expiry</span><input name="expiresAt" type="datetime-local" required /></label>
+              <label class="field"><span>Receipt idempotency key</span><input name="idempotencyKey" minlength="12" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{11,99}" readonly required /></label>
+            </div>
+            <label class="field"><span>Variance or rejection reason</span><textarea name="varianceReason" rows="3" minlength="3" maxlength="200" placeholder="Required when the invoice count differs or any units are rejected." disabled></textarea></label>
+            <p class="ops-receipt-variance" id="ops-inventory-receive-variance">Counts match. No variance explanation is needed.</p>
+            <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I matched the SKU and lot to the invoice, physically counted every unit, and attached the receiving evidence.</span></label>
+            <div class="ops-campaign__submit"><button class="button button--cream" type="submit">Receive invoice-backed lot</button><p id="ops-inventory-receive-status" role="status" aria-live="polite"></p></div>
+          </form>
         </section>
         <section class="ops-campaign" aria-labelledby="ops-inventory-title">
-          <div class="ops-panel-heading"><div><p class="kicker">Lot control</p><h2 id="ops-inventory-title">Available inventory</h2></div><span id="ops-inventory-summary">Loading…</span></div>
-          <div class="ops-history" id="ops-inventory-list" aria-live="polite"></div>
+          <div class="ops-panel-heading"><div><p class="kicker">Post-receipt control</p><h2 id="ops-inventory-title">Lot inventory &amp; adjustments</h2></div><span id="ops-inventory-summary">Loading…</span></div>
+          <div class="ops-history ops-inventory-history" id="ops-inventory-list" aria-live="polite"></div>
           <form id="ops-inventory-form">
             <div class="ops-campaign__fields">
               <label class="field"><span>Inventory lot</span><select name="lotId" required></select></label>

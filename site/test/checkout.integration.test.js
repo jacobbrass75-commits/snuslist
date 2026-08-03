@@ -4,6 +4,7 @@ import worker from "../worker/index.js";
 import { encryptText, hmacText, sha256 } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
+import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../worker/provider-readiness.js";
 
 const ORIGIN = "https://shop.example.com";
 
@@ -16,7 +17,7 @@ POLICY_RELEASE.documents.find((document) => document.kind === "terms").version =
 test("verified checkout reserves inventory and fulfills one order from a signed Stripe webhook", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
-  seedCommerce(native, now);
+  seedCommerce(native, now, { lotQuantity: 1 });
   native.prepare(`
     INSERT INTO promotions (
       id, code, kind, configuration_json, status, starts_at, ends_at,
@@ -39,10 +40,15 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     now,
     now + 1
   );
-  native.prepare("UPDATE inventory_lots SET quantity_received = 1, quantity_available = 1 WHERE id = 'lot_1'").run();
   native.prepare(`
     INSERT INTO inventory_lots VALUES ('lot_2', 'SKU-1', 'LOT-2', 'invoice_ref_2', 1, 1, ?, ?, ?, ?)
   `).run(now + 1, now + 90 * 24 * 60 * 60 * 1000, now + 1, now + 1);
+  recordInventoryReceipt(native, {
+    lotId: "lot_2",
+    supplierInvoiceRef: "invoice_ref_2",
+    quantity: 1,
+    occurredAt: now + 1
+  });
   native.prepare(`
     INSERT INTO inventory_lots VALUES ('lot_bad', 'SKU-1', '', '', 5, 5, ?, ?, ?, ?)
   `).run(now - 1000, now + 30 * 24 * 60 * 60 * 1000, now, now);
@@ -72,6 +78,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
     PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
     PAYMENT_WEBHOOK_SECRET: "whsec_checkout_integration",
+    STRIPE_WEBHOOK_ENDPOINT_ID: "we_checkout123",
     PAYMENT_WEBHOOK_SECRET_PREVIOUS: "whsec_checkout_integration_previous",
     PAYMENT_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT: String(now + 60 * 60 * 1000),
     PAYMENT_EXPECT_LIVEMODE: "false",
@@ -98,9 +105,9 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: ORIGIN,
-    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_NAME: "Snus Supply Test LLC",
     BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
-    SUPPORT_EMAIL: "support@snoozesupply.co",
+    SUPPORT_EMAIL: "support@snussupply.co",
     POLICY_DOCUMENT_DIGEST: "a".repeat(64),
     SOURCE_RETAIL_LOCATION_ID: "location_1",
     DELIVERY_EMPLOYEE_REFS: "employee_7",
@@ -117,6 +124,57 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     Date.now = originalDateNow;
     native.close();
   });
+
+  const providerProbeBlocked = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  assert.equal((await providerProbeBlocked.json()).commerce.available, false);
+  const providerProbeResponse = await callApi(worker, env, "/api/v1/internal/provider-probes/stripe-webhook", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: { confirmed: true }
+  });
+  assert.equal(providerProbeResponse.status, 201, await providerProbeResponse.clone().text());
+  const providerProbe = await providerProbeResponse.json();
+  assert.equal(providerProbe.probe.ready, false);
+  assert.equal(providerProbe.probe.status, "awaiting_signed_event");
+  const providerProbeRow = native.prepare("SELECT id, status, details_json FROM provider_probe_results").get();
+  assert.equal(providerProbeRow.status, "passed");
+  assert.deepEqual(JSON.parse(providerProbeRow.details_json).issues, []);
+  assert.throws(
+    () => native.prepare("UPDATE provider_probe_results SET status = 'failed' WHERE id = ?").run(providerProbeRow.id),
+    /provider_probe_update_forbidden/
+  );
+  const previousSecretProbeEvent = JSON.stringify({
+    id: "evt_previousproviderprobe123",
+    type: "payment_intent.succeeded",
+    livemode: false,
+    data: { object: { id: "pi_previousproviderprobe123" } }
+  });
+  const previousSecretProbeResponse = await worker.fetch(new Request(`${ORIGIN}/api/v1/webhooks/stripe`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Stripe-Signature": await timedSignature(previousSecretProbeEvent, env.PAYMENT_WEBHOOK_SECRET_PREVIOUS)
+    },
+    body: previousSecretProbeEvent
+  }), env, testContext());
+  assert.equal(previousSecretProbeResponse.status, 200, await previousSecretProbeResponse.clone().text());
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM provider_webhook_signature_verifications").get().count, 0);
+  const previousSecretStillBlocked = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  assert.equal((await previousSecretStillBlocked.json()).commerce.available, false);
+  const signedProbeEvent = JSON.stringify({
+    id: "evt_providerprobe123",
+    type: "payment_intent.succeeded",
+    livemode: false,
+    data: { object: { id: "pi_providerprobe123" } }
+  });
+  const signedProbeResponse = await signedStripeRequest(worker, env, signedProbeEvent, []);
+  assert.equal(signedProbeResponse.status, 200, await signedProbeResponse.clone().text());
+  const signatureEvidence = native.prepare("SELECT event_type, signature_source FROM provider_webhook_signature_verifications").get();
+  assert.deepEqual({ ...signatureEvidence }, { event_type: "payment_intent.succeeded", signature_source: "current" });
+  assert.throws(
+    () => native.prepare("DELETE FROM provider_webhook_signature_verifications").run(),
+    /provider_webhook_verification_delete_forbidden/
+  );
 
   const storefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
   assert.equal(storefrontResponse.status, 200);
@@ -138,7 +196,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   const botProtectionMisconfigured = await callApi(worker, { ...env, TURNSTILE_SECRET_KEY: "" }, "/api/v1/storefront", { method: "GET" });
   assert.equal((await botProtectionMisconfigured.json()).commerce.available, false);
+  const botProtectionMissingSiteKey = await callApi(worker, { ...env, TURNSTILE_SITE_KEY: "" }, "/api/v1/storefront", { method: "GET" });
+  assert.equal((await botProtectionMissingSiteKey.json()).commerce.available, false);
+  const botProtectionDisabled = await callApi(worker, { ...env, REQUIRE_TURNSTILE: "false" }, "/api/v1/storefront", { method: "GET" });
+  const botProtectionDisabledPayload = await botProtectionDisabled.json();
+  assert.equal(botProtectionDisabledPayload.commerce.available, false);
+  assert.equal(botProtectionDisabledPayload.commerce.turnstileSiteKey, null);
   native.prepare("UPDATE catalog_skus SET active = 0 WHERE sku = 'SKU-BAD'").run();
+  native.prepare("UPDATE inventory_lots SET quantity_available = 0 WHERE id IN ('lot_bad', 'lot_bad_sku')").run();
 
   native.prepare(`
     UPDATE catalog_skus SET product_media_ref = NULL, product_media_review_expires_at = NULL WHERE sku = 'SKU-1'
@@ -198,6 +263,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(readiness.summary.paymentMode, "test");
   assert.equal(readiness.summary.blockerCount, 0);
   assert.ok(readiness.checks.some((check) => check.id === "inventory" && check.status === "ready"));
+  native.prepare("UPDATE inventory_lots SET quantity_available = 5 WHERE id IN ('lot_bad', 'lot_bad_sku')").run();
 
   const missingBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: {} });
   assert.equal(missingBotCheck.status, 400);
@@ -220,8 +286,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
   assert.match(cookie, /^__Host-snooze_flow=/);
   const flowId = cookie.split("=", 2)[1].split(".", 1)[0];
-  const otherFlowResponse = await callApi(worker, env, "/api/v1/checkout/flows", {
+  const reusedBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", {
     method: "POST", body: { turnstileToken: "valid-checkout" }
+  });
+  assert.equal(reusedBotCheck.status, 400);
+  assert.equal((await reusedBotCheck.json()).error, "bot_check_failed");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_flows").get().count, 1);
+  const otherFlowResponse = await callApi(worker, env, "/api/v1/checkout/flows", {
+    method: "POST", body: { turnstileToken: "valid-checkout-2" }
   });
   assert.equal(otherFlowResponse.status, 201);
   const otherCookie = otherFlowResponse.headers.get("set-cookie").split(";", 1)[0];
@@ -576,7 +648,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(order.referenceType, "order");
   assert.equal(order.financialState, "refunded");
   assert.equal(order.orderStatus, "paid_pending_review");
-  assert.equal(order.supportEmail, "support@snoozesupply.co");
+  assert.equal(order.supportEmail, "support@snussupply.co");
   assert.equal(order.deliveryStatus, "pending");
   assert.equal(order.totals.discountAmount, 1000);
   assert.equal(order.totals.totalAmount, 1720);
@@ -632,6 +704,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const operationsDetail = await callApi(worker, env, `/api/v1/internal/orders/${orderId}`, { method: "GET", headers: operatorHeaders });
   assert.equal(operationsDetail.status, 200);
   const detail = await operationsDetail.json();
+  const routeSlotId = detail.route.slotId;
   assert.deepEqual(detail.recipient, { name: "Ada Lovelace", email: "ada@example.com", phone: "+13035550199" });
   assert.equal(detail.address.postalCode, "80202");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'operations.order_viewed'").get(orderId).count, 1);
@@ -656,6 +729,34 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     assigned_employee_ref: "employee_7",
     scheduled_at: now + 2 * 24 * 60 * 60 * 1000
   });
+  const routeCloseBody = {
+    action: "close",
+    reasonCode: "booking-cutoff",
+    evidenceRef: "route-close-evidence-0001",
+    idempotencyKey: "route-close-transition-0001"
+  };
+  const routeClose = await callApi(worker, env, `/api/v1/internal/route-slots/${routeSlotId}/transitions`, {
+    method: "POST", headers: operatorHeaders, body: routeCloseBody
+  });
+  assert.equal(routeClose.status, 201, await routeClose.clone().text());
+  const duplicateRouteClose = await callApi(worker, env, `/api/v1/internal/route-slots/${routeSlotId}/transitions`, {
+    method: "POST", headers: operatorHeaders, body: routeCloseBody
+  });
+  assert.equal(duplicateRouteClose.status, 200);
+  assert.equal((await duplicateRouteClose.json()).duplicate, true);
+  const conflictingRouteClose = await callApi(worker, env, `/api/v1/internal/route-slots/${routeSlotId}/transitions`, {
+    method: "POST", headers: operatorHeaders,
+    body: { ...routeCloseBody, evidenceRef: "different-route-close-evidence" }
+  });
+  assert.equal(conflictingRouteClose.status, 409);
+  const blockedRouteCancel = await callApi(worker, env, `/api/v1/internal/route-slots/${routeSlotId}/transitions`, {
+    method: "POST", headers: operatorHeaders,
+    body: {
+      action: "cancel", reasonCode: "weather-cancel", evidenceRef: "route-cancel-evidence-0001",
+      idempotencyKey: "route-cancel-transition-0001"
+    }
+  });
+  assert.equal(blockedRouteCancel.status, 409);
   const earlyStart = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
@@ -663,6 +764,12 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   assert.equal(earlyStart.status, 409);
   assert.equal((await earlyStart.json()).error, "route_dispatch_window_closed");
+  Date.now = () => Number(detail.route.startsAt) - 45 * 60 * 1000;
+  const beforeCutoffStart = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
+    method: "POST", headers: operatorHeaders, body: { action: "start", employeeRef: "employee_7" }
+  });
+  assert.equal(beforeCutoffStart.status, 409);
+  assert.equal((await beforeCutoffStart.json()).error, "route_dispatch_not_ready");
   Date.now = () => now + 2 * 24 * 60 * 60 * 1000;
   const start = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
@@ -700,10 +807,44 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   Date.now = originalDateNow;
   assert.equal(native.prepare("SELECT status FROM orders WHERE id = ?").get(orderId).status, "delivered");
   assert.equal(native.prepare("SELECT id_type_checked FROM deliveries WHERE id = ?").get(deliveryId).id_type_checked, "driver_license");
+  assert.equal(native.prepare("SELECT status FROM delivery_route_reservations WHERE delivery_id = ?").get(deliveryId).status, "completed");
+  assert.equal(native.prepare("SELECT status FROM delivery_route_slots WHERE id = ?").get(routeSlotId).status, "completed");
+  assert.throws(
+    () => native.prepare("UPDATE delivery_route_reservations SET order_id = 'rewritten-order' WHERE delivery_id = ?").run(deliveryId),
+    /route_reservation_identity_immutable/
+  );
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'delivery.%'").get(orderId).count, 3);
   const routeAudit = native.prepare("SELECT actor_ref, metadata_json FROM audit_events WHERE object_ref = ? AND action = 'delivery.out_for_delivery'").get(orderId);
   assert.equal(routeAudit.actor_ref, "operator:route-desk");
   assert.equal(JSON.parse(routeAudit.metadata_json).assignedEmployeeRef, "employee_7");
+  const normalCustodyItem = native.prepare("SELECT lot_id FROM order_items WHERE order_id = ? ORDER BY lot_id LIMIT 1").get(orderId);
+  const normalReturn = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
+    method: "POST", headers: operatorHeaders,
+    body: {
+      lotId: normalCustodyItem.lot_id, quantity: 1, fromBucket: "customer", toBucket: "quarantine",
+      reasonCode: "return-intake", evidenceRef: "normal-return-evidence-0001",
+      idempotencyKey: "custody-normal-return-0001"
+    }
+  });
+  assert.equal(normalReturn.status, 201, await normalReturn.clone().text());
+  const normalDamage = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
+    method: "POST", headers: operatorHeaders,
+    body: {
+      lotId: normalCustodyItem.lot_id, quantity: 1, fromBucket: "quarantine", toBucket: "damaged",
+      reasonCode: "seal-opened", evidenceRef: "normal-damage-evidence-0001",
+      idempotencyKey: "custody-normal-damage-0001"
+    }
+  });
+  assert.equal(normalDamage.status, 201, await normalDamage.clone().text());
+  const normalDestroy = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
+    method: "POST", headers: operatorHeaders,
+    body: {
+      lotId: normalCustodyItem.lot_id, quantity: 1, fromBucket: "damaged", toBucket: "destroyed",
+      reasonCode: "destroyed-return", evidenceRef: "normal-destruction-evidence-0001",
+      idempotencyKey: "custody-normal-destroy-0001"
+    }
+  });
+  assert.equal(normalDestroy.status, 201, await normalDestroy.clone().text());
   assert.throws(
     () => native.prepare("UPDATE deliveries SET status = 'scheduled', updated_at = ? WHERE id = ?").run(Date.now(), deliveryId),
     /delivery_status_transition_invalid/
@@ -862,7 +1003,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(native.prepare("SELECT status FROM checkout_attempts").get().status, "refunded");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.refunded'").get(orderId).count, 1);
 
-  const custodyItem = native.prepare("SELECT lot_id, quantity FROM order_items WHERE order_id = ? ORDER BY lot_id LIMIT 1").get(orderId);
+  const custodyItem = native.prepare("SELECT lot_id, quantity FROM order_items WHERE order_id = ? ORDER BY lot_id DESC LIMIT 1").get(orderId);
   const custodyOccurredAt = Date.now();
   const invalidDirectRestock = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
     method: "POST",
@@ -904,7 +1045,43 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
 
   const inventoryLots = await callApi(worker, env, "/api/v1/internal/inventory/lots?include_empty=true", { headers: operatorHeaders });
   assert.equal(inventoryLots.status, 200);
-  assert.equal((await inventoryLots.json()).lots.some((lot) => lot.id === custodyItem.lot_id), true);
+  const inventoryLotsPayload = await inventoryLots.json();
+  assert.equal(inventoryLotsPayload.lots.some((lot) => lot.id === custodyItem.lot_id && lot.receiptVerified), true);
+  assert.equal(inventoryLotsPayload.lots.some((lot) => lot.id === "lot_bad" && !lot.receiptVerified), true);
+  const receiptNow = Date.now();
+  const receiveLotBody = {
+    sku: "SKU-1",
+    lotCode: "LOT-1",
+    supplierInvoiceRef: "supplier-invoice-new-0001",
+    evidenceRef: "receiving-evidence-new-0001",
+    quantityInvoiced: 3,
+    quantityCounted: 3,
+    quantityAccepted: 3,
+    quantityRejected: 0,
+    receivedAt: receiptNow,
+    expiresAt: receiptNow + 90 * 24 * 60 * 60 * 1000,
+    idempotencyKey: "inventory-receipt-api-0001"
+  };
+  const receivedLot = await callApi(worker, env, "/api/v1/internal/inventory/lots", {
+    method: "POST", headers: operatorHeaders, body: receiveLotBody
+  });
+  assert.equal(receivedLot.status, 201, await receivedLot.clone().text());
+  const receivedLotPayload = await receivedLot.json();
+  const duplicateReceivedLot = await callApi(worker, env, "/api/v1/internal/inventory/lots", {
+    method: "POST", headers: operatorHeaders, body: receiveLotBody
+  });
+  assert.equal(duplicateReceivedLot.status, 200);
+  assert.equal((await duplicateReceivedLot.json()).duplicate, true);
+  const conflictingReceivedLot = await callApi(worker, env, "/api/v1/internal/inventory/lots", {
+    method: "POST", headers: operatorHeaders,
+    body: { ...receiveLotBody, quantityInvoiced: 2, quantityCounted: 2, quantityAccepted: 2 }
+  });
+  assert.equal(conflictingReceivedLot.status, 409);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_lots WHERE sku = 'SKU-1' AND lot_code = 'LOT-1'").get().count, 2);
+  assert.throws(
+    () => native.prepare("UPDATE inventory_lots SET lot_code = 'CHANGED' WHERE id = ?").run(receivedLotPayload.lotId),
+    /inventory_received_fields_immutable/
+  );
   const lotAdjustmentBody = {
     kind: "damage", quantity: 1, reasonCode: "damaged-seal", evidenceRef: "damage-photo-0001",
     idempotencyKey: "lot-damage-adjustment-0001"
@@ -1529,9 +1706,9 @@ function lifecycleEnv(db, encodedKey) {
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: ORIGIN,
-    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_NAME: "Snus Supply Test LLC",
     BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
-    SUPPORT_EMAIL: "support@snoozesupply.co",
+    SUPPORT_EMAIL: "support@snussupply.co",
     POLICY_DOCUMENT_DIGEST: "a".repeat(64),
     DELIVERY_EMPLOYEE_REFS: "employee_7"
   };
@@ -1647,7 +1824,7 @@ async function signedStripeRequest(targetWorker, env, payload, pendingTasks) {
   }), env, testContext(pendingTasks));
 }
 
-function seedCommerce(database, now) {
+function seedCommerce(database, now, { lotQuantity = 10 } = {}) {
   const through = now + 45 * 24 * 60 * 60 * 1000;
   database.prepare(`
     INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
@@ -1660,7 +1837,7 @@ function seedCommerce(database, now) {
     WHERE id = 1
   `).run(now);
   database.prepare(`
-    INSERT INTO retail_locations VALUES ('location_1', 'Snooze Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
+    INSERT INTO retail_locations VALUES ('location_1', 'Snus Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
   `).run(through, through, now, now);
   database.prepare(`
     INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
@@ -1671,7 +1848,13 @@ function seedCommerce(database, now) {
       assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
     ) VALUES ('route_slot_1', 'zone_1', ?, ?, ?, 1, 'open', 'employee_7',
       'route_evidence_1', 'checkout-route-slot-0001', ?, ?)
-  `).run(now + 2 * 24 * 60 * 60 * 1000, now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000, now + 24 * 60 * 60 * 1000, now, now);
+  `).run(
+    now + 2 * 24 * 60 * 60 * 1000,
+    now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000,
+    now + 2 * 24 * 60 * 60 * 1000 - 30 * 60 * 1000,
+    now,
+    now
+  );
   const controls = [
     "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog", "product_media_rights",
     "tax_configuration", "age_verification", "service_zone", "notification_delivery", "promotion_approval", "subscription_approval"
@@ -1706,8 +1889,14 @@ function seedCommerce(database, now) {
     INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'subscription', 'price_recurringABC', 900, 'usd', NULL, 1, ?, ?)
   `).run(now, now);
   database.prepare(`
-    INSERT INTO inventory_lots VALUES ('lot_1', 'SKU-1', 'LOT-1', 'invoice_ref', 10, 10, ?, ?, ?, ?)
-  `).run(now, through, now, now);
+    INSERT INTO inventory_lots VALUES ('lot_1', 'SKU-1', 'LOT-1', 'invoice_ref', ?, ?, ?, ?, ?, ?)
+  `).run(lotQuantity, lotQuantity, now, through, now, now);
+  recordInventoryReceipt(database, {
+    lotId: "lot_1",
+    supplierInvoiceRef: "invoice_ref",
+    quantity: lotQuantity,
+    occurredAt: now
+  });
   database.prepare(`
     INSERT INTO promotions (
       id, code, kind, configuration_json, status, starts_at, ends_at,
@@ -1732,14 +1921,50 @@ function seedCommerce(database, now) {
   );
 }
 
+function recordInventoryReceipt(database, { lotId, supplierInvoiceRef, quantity, occurredAt }) {
+  database.prepare(`
+    INSERT INTO inventory_lot_receipts (
+      id, idempotency_key, payload_digest, lot_id, supplier_invoice_ref, evidence_ref,
+      quantity_invoiced, quantity_counted, quantity_accepted, quantity_rejected,
+      variance_reason, actor_ref, occurred_at, recorded_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'operator:receiving-test', ?, ?)
+  `).run(
+    `receipt_${lotId}`,
+    `receipt-idempotency-${lotId}`,
+    "a".repeat(64),
+    lotId,
+    supplierInvoiceRef,
+    `receipt_evidence_${lotId}`,
+    quantity,
+    quantity,
+    quantity,
+    occurredAt,
+    occurredAt
+  );
+}
+
 function providerFetch(state, now) {
   return async (url, options = {}) => {
     const target = String(url);
+    if (target.endsWith("/v1/webhook_endpoints/we_checkout123") && options.method === "GET") {
+      return Response.json({
+        id: "we_checkout123",
+        object: "webhook_endpoint",
+        status: "enabled",
+        url: `${ORIGIN}/api/v1/webhooks/stripe`,
+        api_version: "2025-02-24.acacia",
+        livemode: false,
+        enabled_events: [...REQUIRED_STRIPE_WEBHOOK_EVENTS]
+      });
+    }
     if (target === "https://challenges.cloudflare.com/turnstile/v0/siteverify") {
       const form = new URLSearchParams(options.body);
       const token = form.get("response");
+      const usedTurnstileTokens = state.usedTurnstileTokens ||= new Set();
+      const valid = Boolean(token) && !usedTurnstileTokens.has(token);
+      if (token) usedTurnstileTokens.add(token);
       return Response.json({
-        success: Boolean(token),
+        success: valid,
         action: token === "wrong-action" ? "waitlist" : "checkout_flow",
         hostname: token === "wrong-host" ? "attacker.example" : "shop.example.com"
       });

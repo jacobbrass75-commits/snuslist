@@ -1,6 +1,15 @@
 import { getCommerceState, getSubscriptionState, retryAmbiguousPaymentSession, retryStoredStripeEvent } from "./commerce.js";
 import { REQUIRED_COMMERCE_CONTROLS, configuredPolicyEvidenceRef, decryptText, encryptText, hasConfiguredBusinessContact, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, randomToken, readJson, sha256 } from "./lib.js";
 import { processCommerceOutbox } from "./notifications.js";
+import { paymentAdapter } from "./payments/index.js";
+import {
+  STRIPE_WEBHOOK_PROBE_NAME,
+  STRIPE_WEBHOOK_PROBE_TTL_MS,
+  evaluateStripeWebhookEndpoint,
+  getStripeWebhookProbeState,
+  providerConfigurationDigest,
+  stripeWebhookProbeConfigurationIssues
+} from "./provider-readiness.js";
 
 const ACTIVE_ORDER_STATUSES = ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "failed_delivery"];
 const ALL_ORDER_STATUSES = new Set([
@@ -184,10 +193,14 @@ export async function createWaitlistCampaign(request, env) {
 export async function getOperationsReadiness(request, env) {
   await requireOperator(request, env);
   const now = Date.now();
+  const routeEmployeeRefs = String(env.DELIVERY_EMPLOYEE_REFS || "").split(",")
+    .map((value) => value.trim()).filter((value) => /^[A-Za-z0-9._:-]{2,80}$/.test(value));
+  const routeEmployeeBindings = routeEmployeeRefs.length ? routeEmployeeRefs : ["__no_active_driver__"];
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
-  const [commerce, commercePreflight, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries] = await Promise.all([
+  const [commerce, commercePreflight, providerProbe, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries] = await Promise.all([
     getCommerceState(env, now),
     getCommerceState(previewEnv, now),
+    getStripeWebhookProbeState(env, now),
     env.DB.prepare(`
       SELECT waitlist_open, waitlist_capacity, privacy_policy_version, terms_version, subscription_terms_version,
         (SELECT COUNT(*) FROM waitlist_members WHERE status = 'pending') AS waitlist_pending,
@@ -209,6 +222,7 @@ export async function getOperationsReadiness(request, env) {
       JOIN catalog_prices price ON price.sku = sku.sku AND price.provider = ? AND price.mode = 'one_time'
         AND price.active = 1 AND price.currency = 'usd' AND price.unit_amount > 0
       JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
+      JOIN inventory_lot_receipts receipt ON receipt.lot_id = lot.id
       WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
         AND sku.product_media_review_expires_at > ?
         AND (lot.expires_at IS NULL OR lot.expires_at > ?)
@@ -325,23 +339,30 @@ export async function getOperationsReadiness(request, env) {
   const routeCapacity = await env.DB.prepare(`
     SELECT
       (SELECT COUNT(*) FROM delivery_route_slots slot
+        JOIN delivery_zones zone ON zone.id = slot.zone_id
+        JOIN retail_locations location ON location.id = zone.retail_location_id
         WHERE slot.status = 'open' AND slot.cutoff_at >= ? AND slot.starts_at > ? AND slot.ends_at <= ?
+          AND slot.assigned_employee_ref IN (${routeEmployeeBindings.map(() => "?").join(",")})
+          AND zone.status = 'active' AND zone.effective_at <= slot.starts_at
+          AND (zone.expires_at IS NULL OR zone.expires_at > slot.ends_at)
+          AND location.status = 'active' AND location.license_expires_at > slot.ends_at
+          AND location.delivery_permit_expires_at > slot.ends_at
           AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
             WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity) AS available_slots,
       (SELECT COUNT(*) FROM delivery_route_slots slot
-        WHERE (SELECT COUNT(*) FROM delivery_route_reservations reservation
+        WHERE slot.status IN ('open', 'closed', 'in_progress')
+          AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
           WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) > slot.stop_capacity) AS over_capacity_slots,
       (SELECT COUNT(*) FROM delivery_route_slots left_slot
         JOIN delivery_route_slots right_slot ON right_slot.id > left_slot.id
           AND right_slot.assigned_employee_ref = left_slot.assigned_employee_ref
-          AND right_slot.status IN ('open', 'in_progress') AND left_slot.status IN ('open', 'in_progress')
+          AND right_slot.status IN ('open', 'closed', 'in_progress') AND left_slot.status IN ('open', 'closed', 'in_progress')
           AND left_slot.starts_at < right_slot.ends_at AND left_slot.ends_at > right_slot.starts_at) AS driver_conflicts,
       (SELECT COUNT(*) FROM delivery_route_reservations reservation
-        JOIN checkout_attempts checkout ON checkout.id = reservation.checkout_id
-        WHERE reservation.status = 'held' AND reservation.hold_expires_at <= ?
-          AND checkout.status IN ('expired', 'failed')) AS stale_holds
+        WHERE reservation.status = 'held' AND reservation.hold_expires_at <= ?) AS stale_holds
   `).bind(
-    now + 60 * 60 * 1000, now + 60 * 60 * 1000, now + OPERATING_HORIZON_MS, now
+    now + 60 * 60 * 1000, now + 60 * 60 * 1000, now + OPERATING_HORIZON_MS,
+    ...routeEmployeeBindings, now
   ).first();
   const inventoryCustody = await env.DB.prepare(`
     SELECT
@@ -349,23 +370,39 @@ export async function getOperationsReadiness(request, env) {
         SELECT orders.id, item.lot_id, SUM(item.quantity) AS allocated_quantity,
           COALESCE((SELECT SUM(movement.quantity) FROM inventory_custody_movements movement
             WHERE movement.order_id = orders.id AND movement.lot_id = item.lot_id AND movement.from_bucket = 'allocated'), 0) AS resolved_quantity
-        FROM orders JOIN order_items item ON item.order_id = orders.id
+        FROM orders
+        JOIN deliveries delivery ON delivery.order_id = orders.id
+        JOIN order_items item ON item.order_id = orders.id
         WHERE orders.status IN ('paid_exception', 'cancelled', 'refunded', 'disputed')
-          AND NOT EXISTS (SELECT 1 FROM audit_events event
-            WHERE event.object_type = 'order' AND event.object_ref = orders.id AND event.action = 'delivery.delivered')
+          AND delivery.status != 'delivered'
         GROUP BY orders.id, item.lot_id
         HAVING resolved_quantity < allocated_quantity
       )) AS unresolved_allocations,
       (SELECT COUNT(*) FROM (
-        SELECT order_id, lot_id,
-          SUM(CASE WHEN to_bucket = 'quarantine' THEN quantity ELSE 0 END)
-          - SUM(CASE WHEN from_bucket = 'quarantine' THEN quantity ELSE 0 END) AS quarantine_quantity,
-          MIN(CASE WHEN to_bucket = 'quarantine' THEN recorded_at END) AS opened_at
-        FROM inventory_custody_movements GROUP BY order_id, lot_id
-        HAVING quarantine_quantity > 0 AND opened_at <= ?
+        SELECT incoming.order_id, incoming.lot_id, MIN(incoming.recorded_at) AS opened_at
+        FROM inventory_custody_movements incoming
+        WHERE incoming.to_bucket = 'quarantine'
+          AND (
+            SELECT COALESCE(SUM(prior.quantity), 0)
+            FROM inventory_custody_movements prior
+            WHERE prior.order_id = incoming.order_id AND prior.lot_id = incoming.lot_id
+              AND prior.to_bucket = 'quarantine'
+              AND (prior.recorded_at < incoming.recorded_at OR (prior.recorded_at = incoming.recorded_at AND prior.id <= incoming.id))
+          ) > (
+            SELECT COALESCE(SUM(outgoing.quantity), 0)
+            FROM inventory_custody_movements outgoing
+            WHERE outgoing.order_id = incoming.order_id AND outgoing.lot_id = incoming.lot_id
+              AND outgoing.from_bucket = 'quarantine'
+          )
+        GROUP BY incoming.order_id, incoming.lot_id
+        HAVING opened_at <= ?
       )) AS stale_quarantine,
       (SELECT COUNT(*) FROM inventory_lots
-        WHERE quantity_available > 0 AND expires_at IS NOT NULL AND expires_at <= ?) AS expired_available_lots
+        WHERE quantity_available > 0 AND expires_at IS NOT NULL AND expires_at <= ?) AS expired_available_lots,
+      (SELECT COUNT(*) FROM inventory_lots lot
+        WHERE lot.quantity_available > 0 AND NOT EXISTS (
+          SELECT 1 FROM inventory_lot_receipts receipt WHERE receipt.lot_id = lot.id
+        )) AS unreceipted_lots
   `).bind(now - 24 * 60 * 60 * 1000, now).first();
   const paymentMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : "unconfigured";
   const webhookRotation = webhookRotationReadiness(env, now);
@@ -421,14 +458,27 @@ export async function getOperationsReadiness(request, env) {
   const checks = [
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
     readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
+    readinessCheck(
+      "provider_probe",
+      "Stripe webhook endpoint",
+      providerProbe.ready ? "ready" : "blocked",
+      providerProbe.ready
+        ? `The endpoint configuration and a current-secret Stripe delivery were verified; this probe expires ${new Date(providerProbe.validUntil).toISOString()}.`
+        : `The configuration probe is ${reasonLabel(providerProbe.status)}${providerProbe.details?.issues?.length ? `: ${providerProbe.details.issues.map(reasonLabel).join(", ")}` : "."}`,
+      providerProbe.ready
+        ? "Re-run the configuration probe and send a Stripe Workbench test event after any endpoint or secret change and before it expires."
+        : providerProbe.status === "awaiting_signed_event"
+          ? "Send a test event from Stripe Workbench to prove the configured signing secret and endpoint delivery path."
+          : "Run the authenticated read-only Stripe probe from this desk."
+    ),
     readinessCheck("webhook_rotation", "Webhook secret rotation", webhookRotation.status, webhookRotation.detail, webhookRotation.action),
     readinessCheck("controls", "Compliance evidence", missingControls.length ? "blocked" : "ready", missingControls.length ? `${missingControls.length} required control${missingControls.length === 1 ? "" : "s"} need current evidence.` : "All required controls have current evidence through the operating horizon.", missingControls.length ? `Review: ${missingControls.map(reasonLabel).join(", ")}.` : "Re-review before any evidence expires."),
     readinessCheck("inventory", "Verified inventory", Number(stock?.sku_count || 0) > 0 && Number(stock?.units || 0) > 0 ? "ready" : "blocked", `${Number(stock?.sku_count || 0)} saleable SKU${Number(stock?.sku_count || 0) === 1 ? "" : "s"}; ${Number(stock?.units || 0)} verified unit${Number(stock?.units || 0) === 1 ? "" : "s"}.`, "Keep supplier invoice, lot, authority, product-media approval, price, and expiry records current."),
     readinessCheck(
       "inventory_custody",
       "Inventory custody",
-      Number(inventoryCustody?.unresolved_allocations || 0) === 0 && Number(inventoryCustody?.stale_quarantine || 0) === 0 && Number(inventoryCustody?.expired_available_lots || 0) === 0 ? "ready" : "blocked",
-      `${Number(inventoryCustody?.unresolved_allocations || 0)} unresolved terminal allocation${Number(inventoryCustody?.unresolved_allocations || 0) === 1 ? "" : "s"}; ${Number(inventoryCustody?.stale_quarantine || 0)} quarantine case${Number(inventoryCustody?.stale_quarantine || 0) === 1 ? "" : "s"} older than 24 hours; ${Number(inventoryCustody?.expired_available_lots || 0)} expired lot${Number(inventoryCustody?.expired_available_lots || 0) === 1 ? "" : "s"} still marked available.`,
+      Number(inventoryCustody?.unresolved_allocations || 0) === 0 && Number(inventoryCustody?.stale_quarantine || 0) === 0 && Number(inventoryCustody?.expired_available_lots || 0) === 0 && Number(inventoryCustody?.unreceipted_lots || 0) === 0 ? "ready" : "blocked",
+      `${Number(inventoryCustody?.unresolved_allocations || 0)} unresolved terminal allocation${Number(inventoryCustody?.unresolved_allocations || 0) === 1 ? "" : "s"}; ${Number(inventoryCustody?.stale_quarantine || 0)} quarantine case${Number(inventoryCustody?.stale_quarantine || 0) === 1 ? "" : "s"} older than 24 hours; ${Number(inventoryCustody?.expired_available_lots || 0)} expired lot${Number(inventoryCustody?.expired_available_lots || 0) === 1 ? "" : "s"} still marked available; ${Number(inventoryCustody?.unreceipted_lots || 0)} unreceipted available lot${Number(inventoryCustody?.unreceipted_lots || 0) === 1 ? "" : "s"}.`,
       "Record lot-specific custody evidence. Returned product must enter quarantine before any inspected restock."
     ),
     readinessCheck(
@@ -474,6 +524,15 @@ export async function getOperationsReadiness(request, env) {
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
     checks,
+    providerProbe: {
+      ready: providerProbe.ready,
+      status: providerProbe.status,
+      checkedAt: providerProbe.checkedAt,
+      validUntil: providerProbe.validUntil,
+      signatureVerifiedAt: providerProbe.signatureVerifiedAt,
+      signatureEventType: providerProbe.signatureEventType || null,
+      details: providerProbe.details
+    },
     productMediaExceptions: (mediaExceptions.results || []).map((row) => ({
       sku: row.sku,
       displayName: row.display_name,
@@ -519,6 +578,66 @@ export async function getOperationsReadiness(request, env) {
     paymentEventRecoveryTotal: stalePaymentEvents + retryingPaymentEvents,
     paymentEventRecoveriesTruncated: stalePaymentEvents + retryingPaymentEvents > (paymentEventRecoveries.results || []).length
   });
+}
+
+export async function runStripeWebhookProbe(request, env) {
+  await requireOperator(request, env);
+  const input = await readJson(request);
+  if (input?.confirmed !== true) {
+    throw httpError(400, "provider_probe_confirmation_required", "Confirm the read-only provider check before running it.");
+  }
+  const configurationIssues = stripeWebhookProbeConfigurationIssues(env);
+  if (configurationIssues.length) {
+    throw httpError(503, "provider_probe_unconfigured", "Complete the Stripe endpoint configuration before running the probe.");
+  }
+
+  const now = Date.now();
+  const validUntil = now + STRIPE_WEBHOOK_PROBE_TTL_MS;
+  const configDigest = await providerConfigurationDigest(env);
+  let evaluation;
+  try {
+    const endpoint = await paymentAdapter(env).retrieveWebhookEndpoint(env.STRIPE_WEBHOOK_ENDPOINT_ID);
+    evaluation = evaluateStripeWebhookEndpoint(endpoint, env);
+  } catch (error) {
+    const providerErrorCode = /^[A-Za-z0-9._:-]{3,100}$/.test(String(error?.code || ""))
+      ? String(error.code)
+      : "provider_request_failed";
+    evaluation = {
+      status: "failed",
+      details: { issues: ["provider_retrieval_failed"], providerErrorCode }
+    };
+  }
+
+  const id = crypto.randomUUID();
+  const detailsJson = JSON.stringify(evaluation.details);
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO provider_probe_results (
+        id, probe_name, config_digest, status, details_json, actor_ref, checked_at, valid_until
+      ) VALUES (?, ?, ?, ?, ?, 'operator:route-desk', ?, ?)
+    `).bind(id, STRIPE_WEBHOOK_PROBE_NAME, configDigest, evaluation.status, detailsJson, now, validUntil),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      VALUES (?, 'operator:route-desk', 'provider.stripe_webhook_probed', 'provider_webhook_endpoint', ?, ?, ?)
+    `).bind(crypto.randomUUID(), env.STRIPE_WEBHOOK_ENDPOINT_ID, JSON.stringify({
+      probeId: id,
+      status: evaluation.status,
+      configDigest,
+      issues: evaluation.details.issues || [],
+      validUntil
+    }), now)
+  ]);
+  const providerProbe = await getStripeWebhookProbeState(env, now);
+  return jsonResponse({
+    probe: {
+      ready: providerProbe.ready,
+      status: providerProbe.status,
+      checkedAt: providerProbe.checkedAt,
+      validUntil: providerProbe.validUntil,
+      signatureVerifiedAt: providerProbe.signatureVerifiedAt,
+      details: providerProbe.details
+    }
+  }, 201);
 }
 
 export async function retryOperationsCheckoutRecovery(request, env, checkoutId) {
@@ -661,7 +780,9 @@ export async function listDeliveryRouteSlots(request, env, url) {
     SELECT slot.id, slot.zone_id, zone.locality, zone.postal_code,
       slot.starts_at, slot.ends_at, slot.cutoff_at, slot.stop_capacity, slot.status,
       slot.assigned_employee_ref, slot.evidence_ref, slot.created_at, slot.updated_at,
-      COALESCE(SUM(CASE WHEN reservation.status IN ('held', 'confirmed') THEN 1 ELSE 0 END), 0) AS reserved_stops
+      COALESCE(SUM(CASE WHEN reservation.status IN ('held', 'confirmed') THEN 1 ELSE 0 END), 0) AS reserved_stops,
+      COALESCE(SUM(CASE WHEN reservation.status = 'held' THEN 1 ELSE 0 END), 0) AS held_stops,
+      COALESCE(SUM(CASE WHEN reservation.status = 'confirmed' THEN 1 ELSE 0 END), 0) AS confirmed_stops
     FROM delivery_route_slots slot
     JOIN delivery_zones zone ON zone.id = slot.zone_id
     LEFT JOIN delivery_route_reservations reservation ON reservation.slot_id = slot.id
@@ -679,23 +800,32 @@ export async function listDeliveryRouteSlots(request, env, url) {
   return jsonResponse({
     generatedAt: now,
     zones: (zones.results || []).map((zone) => ({ id: zone.id, locality: zone.locality, postalCode: zone.postal_code })),
-    slots: (rows.results || []).map((row) => ({
-      id: row.id,
-      zoneId: row.zone_id,
-      locality: row.locality,
-      postalCode: row.postal_code,
-      startsAt: row.starts_at,
-      endsAt: row.ends_at,
-      cutoffAt: row.cutoff_at,
-      stopCapacity: Number(row.stop_capacity),
-      reservedStops: Number(row.reserved_stops),
-      remainingStops: Math.max(0, Number(row.stop_capacity) - Number(row.reserved_stops)),
-      status: row.status,
-      assignedEmployeeRef: row.assigned_employee_ref,
-      evidenceRef: row.evidence_ref,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at
-    }))
+    slots: (rows.results || []).map((row) => {
+      const reservedStops = Number(row.reserved_stops);
+      const availableActions = [];
+      if (row.status === "open") availableActions.push("close");
+      if (["open", "closed"].includes(row.status) && reservedStops === 0) availableActions.push("cancel");
+      return {
+        id: row.id,
+        zoneId: row.zone_id,
+        locality: row.locality,
+        postalCode: row.postal_code,
+        startsAt: row.starts_at,
+        endsAt: row.ends_at,
+        cutoffAt: row.cutoff_at,
+        stopCapacity: Number(row.stop_capacity),
+        reservedStops,
+        heldStops: Number(row.held_stops),
+        confirmedStops: Number(row.confirmed_stops),
+        remainingStops: Math.max(0, Number(row.stop_capacity) - reservedStops),
+        status: row.status,
+        availableActions,
+        assignedEmployeeRef: row.assigned_employee_ref,
+        evidenceRef: row.evidence_ref,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at
+      };
+    })
   });
 }
 
@@ -758,12 +888,96 @@ export async function createDeliveryRouteSlot(request, env) {
       `).bind(crypto.randomUUID(), slotId, JSON.stringify({ zoneId, startsAt, endsAt, cutoffAt, stopCapacity, employeeRef, evidenceRef }), now)
     ]);
   } catch (error) {
+    if (/delivery_route_slots\.idempotency_key|uq_route_slots_idempotency/i.test(String(error?.message || error))) {
+      const raced = await env.DB.prepare("SELECT * FROM delivery_route_slots WHERE idempotency_key = ?").bind(idempotencyKey).first();
+      if (
+        raced && raced.zone_id === zoneId && Number(raced.starts_at) === startsAt && Number(raced.ends_at) === endsAt &&
+        Number(raced.cutoff_at) === cutoffAt && Number(raced.stop_capacity) === stopCapacity &&
+        raced.assigned_employee_ref === employeeRef && raced.evidence_ref === evidenceRef
+      ) return jsonResponse({ created: false, duplicate: true, slotId: raced.id, status: raced.status });
+      throw httpError(409, "route_slot_idempotency_conflict", "That idempotency key already describes a different route slot.");
+    }
     if (/route_driver_overlap/i.test(String(error?.message || error))) {
       throw httpError(409, "route_driver_overlap", "That driver already has an overlapping active route.");
     }
     throw error;
   }
   return jsonResponse({ created: true, duplicate: false, slotId, status: "open" }, 201);
+}
+
+export async function transitionDeliveryRouteSlot(request, env, slotId) {
+  await requireOperator(request, env);
+  if (!/^[A-Za-z0-9._:-]{2,80}$/.test(String(slotId || ""))) throw httpError(400, "invalid_route_slot_id", "Choose a valid route slot.");
+  const input = await readJson(request);
+  const action = String(input?.action || "").trim().toLowerCase();
+  const requestedToStatus = { close: "closed", cancel: "cancelled" }[action];
+  if (!requestedToStatus) throw httpError(400, "route_slot_action_invalid", "Choose close or cancel for this route slot.");
+  const reasonCode = String(input?.reasonCode || "").trim().toLowerCase();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
+  const recordedAt = Date.now();
+  const existing = await env.DB.prepare(`
+    SELECT id, payload_digest, slot_id, from_status, to_status, occurred_at, recorded_at
+    FROM delivery_route_slot_transitions WHERE idempotency_key = ?
+  `).bind(idempotencyKey).first();
+  if (!/^[a-z0-9][a-z0-9._:-]{2,79}$/.test(reasonCode)) throw httpError(400, "route_slot_reason_invalid", "Enter a stable route reason code between 3 and 80 characters.");
+  if (evidenceRef.length < 8 || evidenceRef.length > 200) throw httpError(400, "route_slot_evidence_required", "Attach the closure or cancellation evidence reference.");
+  if (!/^[a-z0-9][a-z0-9._:-]{11,99}$/.test(idempotencyKey)) throw httpError(400, "route_slot_idempotency_required", "Use a stable 12–100 character idempotency key.");
+  const occurredAt = input?.occurredAt == null ? Number(existing?.occurred_at || recordedAt) : parseTimestamp(input.occurredAt);
+  if (!existing && (occurredAt < recordedAt - 30 * 24 * 60 * 60 * 1000 || occurredAt > recordedAt + 5 * 60 * 1000)) {
+    throw httpError(400, "route_slot_occurrence_invalid", "The route event must be within the last 30 days and not in the future.");
+  }
+  let fromStatus;
+  if (existing) {
+    fromStatus = existing.from_status;
+    if (existing.slot_id !== slotId || existing.to_status !== requestedToStatus) {
+      throw httpError(409, "route_slot_idempotency_conflict", "That idempotency key already records a different route event.");
+    }
+  } else {
+    const slot = await env.DB.prepare("SELECT status FROM delivery_route_slots WHERE id = ?").bind(slotId).first();
+    if (!slot) throw httpError(404, "route_slot_not_found", "That route slot no longer exists.");
+    fromStatus = slot.status;
+    if ((action === "close" && fromStatus !== "open") || (action === "cancel" && !["open", "closed"].includes(fromStatus))) {
+      throw httpError(409, "route_slot_transition_unavailable", "That route is no longer in a state where this action is allowed.");
+    }
+  }
+  const canonical = JSON.stringify({ slotId, fromStatus, toStatus: requestedToStatus, reasonCode, evidenceRef, occurredAt });
+  const payloadDigest = await sha256(canonical);
+  if (existing) {
+    if (existing.payload_digest !== payloadDigest) throw httpError(409, "route_slot_idempotency_conflict", "That idempotency key already records a different route event.");
+    return jsonResponse({ recorded: false, duplicate: true, transitionId: existing.id, slotId, status: existing.to_status, recordedAt: existing.recorded_at });
+  }
+  const transitionId = crypto.randomUUID();
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO delivery_route_slot_transitions (
+          id, idempotency_key, payload_digest, slot_id, from_status, to_status,
+          reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'operator:route-desk', ?, ?)
+      `).bind(transitionId, idempotencyKey, payloadDigest, slotId, fromStatus, requestedToStatus, reasonCode, evidenceRef, occurredAt, recordedAt),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', ?, 'delivery_route_slot', ?, ?, ?)
+      `).bind(crypto.randomUUID(), `route.slot_${requestedToStatus}`, slotId, JSON.stringify({ transitionId, fromStatus, toStatus: requestedToStatus, reasonCode, evidenceRef }), recordedAt)
+    ]);
+  } catch (error) {
+    if (/delivery_route_slot_transitions\.idempotency_key|uq_route_slot_transition_idempotency/i.test(String(error?.message || error))) {
+      const raced = await env.DB.prepare(`
+        SELECT id, payload_digest, slot_id, to_status, recorded_at
+        FROM delivery_route_slot_transitions WHERE idempotency_key = ?
+      `).bind(idempotencyKey).first();
+      if (raced?.payload_digest === payloadDigest && raced.slot_id === slotId && raced.to_status === requestedToStatus) {
+        return jsonResponse({ recorded: false, duplicate: true, transitionId: raced.id, slotId, status: raced.to_status, recordedAt: raced.recorded_at });
+      }
+      throw httpError(409, "route_slot_idempotency_conflict", "That idempotency key already records a different route event.");
+    }
+    if (/route_slot_(transition_unavailable|has_active_bookings)/i.test(String(error?.message || error))) {
+      throw httpError(409, "route_slot_transition_unavailable", "That route changed or still has active bookings. Refresh the desk before changing it.");
+    }
+    throw error;
+  }
+  return jsonResponse({ recorded: true, duplicate: false, transitionId, slotId, status: requestedToStatus, recordedAt }, 201);
 }
 
 export async function recordInventoryDisposition(request, env, orderId) {
@@ -785,7 +999,8 @@ export async function recordInventoryDisposition(request, env, orderId) {
   const transitions = new Set([
     "allocated:quarantine", "allocated:damaged", "allocated:destroyed", "allocated:returned_supplier", "allocated:not_recovered",
     "customer:quarantine",
-    "quarantine:available", "quarantine:damaged", "quarantine:destroyed", "quarantine:returned_supplier"
+    "quarantine:available", "quarantine:damaged", "quarantine:destroyed", "quarantine:returned_supplier",
+    "damaged:destroyed"
   ]);
   if (!/^[A-Za-z0-9._:-]{2,100}$/.test(lotId)) throw httpError(400, "invalid_lot_id", "Choose a valid lot from this order.");
   if (!transitions.has(`${fromBucket}:${toBucket}`)) throw httpError(400, "inventory_transition_invalid", "Choose a permitted custody transition; returned product must enter quarantine before restock.");
@@ -817,6 +1032,14 @@ export async function recordInventoryDisposition(request, env, orderId) {
       `).bind(crypto.randomUUID(), orderId, JSON.stringify({ movementId, lotId, fromBucket, toBucket, quantity, reasonCode, evidenceRef }), recordedAt)
     ]);
   } catch (error) {
+    if (/inventory_custody_movements\.idempotency_key|uq_inventory_custody_idempotency/i.test(String(error?.message || error))) {
+      const raced = await env.DB.prepare("SELECT id, payload_digest, recorded_at FROM inventory_custody_movements WHERE idempotency_key = ?")
+        .bind(idempotencyKey).first();
+      if (raced?.payload_digest === payloadDigest) {
+        return jsonResponse({ recorded: false, duplicate: true, movementId: raced.id, recordedAt: raced.recorded_at });
+      }
+      throw httpError(409, "inventory_idempotency_conflict", "That idempotency key already records a different custody event.");
+    }
     if (/inventory_custody_unavailable/i.test(String(error?.message || error))) {
       throw httpError(409, "inventory_custody_unavailable", "That quantity is not available in the selected custody bucket. Refresh the order and reconcile the earlier movement first.");
     }
@@ -828,19 +1051,28 @@ export async function recordInventoryDisposition(request, env, orderId) {
 export async function listInventoryLots(request, env, url) {
   await requireOperator(request, env);
   const includeEmpty = url.searchParams.get("include_empty") === "true";
-  const rows = await env.DB.prepare(`
+  const now = Date.now();
+  const [rows, skus] = await Promise.all([env.DB.prepare(`
     SELECT lot.id, lot.sku, sku.display_name, lot.lot_code, lot.supplier_invoice_ref,
       lot.quantity_received, lot.quantity_available, lot.received_at, lot.expires_at, lot.updated_at,
+      receipt.id AS receipt_id, receipt.evidence_ref AS receipt_evidence_ref,
       (SELECT COUNT(*) FROM inventory_reservations reservation
         WHERE reservation.lot_id = lot.id AND reservation.status = 'reserved') AS active_reservations,
       (SELECT COUNT(*) FROM inventory_lot_adjustments adjustment WHERE adjustment.lot_id = lot.id) AS adjustment_count
     FROM inventory_lots lot JOIN catalog_skus sku ON sku.sku = lot.sku
+    LEFT JOIN inventory_lot_receipts receipt ON receipt.lot_id = lot.id
     WHERE (? = 1 OR lot.quantity_available > 0)
     ORDER BY CASE WHEN lot.expires_at IS NULL THEN 1 ELSE 0 END, lot.expires_at, sku.display_name, lot.lot_code
     LIMIT 250
-  `).bind(includeEmpty ? 1 : 0).all();
+  `).bind(includeEmpty ? 1 : 0).all(), env.DB.prepare(`
+    SELECT sku, display_name, distributor_sku
+    FROM catalog_skus
+    WHERE active = 1 AND authority_review_expires_at > ? AND length(trim(marketing_authority_ref)) >= 8
+    ORDER BY display_name, sku
+  `).bind(now).all()]);
   return jsonResponse({
-    generatedAt: Date.now(),
+    generatedAt: now,
+    skus: (skus.results || []).map((row) => ({ sku: row.sku, displayName: row.display_name, distributorSku: row.distributor_sku })),
     lots: (rows.results || []).map((row) => ({
       id: row.id,
       sku: row.sku,
@@ -851,11 +1083,111 @@ export async function listInventoryLots(request, env, url) {
       quantityAvailable: Number(row.quantity_available),
       receivedAt: row.received_at,
       expiresAt: row.expires_at,
+      receiptVerified: Boolean(row.receipt_id),
+      receiptEvidenceRef: row.receipt_evidence_ref,
       activeReservations: Number(row.active_reservations),
       adjustmentCount: Number(row.adjustment_count),
       updatedAt: row.updated_at
     }))
   });
+}
+
+export async function receiveInventoryLot(request, env) {
+  await requireOperator(request, env);
+  const input = await readJson(request);
+  const sku = String(input?.sku || "").trim();
+  const lotCode = String(input?.lotCode || "").trim();
+  const supplierInvoiceRef = String(input?.supplierInvoiceRef || "").trim();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const quantityInvoiced = Number(input?.quantityInvoiced);
+  const quantityCounted = Number(input?.quantityCounted);
+  const quantityAccepted = Number(input?.quantityAccepted);
+  const quantityRejected = Number(input?.quantityRejected);
+  const varianceReason = input?.varianceReason == null || String(input.varianceReason).trim() === "" ? null : String(input.varianceReason).trim();
+  const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
+  const recordedAt = Date.now();
+  const existing = await env.DB.prepare(`
+    SELECT receipt.id, receipt.payload_digest, receipt.lot_id, receipt.occurred_at, receipt.recorded_at
+    FROM inventory_lot_receipts receipt WHERE receipt.idempotency_key = ?
+  `).bind(idempotencyKey).first();
+  const receivedAt = input?.receivedAt == null ? Number(existing?.occurred_at || recordedAt) : parseTimestamp(input.receivedAt);
+  const expiresAt = parseTimestamp(input?.expiresAt);
+  if (!/^[A-Za-z0-9._:-]{2,100}$/.test(sku)) throw httpError(400, "inventory_sku_invalid", "Choose an approved catalog SKU.");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{1,99}$/.test(lotCode)) throw httpError(400, "inventory_lot_code_invalid", "Enter the exact 2–100 character manufacturer lot code.");
+  if (supplierInvoiceRef.length < 8 || supplierInvoiceRef.length > 200) throw httpError(400, "inventory_invoice_required", "Attach the supplier invoice reference.");
+  if (evidenceRef.length < 8 || evidenceRef.length > 200) throw httpError(400, "inventory_evidence_required", "Attach the receiving record or invoice evidence reference.");
+  if (
+    !Number.isInteger(quantityInvoiced) || quantityInvoiced < 1 || quantityInvoiced > 10000 ||
+    !Number.isInteger(quantityCounted) || quantityCounted < 0 || quantityCounted > 10000 ||
+    !Number.isInteger(quantityAccepted) || quantityAccepted < 1 || quantityAccepted > 10000 ||
+    !Number.isInteger(quantityRejected) || quantityRejected < 0 || quantityRejected > 10000 ||
+    quantityCounted !== quantityAccepted + quantityRejected
+  ) throw httpError(400, "inventory_quantity_invalid", "Counted units must equal accepted plus rejected units, with at least one accepted unit.");
+  if ((quantityInvoiced !== quantityCounted || quantityRejected > 0) && (!varianceReason || varianceReason.length < 3 || varianceReason.length > 200)) {
+    throw httpError(400, "inventory_variance_required", "Explain every invoice, count, or rejected-unit variance.");
+  }
+  if (quantityInvoiced === quantityCounted && quantityRejected === 0 && varianceReason) {
+    throw httpError(400, "inventory_variance_unnecessary", "Remove the variance reason when the invoice and accepted count match exactly.");
+  }
+  if (!/^[a-z0-9][a-z0-9._:-]{11,99}$/.test(idempotencyKey)) throw httpError(400, "inventory_idempotency_required", "Use a stable 12–100 character idempotency key.");
+  if (!existing && (receivedAt < recordedAt - 365 * 24 * 60 * 60 * 1000 || receivedAt > recordedAt + 5 * 60 * 1000)) {
+    throw httpError(400, "inventory_received_at_invalid", "The receiving date must be within the last year and not in the future.");
+  }
+  if (expiresAt <= receivedAt + 24 * 60 * 60 * 1000 || expiresAt > receivedAt + 5 * 365 * 24 * 60 * 60 * 1000) {
+    throw httpError(400, "inventory_expiry_invalid", "Enter the exact package expiry between one day and five years after receipt.");
+  }
+  const canonical = JSON.stringify({ sku, lotCode, supplierInvoiceRef, evidenceRef, quantityInvoiced, quantityCounted, quantityAccepted, quantityRejected, varianceReason, receivedAt, expiresAt });
+  const payloadDigest = await sha256(canonical);
+  if (existing) {
+    if (existing.payload_digest !== payloadDigest) throw httpError(409, "inventory_idempotency_conflict", "That idempotency key already records a different inventory receipt.");
+    return jsonResponse({ recorded: false, duplicate: true, receiptId: existing.id, lotId: existing.lot_id, recordedAt: existing.recorded_at });
+  }
+  const catalog = await env.DB.prepare(`
+    SELECT sku FROM catalog_skus
+    WHERE sku = ? AND active = 1 AND authority_review_expires_at > ?
+      AND length(trim(marketing_authority_ref)) >= 8 AND length(trim(distributor_sku)) > 0
+  `).bind(sku, recordedAt).first();
+  if (!catalog) throw httpError(409, "inventory_catalog_unavailable", "That SKU is not an active, currently reviewed catalog item.");
+  const lotId = crypto.randomUUID();
+  const receiptId = crypto.randomUUID();
+  try {
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO inventory_lots (
+          id, sku, lot_code, supplier_invoice_ref, quantity_received, quantity_available,
+          received_at, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(lotId, sku, lotCode, supplierInvoiceRef, quantityAccepted, quantityAccepted, receivedAt, expiresAt, recordedAt, recordedAt),
+      env.DB.prepare(`
+        INSERT INTO inventory_lot_receipts (
+          id, idempotency_key, payload_digest, lot_id, supplier_invoice_ref, evidence_ref,
+          quantity_invoiced, quantity_counted, quantity_accepted, quantity_rejected, variance_reason,
+          actor_ref, occurred_at, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'operator:route-desk', ?, ?)
+      `).bind(receiptId, idempotencyKey, payloadDigest, lotId, supplierInvoiceRef, evidenceRef, quantityInvoiced, quantityCounted, quantityAccepted, quantityRejected, varianceReason, receivedAt, recordedAt),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'inventory.lot_received', 'inventory_lot', ?, ?, ?)
+      `).bind(crypto.randomUUID(), lotId, JSON.stringify({ receiptId, sku, lotCode, supplierInvoiceRef, evidenceRef, quantityInvoiced, quantityCounted, quantityAccepted, quantityRejected, varianceReason, receivedAt, expiresAt }), recordedAt)
+    ]);
+  } catch (error) {
+    if (/inventory_lot_receipts\.idempotency_key|uq_inventory_lot_receipt_idempotency/i.test(String(error?.message || error))) {
+      const raced = await env.DB.prepare("SELECT id, payload_digest, lot_id, recorded_at FROM inventory_lot_receipts WHERE idempotency_key = ?")
+        .bind(idempotencyKey).first();
+      if (raced?.payload_digest === payloadDigest) {
+        return jsonResponse({ recorded: false, duplicate: true, receiptId: raced.id, lotId: raced.lot_id, recordedAt: raced.recorded_at });
+      }
+      throw httpError(409, "inventory_idempotency_conflict", "That idempotency key already records a different inventory receipt.");
+    }
+    if (/UNIQUE constraint failed: inventory_lots\.sku, inventory_lots\.lot_code, inventory_lots\.supplier_invoice_ref/i.test(String(error?.message || error))) {
+      throw httpError(409, "inventory_lot_exists", "That exact invoice line, SKU, and manufacturer lot code already exists. Refresh before recording another receipt.");
+    }
+    if (/inventory_receipt_invalid/i.test(String(error?.message || error))) {
+      throw httpError(409, "inventory_receipt_invalid", "The receipt no longer matches the catalog lot. Refresh and reconcile before retrying.");
+    }
+    throw error;
+  }
+  return jsonResponse({ recorded: true, duplicate: false, receiptId, lotId, recordedAt }, 201);
 }
 
 export async function recordInventoryLotAdjustment(request, env, lotId) {
@@ -900,6 +1232,14 @@ export async function recordInventoryLotAdjustment(request, env, lotId) {
       `).bind(crypto.randomUUID(), lotId, JSON.stringify({ adjustmentId, kind, quantity, reasonCode, evidenceRef }), recordedAt)
     ]);
   } catch (error) {
+    if (/inventory_lot_adjustments\.idempotency_key|uq_inventory_lot_adjustment_idempotency/i.test(String(error?.message || error))) {
+      const raced = await env.DB.prepare("SELECT id, payload_digest, recorded_at FROM inventory_lot_adjustments WHERE idempotency_key = ?")
+        .bind(idempotencyKey).first();
+      if (raced?.payload_digest === payloadDigest) {
+        return jsonResponse({ recorded: false, duplicate: true, adjustmentId: raced.id, recordedAt: raced.recorded_at });
+      }
+      throw httpError(409, "inventory_idempotency_conflict", "That idempotency key already records a different lot adjustment.");
+    }
     if (/inventory_adjustment_unavailable/i.test(String(error?.message || error))) {
       throw httpError(409, "inventory_adjustment_unavailable", "That adjustment is not valid for the lot's current available balance or expiry evidence.");
     }
@@ -1226,6 +1566,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
   let notificationScheduledAt = delivery.scheduled_at;
   const beforeTransition = [];
   const afterTransition = [];
+  let requiredRouteLifecycleOffset = null;
   if (action === "schedule") {
     if (!["pending", "failed"].includes(delivery.status)) throw invalidTransition();
     const requestedSlotId = delivery.status === "failed" ? String(input.routeSlotId || "").trim() : delivery.route_slot_id;
@@ -1273,16 +1614,57 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     if (!delivery.route_slot_id || now < Number(delivery.route_starts_at) - 60 * 60 * 1000 || now >= Number(delivery.route_ends_at)) {
       throw httpError(409, "route_dispatch_window_closed", "Begin this attended route no earlier than one hour before its assigned window and before it ends.");
     }
+    const dispatch = await env.DB.prepare(`
+      SELECT slot.status, slot.cutoff_at,
+        (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = slot.id AND reservation.status = 'held') AS held_stops,
+        (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          JOIN deliveries booked_delivery ON booked_delivery.id = reservation.delivery_id
+          WHERE reservation.slot_id = slot.id AND reservation.status = 'confirmed'
+            AND booked_delivery.status NOT IN ('scheduled', 'out_for_delivery')) AS unscheduled_stops,
+        (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = slot.id AND reservation.delivery_id = ?
+            AND reservation.status = 'confirmed') AS current_reservation
+      FROM delivery_route_slots slot WHERE slot.id = ?
+    `).bind(deliveryId, delivery.route_slot_id).first();
+    if (
+      !dispatch || !["open", "closed", "in_progress"].includes(dispatch.status) ||
+      now < Number(dispatch.cutoff_at) || Number(dispatch.held_stops) !== 0 ||
+      Number(dispatch.unscheduled_stops) !== 0 || Number(dispatch.current_reservation) !== 1
+    ) {
+      throw httpError(409, "route_dispatch_not_ready", "Close booking and schedule every confirmed stop before dispatching this route.");
+    }
     await requireDeliveryAuthorization(delivery, env, now);
     statement = env.DB.prepare(`
       UPDATE deliveries SET status = 'out_for_delivery', updated_at = ?
       WHERE id = ? AND status = 'scheduled'
         AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'scheduled')
+        AND EXISTS (
+          SELECT 1 FROM delivery_route_slots slot
+          JOIN delivery_route_reservations current_reservation
+            ON current_reservation.slot_id = slot.id AND current_reservation.delivery_id = deliveries.id
+          WHERE slot.id = deliveries.route_slot_id
+            AND slot.status IN ('open', 'closed', 'in_progress') AND slot.cutoff_at <= ?
+            AND slot.starts_at <= ? + 3600000 AND slot.ends_at > ?
+            AND slot.assigned_employee_ref = deliveries.assigned_employee_ref
+            AND current_reservation.status = 'confirmed'
+            AND NOT EXISTS (
+              SELECT 1 FROM delivery_route_reservations held
+              WHERE held.slot_id = slot.id AND held.status = 'held'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM delivery_route_reservations booked
+              JOIN deliveries booked_delivery ON booked_delivery.id = booked.delivery_id
+              WHERE booked.slot_id = slot.id AND booked.status = 'confirmed'
+                AND booked_delivery.status NOT IN ('scheduled', 'out_for_delivery')
+            )
+        )
     `)
-      .bind(now, deliveryId);
+      .bind(now, deliveryId, now, now, now);
+    requiredRouteLifecycleOffset = afterTransition.length;
     afterTransition.push(env.DB.prepare(`
       UPDATE delivery_route_slots SET status = 'in_progress', updated_at = ?
-      WHERE id = ? AND status IN ('open', 'closed')
+      WHERE id = ? AND status IN ('open', 'closed', 'in_progress')
     `).bind(now, delivery.route_slot_id));
   } else if (action === "delivered") {
     assertAssignedEmployee(delivery, input.employeeRef, env);
@@ -1303,6 +1685,14 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       UPDATE delivery_route_reservations SET status = 'completed', updated_at = ?
       WHERE delivery_id = ? AND slot_id = ? AND status = 'confirmed'
     `).bind(now, deliveryId, delivery.route_slot_id));
+    afterTransition.push(env.DB.prepare(`
+      UPDATE delivery_route_slots SET status = 'completed', updated_at = ?
+      WHERE id = ? AND status = 'in_progress'
+        AND NOT EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = delivery_route_slots.id AND reservation.status IN ('held', 'confirmed')
+        )
+    `).bind(now, delivery.route_slot_id));
   } else if (action === "failed") {
     assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
@@ -1317,6 +1707,14 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       UPDATE delivery_route_reservations SET status = 'failed', updated_at = ?
       WHERE delivery_id = ? AND slot_id = ? AND status = 'confirmed'
     `).bind(now, deliveryId, delivery.route_slot_id));
+    afterTransition.push(env.DB.prepare(`
+      UPDATE delivery_route_slots SET status = 'completed', updated_at = ?
+      WHERE id = ? AND status = 'in_progress'
+        AND NOT EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = delivery_route_slots.id AND reservation.status IN ('held', 'confirmed')
+        )
+    `).bind(now, delivery.route_slot_id));
   } else {
     throw httpError(400, "invalid_delivery_action", "Choose a valid delivery action.");
   }
@@ -1359,6 +1757,10 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     `).bind(outboxId, subjectRef, encrypted.cipher, encrypted.iv, currentKeyVersion, now, now, deliveryId, nextStatus, now)
   ]);
   if (Number(results[transitionIndex]?.meta?.changes || 0) !== 1) throw httpError(409, "delivery_changed", "The delivery changed. Refresh before trying again.");
+  if (
+    requiredRouteLifecycleOffset !== null &&
+    Number(results[transitionIndex + 1 + requiredRouteLifecycleOffset]?.meta?.changes || 0) !== 1
+  ) throw httpError(409, "route_dispatch_changed", "The attended route changed while dispatch was starting. Stop and refresh the route desk.");
   const stored = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'delivery_update'")
     .bind(subjectRef).first();
   if (stored?.id) ctx?.waitUntil(processCommerceOutbox(env, stored.id));

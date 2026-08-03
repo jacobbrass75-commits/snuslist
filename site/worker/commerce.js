@@ -20,6 +20,7 @@ import {
   verifyTimedSignature
 } from "./lib.js";
 import { paymentAdapter } from "./payments/index.js";
+import { getStripeWebhookProbeState, providerConfigurationDigest } from "./provider-readiness.js";
 import { processCommerceOutbox } from "./notifications.js";
 import { resolveAutomaticOffer } from "./offers.js";
 import {
@@ -54,12 +55,13 @@ function validWebhookRotation(currentSecret, previousSecret, previousExpiresAt, 
 }
 
 async function verifyRotatingTimedSignature(payload, signatureHeader, currentSecret, previousSecret, previousExpiresAt) {
-  if (currentSecret && await verifyTimedSignature(payload, signatureHeader, currentSecret)) return true;
+  if (currentSecret && await verifyTimedSignature(payload, signatureHeader, currentSecret)) return "current";
+  const now = Date.now();
+  if (!currentSecret || !validWebhookRotation(currentSecret, previousSecret, previousExpiresAt, now)) return null;
   const previous = String(previousSecret || "");
-  if (!previous || previous === String(currentSecret || "")) return false;
   const expiresAt = parseWebhookRotationExpiry(previousExpiresAt);
-  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
-  return verifyTimedSignature(payload, signatureHeader, previous);
+  if (!Number.isFinite(expiresAt) || expiresAt <= now || expiresAt > now + WEBHOOK_ROTATION_MAX_OVERLAP_MS) return null;
+  return await verifyTimedSignature(payload, signatureHeader, previous) ? "previous" : null;
 }
 
 function parseWebhookRotationExpiry(value) {
@@ -73,6 +75,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   const operationalThrough = Math.max(requiredThrough, now + DELIVERY_OPERATING_HORIZON_MS);
   const requiredEnv = [
     "PAYMENT_PROVIDER", "PAYMENT_PROVIDER_SECRET", "PAYMENT_PROVIDER_API_VERSION", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_EXPECT_LIVEMODE",
+    "STRIPE_WEBHOOK_ENDPOINT_ID",
     "STRIPE_DELIVERY_TAX_CODE",
     "AGE_VERIFICATION_PROVIDER", "AGE_VERIFICATION_PROVIDER_ENDPOINT", "AGE_VERIFICATION_PROVIDER_SECRET", "AGE_VERIFICATION_WEBHOOK_SECRET",
     "AGE_VERIFICATION_REDIRECT_ORIGINS",
@@ -84,7 +87,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   ];
   if (env.LIVE_CHECKOUT_ENABLED !== "true") return { available: false, reason: "kill_switch" };
   if (requiredEnv.some((key) => !env[key])) return { available: false, reason: "adapter_configuration" };
-  if (env.REQUIRE_TURNSTILE === "true" && (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY)) {
+  if (env.REQUIRE_TURNSTILE !== "true" || !env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY) {
     return { available: false, reason: "bot_protection" };
   }
   if (
@@ -99,6 +102,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     !new RegExp(`^(?:sk|rk)_${expectedMode}_`).test(env.PAYMENT_PROVIDER_SECRET) ||
     !/^\d{4}-\d{2}-\d{2}\.[a-z]+$/.test(String(env.PAYMENT_PROVIDER_API_VERSION)) ||
     !String(env.PAYMENT_WEBHOOK_SECRET).startsWith("whsec_") ||
+    !/^we_[A-Za-z0-9]+$/.test(env.STRIPE_WEBHOOK_ENDPOINT_ID) ||
     !/^txcd_[A-Za-z0-9]+$/.test(env.STRIPE_DELIVERY_TAX_CODE) ||
     !isHttpsUrl(env.PUBLIC_ORIGIN) ||
     !isHttpsUrl(env.AGE_VERIFICATION_PROVIDER_ENDPOINT) ||
@@ -121,6 +125,13 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     ]);
   } catch {
     return { available: false, reason: "crypto_configuration" };
+  }
+
+  try {
+    const providerProbe = await getStripeWebhookProbeState(env, now);
+    if (!providerProbe.ready) return { available: false, reason: "provider_probe" };
+  } catch {
+    return { available: false, reason: "provider_probe" };
   }
 
   const [maintenance, keyVersions] = await Promise.all([
@@ -233,6 +244,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
       )
     )
       AND (lot.expires_at IS NULL OR lot.expires_at > ?)
+    JOIN inventory_lot_receipts receipt ON receipt.lot_id = lot.id
     WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
       AND sku.product_media_review_expires_at > ?
       AND length(trim(sku.marketing_authority_ref)) > 0
@@ -294,6 +306,7 @@ export async function getSubscriptionState(env, commerce, now = Date.now(), vali
       )
     )
       AND (lot.expires_at IS NULL OR lot.expires_at > ?)
+    JOIN inventory_lot_receipts receipt ON receipt.lot_id = lot.id
     WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
       AND sku.product_media_review_expires_at > ?
       AND length(trim(sku.marketing_authority_ref)) > 0
@@ -491,6 +504,7 @@ export async function createAgeGrant(request, env) {
 }
 
 export async function handleAgeWebhook(request, env) {
+  if (!env.AGE_VERIFICATION_WEBHOOK_SECRET) throw httpError(503, "webhook_unconfigured", "Webhook unavailable.");
   const rawBody = await readRawBody(request);
   const signature = request.headers.get("X-Snooze-Signature");
   if (!await verifyRotatingTimedSignature(
@@ -1157,24 +1171,25 @@ async function dispatchPreparedPaymentSession(checkoutId, env, options = {}) {
 export async function handleStripeWebhook(request, env, ctx) {
   if (!env.PAYMENT_WEBHOOK_SECRET) throw httpError(503, "webhook_unconfigured", "Webhook unavailable.");
   const rawBody = await readRawBody(request);
-  if (!await verifyRotatingTimedSignature(
+  const signatureSource = await verifyRotatingTimedSignature(
     rawBody,
     request.headers.get("Stripe-Signature"),
     env.PAYMENT_WEBHOOK_SECRET,
     env.PAYMENT_WEBHOOK_SECRET_PREVIOUS,
     env.PAYMENT_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT
-  )) {
+  );
+  if (!signatureSource) {
     throw httpError(400, "invalid_webhook_signature", "Invalid signature.");
   }
   let event;
   try { event = JSON.parse(rawBody); } catch { throw httpError(400, "invalid_json", "Invalid webhook payload."); }
-  if (!/^evt_[A-Za-z0-9]+$/.test(event.id || "") || typeof event.type !== "string" || !event.data?.object?.id) {
+  if (!/^evt_[A-Za-z0-9]+$/.test(event.id || "") || !/^[a-z0-9._]{3,100}$/.test(event.type || "") || typeof event.data?.object?.id !== "string") {
     throw httpError(400, "invalid_webhook_event", "Invalid webhook event.");
   }
   const object = event.data.object;
   const payloadHash = await sha256(rawBody);
   const expectedLivemode = env.PAYMENT_EXPECT_LIVEMODE === "true";
-  if (Boolean(event.livemode) !== expectedLivemode) throw httpError(400, "webhook_livemode_mismatch", "Invalid webhook mode.");
+  if (typeof event.livemode !== "boolean" || event.livemode !== expectedLivemode) throw httpError(400, "webhook_livemode_mismatch", "Invalid webhook mode.");
 
   const receivedAt = Date.now();
   const keyVersion = Number(env.PII_KEY_VERSION);
@@ -1188,7 +1203,7 @@ export async function handleStripeWebhook(request, env, ctx) {
     throw httpError(503, "webhook_recovery_unconfigured", "Webhook recovery is not configured.");
   }
 
-  const insert = await env.DB.prepare(`
+  const paymentEventInsert = env.DB.prepare(`
     INSERT INTO payment_events (
       provider, event_id, event_type, checkout_id, object_ref, livemode, payload_hash, status, received_at, attempts,
       payload_cipher, payload_iv, pii_key_version, payload_delete_at, next_attempt_at
@@ -1197,7 +1212,23 @@ export async function handleStripeWebhook(request, env, ctx) {
   `).bind(
     event.id, event.type, object.id, event.livemode ? 1 : 0, payloadHash, receivedAt,
     encryptedPayload.cipher, encryptedPayload.iv, keyVersion, receivedAt + PAYMENT_EVENT_PAYLOAD_RETENTION_MS, receivedAt
-  ).run();
+  );
+  let insert;
+  if (signatureSource === "current") {
+    const configDigest = await providerConfigurationDigest(env);
+    const writes = await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO provider_webhook_signature_verifications (
+          id, provider, event_id, event_type, config_digest, signature_source, verified_at
+        ) VALUES (?, 'stripe', ?, ?, ?, 'current', ?)
+        ON CONFLICT(provider, event_id, config_digest) DO NOTHING
+      `).bind(crypto.randomUUID(), event.id, event.type, configDigest, receivedAt),
+      paymentEventInsert
+    ]);
+    insert = writes[1];
+  } else {
+    insert = await paymentEventInsert.run();
+  }
   if (!insert.meta?.changes) {
     const existing = await env.DB.prepare(`
       SELECT payload_hash, status, payload_cipher, received_at
@@ -2860,6 +2891,17 @@ async function updateOrderFromCharge(event, env, status) {
         }
         statements.push(env.DB.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status IN ('pending', 'scheduled', 'out_for_delivery', 'failed')")
           .bind(now, order.id));
+        statements.push(env.DB.prepare("UPDATE delivery_route_reservations SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status = 'confirmed'")
+          .bind(now, order.id));
+        statements.push(env.DB.prepare(`
+          UPDATE delivery_route_slots SET status = 'completed', updated_at = ?
+          WHERE status = 'in_progress'
+            AND id IN (SELECT slot_id FROM delivery_route_reservations WHERE order_id = ?)
+            AND NOT EXISTS (
+              SELECT 1 FROM delivery_route_reservations reservation
+              WHERE reservation.slot_id = delivery_route_slots.id AND reservation.status IN ('held', 'confirmed')
+            )
+        `).bind(now, order.id));
         if (subscriptionTargetStatus) {
           statements.push(env.DB.prepare("UPDATE subscriptions SET status = ?, next_charge_at = NULL, updated_at = ? WHERE id = ?")
             .bind(subscriptionTargetStatus, now, order.subscription_id));
@@ -2875,6 +2917,17 @@ async function updateOrderFromCharge(event, env, status) {
     env.DB.prepare("UPDATE orders SET status = 'disputed', updated_at = ? WHERE id = ?").bind(now, order.id),
     env.DB.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status IN ('pending', 'scheduled', 'out_for_delivery', 'failed')")
       .bind(now, order.id),
+    env.DB.prepare("UPDATE delivery_route_reservations SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status = 'confirmed'")
+      .bind(now, order.id),
+    env.DB.prepare(`
+      UPDATE delivery_route_slots SET status = 'completed', updated_at = ?
+      WHERE status = 'in_progress'
+        AND id IN (SELECT slot_id FROM delivery_route_reservations WHERE order_id = ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = delivery_route_slots.id AND reservation.status IN ('held', 'confirmed')
+        )
+    `).bind(now, order.id),
     env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(order.checkout_id || null, now, event.id),
     env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, 'payment:webhook', ?, 'order', ?, ?, ?)")
@@ -3176,6 +3229,7 @@ async function loadServerCart(items, mode, env, validThrough) {
     const lots = await env.DB.prepare(`
       SELECT id, quantity_available FROM inventory_lots
       WHERE sku = ? AND quantity_available > 0
+        AND EXISTS (SELECT 1 FROM inventory_lot_receipts receipt WHERE receipt.lot_id = inventory_lots.id)
         AND length(trim(supplier_invoice_ref)) > 0 AND length(trim(lot_code)) > 0
         AND (expires_at IS NULL OR expires_at > ?)
       ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END, expires_at ASC, received_at ASC
@@ -3206,6 +3260,8 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
   if (!policyReleaseVersionsMatch(attempt.privacy_policy_version, attempt.terms_version)) return false;
   const operationalThrough = now + DELIVERY_OPERATING_HORIZON_MS;
   const placeholders = REQUIRED_COMMERCE_CONTROLS.map(() => "?").join(",");
+  const employeeRefs = deliveryEmployeeRefs(env);
+  if (!employeeRefs.length) return false;
   const [controls, checkout] = await Promise.all([
     env.DB.prepare(`
       SELECT control, evidence_ref
@@ -3230,6 +3286,7 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
         AND zone.effective_at <= ? AND (zone.expires_at IS NULL OR zone.expires_at > ?)
         AND route_reservation.status = 'held' AND route_reservation.hold_expires_at >= ?
         AND route_slot.status IN ('open', 'closed') AND route_slot.starts_at > ?
+        AND route_slot.assigned_employee_ref IN (${employeeRefs.map(() => "?").join(",")})
         AND EXISTS (SELECT 1 FROM checkout_lines WHERE checkout_id = checkout.id)
         AND NOT EXISTS (
           SELECT 1
@@ -3248,10 +3305,11 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
                 AND price.unit_amount = line.unit_amount AND price.currency = 'usd' AND price.active = 1
             )
             OR line.quantity != COALESCE((
-              SELECT SUM(reservation.quantity)
-              FROM inventory_reservations reservation
-              JOIN inventory_lots lot ON lot.id = reservation.lot_id AND lot.sku = line.sku
-              WHERE reservation.checkout_id = checkout.id AND reservation.status = 'reserved'
+               SELECT SUM(reservation.quantity)
+               FROM inventory_reservations reservation
+               JOIN inventory_lots lot ON lot.id = reservation.lot_id AND lot.sku = line.sku
+               JOIN inventory_lot_receipts receipt ON receipt.lot_id = lot.id
+               WHERE reservation.checkout_id = checkout.id AND reservation.status = 'reserved'
                 AND length(trim(lot.supplier_invoice_ref)) > 0
                 AND length(trim(lot.lot_code)) > 0
                 AND (lot.expires_at IS NULL OR lot.expires_at > ?)
@@ -3262,6 +3320,7 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
       attempt.id,
       operationalThrough, operationalThrough,
       now, operationalThrough, now, now,
+      ...employeeRefs,
       operationalThrough, operationalThrough, operationalThrough
     ).first()
   ]);

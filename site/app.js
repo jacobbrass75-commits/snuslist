@@ -529,16 +529,25 @@ function renderCheckoutTurnstile(siteKey = state.checkout.turnstileSiteKey) {
       },
       "error-callback": () => {
         state.checkout.turnstileToken = "";
-        container.dataset.ready = "error";
-        document.getElementById("checkout-note").textContent = "Secure checkout protection could not load. No order was submitted.";
-        renderCart();
+        showCheckoutTurnstileError(container);
       }
     });
     if (widgetId !== undefined) container.dataset.widgetId = String(widgetId);
   } catch {
-    container.dataset.ready = "error";
-    document.getElementById("checkout-note").textContent = "Secure checkout protection could not load. No order was submitted.";
+    showCheckoutTurnstileError(container);
   }
+}
+
+function showCheckoutTurnstileError(container) {
+  container.dataset.ready = "error";
+  document.getElementById("checkout-note").textContent = "Secure checkout protection could not load. No order was submitted.";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "button button--ghost";
+  retry.textContent = "Retry secure check";
+  retry.addEventListener("click", resetCheckoutTurnstile, { once: true });
+  container.replaceChildren(retry);
+  renderCart();
 }
 
 function resetCheckoutTurnstile() {
@@ -816,6 +825,7 @@ async function handleCheckout() {
   state.checkout.busy = true;
   note.textContent = "Checking this cart against the active route and launch controls...";
   renderCart();
+  let attemptedFlowCreation = false;
   try {
     await hydrateExistingFlow();
     if (state.checkout.paymentState === "reconciling") {
@@ -844,6 +854,7 @@ async function handleCheckout() {
         method: "POST",
         body: JSON.stringify({ turnstileToken: state.checkout.turnstileToken || null })
       });
+      attemptedFlowCreation = true;
       state.checkout.flowReady = true;
       resetCheckoutTurnstile();
       state.privacyPolicyVersion = flow.privacyPolicyVersion;
@@ -911,6 +922,7 @@ async function handleCheckout() {
 
     await openPaymentSession(items);
   } catch (error) {
+    if (!state.checkout.flowReady && (attemptedFlowCreation || state.checkout.turnstileToken)) resetCheckoutTurnstile();
     note.textContent = error.userMessage || "Checkout is unavailable. No payment was made.";
     state.checkout.busy = false;
     renderCart();

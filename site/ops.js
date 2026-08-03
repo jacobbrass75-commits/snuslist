@@ -1,7 +1,7 @@
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
 
 const INACTIVITY_LIMIT_MS = 15 * 60 * 1000;
-const state = { token: "", orders: [], routeSlots: [], routeZones: [], inventoryLots: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
+const state = { token: "", orders: [], routeSlots: [], routeZones: [], inventorySkus: [], inventoryLots: [], selectedOrderId: null, readiness: null, nextCursor: null, busy: false, inactivityTimer: null };
 const auth = document.getElementById("ops-auth");
 const dashboard = document.getElementById("ops-dashboard");
 const authForm = document.getElementById("ops-auth-form");
@@ -9,15 +9,22 @@ const authError = document.getElementById("ops-auth-error");
 const orderList = document.getElementById("ops-order-list");
 const detailPanel = document.getElementById("ops-detail");
 const notificationStatus = document.getElementById("ops-notification-status");
+const providerProbeStatus = document.getElementById("ops-provider-probe-status");
 const campaignForm = document.getElementById("ops-campaign-form");
 const campaignStatus = document.getElementById("ops-campaign-status");
 const routeSlotForm = document.getElementById("ops-route-slot-form");
 const routeSlotStatus = document.getElementById("ops-route-slot-status");
+const routeTransitionForm = document.getElementById("ops-route-transition-form");
+const routeTransitionStatus = document.getElementById("ops-route-transition-status");
+const inventoryReceiveForm = document.getElementById("ops-inventory-receive-form");
+const inventoryReceiveStatus = document.getElementById("ops-inventory-receive-status");
 const inventoryForm = document.getElementById("ops-inventory-form");
 const inventoryStatus = document.getElementById("ops-inventory-status");
 
 campaignForm.elements.campaignId.value = `drop-${new Date().toISOString().slice(0, 10)}-01`;
 setRouteSlotDefaults();
+setRouteTransitionKey();
+setInventoryReceiptDefaults();
 setInventoryAdjustmentKey();
 
 authForm.addEventListener("submit", async (event) => {
@@ -54,7 +61,13 @@ document.getElementById("ops-load-more").addEventListener("click", () => loadOrd
 document.getElementById("ops-notification-failures").addEventListener("click", retryNotification);
 document.getElementById("ops-payment-event-recoveries").addEventListener("click", retryPaymentEvent);
 document.getElementById("ops-checkout-recoveries").addEventListener("click", retryCheckoutRecovery);
+document.getElementById("ops-provider-probe").addEventListener("click", runProviderProbe);
 routeSlotForm.addEventListener("submit", handleRouteSlotCreate);
+routeTransitionForm.addEventListener("submit", handleRouteSlotTransition);
+routeTransitionForm.elements.slotId.addEventListener("change", syncRouteTransitionActions);
+routeTransitionForm.elements.action.addEventListener("change", syncRouteTransitionActionCopy);
+inventoryReceiveForm.addEventListener("submit", handleInventoryReceipt);
+inventoryReceiveForm.addEventListener("input", syncInventoryReceiptVariance);
 inventoryForm.addEventListener("submit", handleInventoryAdjustment);
 document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
 document.addEventListener("keydown", resetInactivityTimer);
@@ -92,8 +105,15 @@ async function loadRouteSlots() {
   zoneSelect.disabled = !state.routeZones.length || state.busy;
   document.getElementById("ops-route-slot-summary").textContent = `${state.routeSlots.filter((slot) => slot.status === "open").length} open · ${state.routeSlots.reduce((sum, slot) => sum + Number(slot.remainingStops || 0), 0)} stops available`;
   document.getElementById("ops-route-slot-list").innerHTML = state.routeSlots.length
-    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
-    : '<p class="ops-note">No route slots are open. Checkout remains blocked.</p>';
+    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)} · ${escapeHtml(statusLabel(slot.status))}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.heldStops || 0)} held · ${Number(slot.confirmedStops || 0)} confirmed · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
+    : '<p class="ops-note">No route slots are recorded. Checkout remains blocked.</p>';
+  const transitionSelect = routeTransitionForm.elements.slotId;
+  const previousTransitionSlot = transitionSelect.value;
+  const actionableSlots = state.routeSlots.filter((slot) => Array.isArray(slot.availableActions) && slot.availableActions.length);
+  transitionSelect.innerHTML = actionableSlots.map((slot) => `<option value="${escapeAttribute(slot.id)}">${escapeHtml(slot.locality)} · ${escapeHtml(formatDateTime(slot.startsAt))} · ${escapeHtml(statusLabel(slot.status))}</option>`).join("");
+  if (actionableSlots.some((slot) => slot.id === previousTransitionSlot)) transitionSelect.value = previousTransitionSlot;
+  transitionSelect.disabled = !actionableSlots.length || state.busy;
+  syncRouteTransitionActions();
 }
 
 async function handleRouteSlotCreate(event) {
@@ -132,20 +152,171 @@ async function handleRouteSlotCreate(event) {
   }
 }
 
+async function handleRouteSlotTransition(event) {
+  event.preventDefault();
+  routeTransitionStatus.className = "";
+  routeTransitionStatus.textContent = "";
+  if (!routeTransitionForm.checkValidity()) {
+    routeTransitionForm.reportValidity();
+    return;
+  }
+  if (state.busy) return;
+  const values = new FormData(routeTransitionForm);
+  const slotId = String(values.get("slotId") || "");
+  setBusy(true);
+  try {
+    const result = await opsFetch(`/internal/route-slots/${encodeURIComponent(slotId)}/transitions`, {
+      method: "POST",
+      body: JSON.stringify({
+        action: values.get("action"),
+        reasonCode: values.get("reasonCode"),
+        evidenceRef: values.get("evidenceRef"),
+        idempotencyKey: values.get("idempotencyKey")
+      })
+    });
+    routeTransitionStatus.className = "is-success";
+    routeTransitionStatus.textContent = result.duplicate
+      ? "That exact route transition was already recorded."
+      : `Route ${statusLabel(result.status).toLowerCase()} with immutable evidence.`;
+    routeTransitionForm.elements.confirmed.checked = false;
+    if (!result.duplicate) {
+      routeTransitionForm.elements.evidenceRef.value = "";
+      setRouteTransitionKey();
+    }
+    await loadRouteSlots();
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    routeTransitionStatus.className = "is-error";
+    routeTransitionStatus.textContent = error.userMessage || "The route transition could not be recorded. The same transition key is preserved for a safe retry.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+function syncRouteTransitionActions() {
+  const slot = state.routeSlots.find((candidate) => candidate.id === routeTransitionForm.elements.slotId.value);
+  const actionSelect = routeTransitionForm.elements.action;
+  const previousAction = actionSelect.value;
+  const actions = Array.isArray(slot?.availableActions) ? slot.availableActions : [];
+  actionSelect.innerHTML = actions.map((action) => `<option value="${escapeAttribute(action)}">${escapeHtml(statusLabel(action))}</option>`).join("");
+  if (actions.includes(previousAction)) actionSelect.value = previousAction;
+  actionSelect.disabled = !actions.length || state.busy;
+  routeTransitionForm.querySelector('button[type="submit"]').disabled = !actions.length || state.busy;
+  syncRouteTransitionActionCopy();
+}
+
+function syncRouteTransitionActionCopy() {
+  const action = routeTransitionForm.elements.action.value;
+  if (action === "cancel" && routeTransitionForm.elements.reasonCode.value === "booking-cutoff") {
+    routeTransitionForm.elements.reasonCode.value = "route-cancelled";
+  } else if (action === "close" && routeTransitionForm.elements.reasonCode.value === "route-cancelled") {
+    routeTransitionForm.elements.reasonCode.value = "booking-cutoff";
+  }
+}
+
 async function loadInventoryLots() {
   if (!state.token) return;
   const payload = await opsFetch("/internal/inventory/lots?include_empty=true");
+  state.inventorySkus = payload.skus || [];
   state.inventoryLots = payload.lots || [];
+  const skuSelect = inventoryReceiveForm.elements.sku;
+  const selectedSku = skuSelect.value;
+  skuSelect.innerHTML = '<option value="">Choose an approved SKU…</option>' + state.inventorySkus.map((item) => `<option value="${escapeAttribute(item.sku)}">${escapeHtml(item.displayName)} · ${escapeHtml(item.distributorSku)}</option>`).join("");
+  if (state.inventorySkus.some((item) => item.sku === selectedSku)) skuSelect.value = selectedSku;
+  skuSelect.disabled = !state.inventorySkus.length || state.busy;
   const lotSelect = inventoryForm.elements.lotId;
   const selected = lotSelect.value;
-  lotSelect.innerHTML = state.inventoryLots.map((lot) => `<option value="${escapeAttribute(lot.id)}">${escapeHtml(lot.displayName)} · ${escapeHtml(lot.lotCode)} · ${Number(lot.quantityAvailable)} available</option>`).join("");
+  lotSelect.innerHTML = state.inventoryLots.map((lot) => `<option value="${escapeAttribute(lot.id)}">${escapeHtml(lot.displayName)} · ${escapeHtml(lot.lotCode)} · ${Number(lot.quantityAvailable)} available${lot.receiptVerified ? "" : " · UNRECEIPTED"}</option>`).join("");
   if (state.inventoryLots.some((lot) => lot.id === selected)) lotSelect.value = selected;
   lotSelect.disabled = !state.inventoryLots.length || state.busy;
-  const totalAvailable = state.inventoryLots.reduce((sum, lot) => sum + Number(lot.quantityAvailable || 0), 0);
-  document.getElementById("ops-inventory-summary").textContent = `${totalAvailable} available · ${state.inventoryLots.length} lot${state.inventoryLots.length === 1 ? "" : "s"}`;
+  const receiptBackedAvailable = state.inventoryLots.reduce((sum, lot) => sum + (lot.receiptVerified ? Number(lot.quantityAvailable || 0) : 0), 0);
+  const unreceiptedLots = state.inventoryLots.filter((lot) => !lot.receiptVerified);
+  document.getElementById("ops-inventory-summary").textContent = `${receiptBackedAvailable} receipt-backed available · ${unreceiptedLots.length} unreceipted warning${unreceiptedLots.length === 1 ? "" : "s"}`;
   document.getElementById("ops-inventory-list").innerHTML = state.inventoryLots.length
-    ? state.inventoryLots.map((lot) => `<div><span><strong>${escapeHtml(lot.displayName)}</strong><small>Lot ${escapeHtml(lot.lotCode)} · ${Number(lot.quantityAvailable)}/${Number(lot.quantityReceived)} available · ${Number(lot.activeReservations)} active reservation${Number(lot.activeReservations) === 1 ? "" : "s"}</small></span><time>${lot.expiresAt ? `Expires ${escapeHtml(formatDateTime(lot.expiresAt))}` : "No expiry recorded"}</time></div>`).join("")
+    ? state.inventoryLots.map((lot) => {
+      const receiptStatus = lot.receiptVerified
+        ? `<small class="ops-receipt-proof">Receipt verified · Invoice ${escapeHtml(lot.supplierInvoiceRef)} · Evidence ${escapeHtml(lot.receiptEvidenceRef || "missing")}</small>`
+        : '<small class="ops-receipt-warning">Warning: unreceipted lot · excluded from saleable inventory until reconciled</small>';
+      return `<div class="${lot.receiptVerified ? "is-receipted" : "is-unreceipted"}"><span><strong>${escapeHtml(lot.displayName)}</strong><small>SKU ${escapeHtml(lot.sku)} · Lot ${escapeHtml(lot.lotCode)} · ${Number(lot.quantityAvailable)}/${Number(lot.quantityReceived)} available · ${Number(lot.activeReservations)} active reservation${Number(lot.activeReservations) === 1 ? "" : "s"}</small>${receiptStatus}</span><time>${lot.receivedAt ? `Received ${escapeHtml(formatDateTime(lot.receivedAt))} · ` : ""}${lot.expiresAt ? `Expires ${escapeHtml(formatDateTime(lot.expiresAt))}` : "No expiry recorded"}</time></div>`;
+    }).join("")
     : '<p class="ops-note">No inventory lots are recorded. Checkout remains blocked.</p>';
+}
+
+async function handleInventoryReceipt(event) {
+  event.preventDefault();
+  inventoryReceiveStatus.className = "";
+  inventoryReceiveStatus.textContent = "";
+  syncInventoryReceiptVariance();
+  if (!inventoryReceiveForm.checkValidity()) {
+    inventoryReceiveForm.reportValidity();
+    return;
+  }
+  if (state.busy) return;
+  const values = new FormData(inventoryReceiveForm);
+  setBusy(true);
+  try {
+    const result = await opsFetch("/internal/inventory/lots", {
+      method: "POST",
+      body: JSON.stringify({
+        sku: values.get("sku"),
+        lotCode: values.get("lotCode"),
+        supplierInvoiceRef: values.get("supplierInvoiceRef"),
+        evidenceRef: values.get("evidenceRef"),
+        quantityInvoiced: Number(values.get("quantityInvoiced")),
+        quantityCounted: Number(values.get("quantityCounted")),
+        quantityAccepted: Number(values.get("quantityAccepted")),
+        quantityRejected: Number(values.get("quantityRejected")),
+        varianceReason: values.get("varianceReason") || null,
+        idempotencyKey: values.get("idempotencyKey"),
+        receivedAt: new Date(values.get("receivedAt")).getTime(),
+        expiresAt: new Date(values.get("expiresAt")).getTime()
+      })
+    });
+    inventoryReceiveStatus.className = "is-success";
+    inventoryReceiveStatus.textContent = result.duplicate
+      ? "That exact receipt was already recorded. Its receipt key and values remain unchanged."
+      : "Invoice-backed receipt recorded. Accepted units are now available.";
+    inventoryReceiveForm.elements.confirmed.checked = false;
+    if (!result.duplicate) {
+      inventoryReceiveForm.reset();
+      setInventoryReceiptDefaults();
+    }
+    await loadInventoryLots();
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    inventoryReceiveStatus.className = "is-error";
+    inventoryReceiveStatus.textContent = error.userMessage || "The inventory receipt could not be recorded. The same receipt key and timestamps are preserved for a safe retry.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+function syncInventoryReceiptVariance() {
+  const invoiced = Number(inventoryReceiveForm.elements.quantityInvoiced.value);
+  const counted = Number(inventoryReceiveForm.elements.quantityCounted.value);
+  const accepted = Number(inventoryReceiveForm.elements.quantityAccepted.value);
+  const rejected = Number(inventoryReceiveForm.elements.quantityRejected.value);
+  const countedInput = inventoryReceiveForm.elements.quantityCounted;
+  const varianceInput = inventoryReceiveForm.elements.varianceReason;
+  const arithmeticMatches = Number.isFinite(counted) && Number.isFinite(accepted) && Number.isFinite(rejected) && counted === accepted + rejected;
+  const needsReason = Number.isFinite(invoiced) && Number.isFinite(counted) && Number.isFinite(rejected) && (invoiced !== counted || rejected > 0);
+  countedInput.setCustomValidity(arithmeticMatches ? "" : "Physically counted units must equal accepted plus rejected units.");
+  varianceInput.required = needsReason;
+  varianceInput.disabled = state.busy || !needsReason;
+  if (!needsReason) varianceInput.value = "";
+  document.getElementById("ops-inventory-receive-variance").textContent = needsReason
+    ? "Variance detected. Explain the invoice difference or rejected units before receiving this lot."
+    : "Counts match. No variance explanation is needed.";
+}
+
+function setInventoryReceiptDefaults() {
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+  inventoryReceiveForm.elements.receivedAt.value = toLocalInput(new Date());
+  inventoryReceiveForm.elements.expiresAt.value = "";
+  inventoryReceiveForm.elements.idempotencyKey.value = `lot-receipt-${stamp}-${crypto.randomUUID().slice(0, 8)}`;
+  syncInventoryReceiptVariance();
 }
 
 async function handleInventoryAdjustment(event) {
@@ -203,6 +374,11 @@ function setRouteSlotDefaults() {
   routeSlotForm.elements.idempotencyKey.value = `boulder-route-${start.toISOString().slice(0, 16).replace(/[:T]/g, "-")}`;
 }
 
+function setRouteTransitionKey() {
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+  routeTransitionForm.elements.idempotencyKey.value = `route-transition-${stamp}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
 async function loadReadiness({ soft = false } = {}) {
   if (!state.token) return;
   try {
@@ -249,6 +425,7 @@ function renderReadiness() {
     document.getElementById("ops-notification-failures").innerHTML = "";
     document.getElementById("ops-payment-event-recoveries").innerHTML = "";
     document.getElementById("ops-checkout-recoveries").innerHTML = "";
+    document.getElementById("ops-provider-probe-detail").textContent = "No current read-only probe result.";
     return;
   }
   const unsafeLive = summary.checkoutAvailable && summary.blockerCount > 0;
@@ -268,6 +445,10 @@ function renderReadiness() {
       <p>${escapeHtml(check.detail)}</p><small>${escapeHtml(check.action)}</small>
     </article>
   `).join("");
+  const providerProbe = state.readiness?.providerProbe;
+  document.getElementById("ops-provider-probe-detail").textContent = providerProbe?.ready
+    ? `Configuration and a Stripe-signed delivery are verified until ${formatDateTime(providerProbe.validUntil)}.`
+    : `Status: ${statusLabel(providerProbe?.status || "missing")}. Checkout remains blocked until this check passes.`;
   const mediaExceptions = state.readiness?.productMediaExceptions || [];
   document.getElementById("ops-product-media").innerHTML = mediaExceptions.length ? `
     <div class="ops-panel-heading"><h2>Product-photo authorization</h2><span>SKU-specific launch blockers</span></div>
@@ -298,6 +479,33 @@ function renderReadiness() {
       <article class="${recovery.blocking ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.reference)}</strong><span>${recovery.blocking ? "Launch blocker" : "Retry window"} · ${escapeHtml(statusLabel(recovery.phase))} · ${Number(recovery.attempts)} provider attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` · ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe lookup: <code>${escapeHtml(recovery.lookupRef)}</code> · Updated ${escapeHtml(formatDateTime(recovery.updatedAt))}</time><small>${recovery.replayAvailable ? "Replay the exact saved request from this desk. Inventory remains reserved until Stripe returns an authoritative session." : "Legacy recovery has no saved request. Search Stripe by the full lookup value and preserve inventory until provider state is established."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-checkout="${escapeAttribute(recovery.lookupRef)}">Replay saved request</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
     `).join("")}</div>
   ` : "";
+}
+
+async function runProviderProbe() {
+  if (!state.token || state.busy) return;
+  setBusy(true);
+  providerProbeStatus.className = "ops-inline-status";
+  providerProbeStatus.textContent = "Reading the configured Stripe webhook endpoint…";
+  try {
+    const result = await opsFetch("/internal/provider-probes/stripe-webhook", {
+      method: "POST",
+      body: JSON.stringify({ confirmed: true })
+    });
+    const awaitingSignedEvent = result.probe?.status === "awaiting_signed_event";
+    providerProbeStatus.className = `ops-inline-status ${result.probe?.ready ? "is-success" : awaitingSignedEvent ? "" : "is-error"}`;
+    providerProbeStatus.textContent = result.probe?.ready
+      ? `Stripe webhook configuration passed. The result is valid until ${formatDateTime(result.probe.validUntil)}.`
+      : awaitingSignedEvent
+        ? "The endpoint configuration matches. Now send a test event from Stripe Workbench; checkout stays blocked until its current-secret signature arrives."
+      : `Stripe webhook configuration failed: ${(result.probe?.details?.issues || ["unknown mismatch"]).map(statusLabel).join(", ")}.`;
+    state.busy = false;
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    providerProbeStatus.className = "ops-inline-status is-error";
+    providerProbeStatus.textContent = error.userMessage || "The Stripe webhook probe could not be completed.";
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function retryPaymentEvent(event) {
@@ -370,6 +578,8 @@ async function handleCampaign(event) {
 async function submitCampaign(dryRun) {
   campaignStatus.className = "";
   campaignStatus.textContent = "";
+  providerProbeStatus.className = "ops-inline-status";
+  providerProbeStatus.textContent = "";
   notificationStatus.className = "ops-inline-status";
   notificationStatus.textContent = "";
   if (!dryRun && !campaignForm.elements.confirmed.checked) {
@@ -707,7 +917,10 @@ function setBusy(busy) {
   document.querySelectorAll(".ops-dashboard button, .ops-dashboard input, .ops-dashboard select, .ops-dashboard textarea").forEach((element) => { element.disabled = busy; });
   if (!busy) {
     routeSlotForm.elements.zoneId.disabled = !state.routeZones.length;
+    syncRouteTransitionActions();
+    inventoryReceiveForm.elements.sku.disabled = !state.inventorySkus.length;
     inventoryForm.elements.lotId.disabled = !state.inventoryLots.length;
+    syncInventoryReceiptVariance();
   }
 }
 
@@ -724,6 +937,7 @@ function lockDesk(message = "") {
   state.orders = [];
   state.routeSlots = [];
   state.routeZones = [];
+  state.inventorySkus = [];
   state.inventoryLots = [];
   state.readiness = null;
   state.nextCursor = null;

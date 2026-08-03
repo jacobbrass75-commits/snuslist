@@ -4,6 +4,7 @@ import worker from "../worker/index.js";
 import { hmacText } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
+import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../worker/provider-readiness.js";
 
 const ORIGIN = "https://shop.example.com";
 const SUBSCRIPTION_TERMS_VERSION = "subscription-2026-08-03";
@@ -27,6 +28,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
     PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
     PAYMENT_WEBHOOK_SECRET: "whsec_subscription_integration",
+    STRIPE_WEBHOOK_ENDPOINT_ID: "we_subscription123",
     PAYMENT_EXPECT_LIVEMODE: "false",
     ALLOW_TEST_CHECKOUT: "true",
     STRIPE_DELIVERY_TAX_CODE: "txcd_99999999",
@@ -50,9 +52,12 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: ORIGIN,
-    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_NAME: "Snus Supply Test LLC",
     BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
-    SUPPORT_EMAIL: "support@snoozesupply.co",
+    SUPPORT_EMAIL: "support@snussupply.co",
+    REQUIRE_TURNSTILE: "true",
+    TURNSTILE_SITE_KEY: "turnstile-site-key",
+    TURNSTILE_SECRET_KEY: "turnstile-secret-key",
     POLICY_DOCUMENT_DIGEST: "a".repeat(64),
     SOURCE_RETAIL_LOCATION_ID: "location_1",
     DELIVERY_EMPLOYEE_REFS: "driver-monthly-1"
@@ -64,6 +69,24 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     globalThis.fetch = originalFetch;
     native.close();
   });
+
+  const providerProbeResponse = await callApi(worker, env, "/api/v1/internal/provider-probes/stripe-webhook", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: { confirmed: true }
+  });
+  assert.equal(providerProbeResponse.status, 201, await providerProbeResponse.clone().text());
+  const providerProbe = await providerProbeResponse.json();
+  assert.equal(providerProbe.probe.ready, false);
+  assert.equal(providerProbe.probe.status, "awaiting_signed_event");
+  const signedProbeEvent = JSON.stringify({
+    id: "evt_subscriptionprobe123",
+    type: "payment_intent.succeeded",
+    livemode: false,
+    data: { object: { id: "pi_subscriptionprobe123" } }
+  });
+  const signedProbeResponse = await signedStripeWebhook(worker, env, signedProbeEvent, []);
+  assert.equal(signedProbeResponse.status, 200, await signedProbeResponse.clone().text());
 
   const storefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
   assert.equal(storefrontResponse.status, 200);
@@ -77,7 +100,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     termsVersion: SUBSCRIPTION_TERMS_VERSION
   });
 
-  const flowResponse = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: {} });
+  const flowResponse = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: { turnstileToken: "turnstile-subscription-token" } });
   assert.equal(flowResponse.status, 201);
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
 
@@ -266,6 +289,18 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
       received_at, expires_at, created_at, updated_at
     ) VALUES ('lot_2', 'SKU-1', 'LOT-2', 'invoice_ref_2', 1, 1, ?, ?, ?, ?)
   `).run(now + 1000, now + 30 * 24 * 60 * 60 * 1000, now, now);
+  native.prepare(`
+    INSERT INTO inventory_lot_receipts (
+      id, idempotency_key, payload_digest, lot_id, supplier_invoice_ref, evidence_ref,
+      quantity_invoiced, quantity_counted, quantity_accepted, quantity_rejected, variance_reason,
+      actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'receipt_2', 'inventory-receipt-subscription-0002',
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      'lot_2', 'invoice_ref_2', 'receiving-record-subscription-0002', 1, 1, 1, 0, NULL,
+      'operator:route-desk', ?, ?
+    )
+  `).run(now + 1000, now + 1000);
 
   const renewalEvent = JSON.stringify({
     id: "evt_invoicepaidmonthly123",
@@ -602,7 +637,7 @@ function seedSubscriptionCommerce(database, now) {
     INSERT INTO retail_locations (
       id, display_name, status, license_ref, license_expires_at,
       delivery_permit_ref, delivery_permit_expires_at, created_at, updated_at
-    ) VALUES ('location_1', 'Snooze Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
+    ) VALUES ('location_1', 'Snus Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
   `).run(through, through, now, now);
   database.prepare(`
     INSERT INTO delivery_zones (
@@ -664,11 +699,37 @@ function seedSubscriptionCommerce(database, now) {
       received_at, expires_at, created_at, updated_at
     ) VALUES ('lot_1', 'SKU-1', 'LOT-1', 'invoice_ref', 10, 10, ?, ?, ?, ?)
   `).run(now, through, now, now);
+  database.prepare(`
+    INSERT INTO inventory_lot_receipts (
+      id, idempotency_key, payload_digest, lot_id, supplier_invoice_ref, evidence_ref,
+      quantity_invoiced, quantity_counted, quantity_accepted, quantity_rejected, variance_reason,
+      actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'receipt_1', 'inventory-receipt-subscription-0001',
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'lot_1', 'invoice_ref', 'receiving-record-subscription-0001', 10, 10, 10, 0, NULL,
+      'operator:route-desk', ?, ?
+    )
+  `).run(now, now);
 }
 
 function subscriptionProviderFetch(state, now) {
   return async (url, options = {}) => {
     const target = String(url);
+    if (target.endsWith("/v1/webhook_endpoints/we_subscription123") && options.method === "GET") {
+      return Response.json({
+        id: "we_subscription123",
+        object: "webhook_endpoint",
+        status: "enabled",
+        url: `${ORIGIN}/api/v1/webhooks/stripe`,
+        api_version: "2025-02-24.acacia",
+        livemode: false,
+        enabled_events: [...REQUIRED_STRIPE_WEBHOOK_EVENTS]
+      });
+    }
+    if (target === "https://challenges.cloudflare.com/turnstile/v0/siteverify") {
+      return Response.json({ success: true, action: "checkout_flow", hostname: "shop.example.com" });
+    }
     if (target === "https://address.example.test/verify") {
       return Response.json({
         verified: true,

@@ -87,9 +87,9 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(emails.length, 1);
   assert.equal(emails[0].template, "snooze-waitlist-confirmation");
   assert.equal(emails[0].email, "ada@example.com");
-  assert.equal(emails[0].businessName, "Snooze Supply Test LLC");
+  assert.equal(emails[0].businessName, "Snus Supply Test LLC");
   assert.equal(emails[0].businessPostalAddress, "123 Test Street, Denver, CO 80202");
-  assert.equal(emails[0].supportEmail, "support@snoozesupply.co");
+  assert.equal(emails[0].supportEmail, "support@snussupply.co");
   assert.equal(emails[0].nicotineWarning, "WARNING: This product contains nicotine. Nicotine is an addictive chemical.");
   assert.match(emails[0].confirmationUrl, /^https:\/\/shop\.example\.com\/api\/v1\/waitlist\/confirm\?token=/);
 
@@ -242,9 +242,9 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   assert.equal(maintenance.status, 200, await maintenance.clone().text());
   assert.equal(emails.length, 2);
   assert.equal(emails[1].template, "snooze-drop-invite");
-  assert.equal(emails[1].businessName, "Snooze Supply Test LLC");
+  assert.equal(emails[1].businessName, "Snus Supply Test LLC");
   assert.equal(emails[1].businessPostalAddress, "123 Test Street, Denver, CO 80202");
-  assert.equal(emails[1].supportEmail, "support@snoozesupply.co");
+  assert.equal(emails[1].supportEmail, "support@snussupply.co");
   assert.equal(emails[1].nicotineWarning, "WARNING: This product contains nicotine. Nicotine is an addictive chemical.");
   assert.equal(emails[1].campaignId, "drop-2026-08-03-01");
   assert.equal(emails[1].email, "ada@example.com");
@@ -407,9 +407,9 @@ function waitlistEnv(db) {
     WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
     PUBLIC_ORIGIN: ORIGIN,
-    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_NAME: "Snus Supply Test LLC",
     BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
-    SUPPORT_EMAIL: "support@snoozesupply.co",
+    SUPPORT_EMAIL: "support@snussupply.co",
     POLICY_DOCUMENT_DIGEST: "a".repeat(64),
     PAYMENT_PROVIDER: "stripe"
   };

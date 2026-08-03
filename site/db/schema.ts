@@ -176,6 +176,34 @@ export const deliveryRouteSlots = sqliteTable(
   ]
 );
 
+export const deliveryRouteSlotTransitions = sqliteTable(
+  "delivery_route_slot_transitions",
+  {
+    id: text("id").primaryKey(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    payloadDigest: text("payload_digest").notNull(),
+    slotId: text("slot_id").notNull().references(() => deliveryRouteSlots.id),
+    fromStatus: text("from_status").notNull(),
+    toStatus: text("to_status").notNull(),
+    reasonCode: text("reason_code").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    actorRef: text("actor_ref").notNull(),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_route_slot_transition_idempotency").on(table.idempotencyKey),
+    index("idx_route_slot_transitions_slot").on(table.slotId, table.recordedAt),
+    check("ck_route_slot_transition_digest", sql`length(${table.payloadDigest}) = 64`),
+    check("ck_route_slot_transition_statuses", sql`
+      (${table.fromStatus} = 'open' AND ${table.toStatus} IN ('closed', 'cancelled'))
+      OR (${table.fromStatus} = 'closed' AND ${table.toStatus} = 'cancelled')
+    `),
+    check("ck_route_slot_transition_reason", sql`length(trim(${table.reasonCode})) BETWEEN 3 AND 80`),
+    check("ck_route_slot_transition_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`)
+  ]
+);
+
 export const catalogSkus = sqliteTable(
   "catalog_skus",
   {
@@ -404,10 +432,46 @@ export const inventoryLots = sqliteTable(
     ...timestamps
   },
   (table) => [
-    uniqueIndex("uq_inventory_lot_code").on(table.sku, table.lotCode),
+    index("idx_inventory_lot_code").on(table.sku, table.lotCode),
+    uniqueIndex("uq_inventory_lot_batch").on(table.sku, table.lotCode, table.supplierInvoiceRef),
     index("idx_inventory_lots_available_expiry").on(table.sku, table.quantityAvailable, table.expiresAt),
     check("ck_inventory_received", sql`${table.quantityReceived} >= 0`),
     check("ck_inventory_available", sql`${table.quantityAvailable} >= 0 AND ${table.quantityAvailable} <= ${table.quantityReceived}`)
+  ]
+);
+
+export const inventoryLotReceipts = sqliteTable(
+  "inventory_lot_receipts",
+  {
+    id: text("id").primaryKey(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    payloadDigest: text("payload_digest").notNull(),
+    lotId: text("lot_id").notNull().references(() => inventoryLots.id),
+    supplierInvoiceRef: text("supplier_invoice_ref").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    quantityInvoiced: integer("quantity_invoiced").notNull(),
+    quantityCounted: integer("quantity_counted").notNull(),
+    quantityAccepted: integer("quantity_accepted").notNull(),
+    quantityRejected: integer("quantity_rejected").notNull(),
+    varianceReason: text("variance_reason"),
+    actorRef: text("actor_ref").notNull(),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_inventory_lot_receipt_idempotency").on(table.idempotencyKey),
+    uniqueIndex("uq_inventory_lot_receipt_lot").on(table.lotId),
+    check("ck_inventory_receipt_digest", sql`length(${table.payloadDigest}) = 64`),
+    check("ck_inventory_receipt_quantities", sql`
+      ${table.quantityInvoiced} > 0 AND ${table.quantityCounted} >= 0 AND ${table.quantityAccepted} > 0
+      AND ${table.quantityRejected} >= 0 AND ${table.quantityCounted} = ${table.quantityAccepted} + ${table.quantityRejected}
+    `),
+    check("ck_inventory_receipt_variance", sql`
+      (${table.quantityInvoiced} = ${table.quantityCounted} AND ${table.quantityRejected} = 0 AND ${table.varianceReason} IS NULL)
+      OR (${table.varianceReason} IS NOT NULL AND length(trim(${table.varianceReason})) BETWEEN 3 AND 200)
+    `),
+    check("ck_inventory_receipt_invoice", sql`length(trim(${table.supplierInvoiceRef})) BETWEEN 8 AND 200`),
+    check("ck_inventory_receipt_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`)
   ]
 );
 
@@ -674,6 +738,7 @@ export const inventoryCustodyMovements = sqliteTable(
       (${table.fromBucket} = 'allocated' AND ${table.toBucket} IN ('quarantine', 'damaged', 'destroyed', 'returned_supplier', 'not_recovered'))
       OR (${table.fromBucket} = 'customer' AND ${table.toBucket} = 'quarantine')
       OR (${table.fromBucket} = 'quarantine' AND ${table.toBucket} IN ('available', 'damaged', 'destroyed', 'returned_supplier'))
+      OR (${table.fromBucket} = 'damaged' AND ${table.toBucket} = 'destroyed')
     `)
   ]
 );
@@ -873,6 +938,52 @@ export const maintenanceState = sqliteTable(
   (table) => [
     check("ck_maintenance_state_singleton", sql`${table.id} = 1`),
     check("ck_maintenance_state_status", sql`${table.status} IN ('running', 'succeeded', 'failed')`)
+  ]
+);
+
+export const providerProbeResults = sqliteTable(
+  "provider_probe_results",
+  {
+    id: text("id").primaryKey(),
+    probeName: text("probe_name").notNull(),
+    configDigest: text("config_digest").notNull(),
+    status: text("status").notNull(),
+    detailsJson: text("details_json").notNull(),
+    actorRef: text("actor_ref").notNull(),
+    checkedAt: integer("checked_at", { mode: "timestamp_ms" }).notNull(),
+    validUntil: integer("valid_until", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    index("idx_provider_probe_config_time").on(table.probeName, table.configDigest, table.checkedAt),
+    check("ck_provider_probe_name", sql`length(trim(${table.probeName})) BETWEEN 3 AND 100`),
+    check("ck_provider_probe_digest", sql`typeof(${table.configDigest}) = 'text' AND length(${table.configDigest}) = 64`),
+    check("ck_provider_probe_status", sql`${table.status} IN ('passed', 'failed')`),
+    check("ck_provider_probe_details", sql`json_valid(${table.detailsJson})`),
+    check("ck_provider_probe_actor", sql`length(trim(${table.actorRef})) BETWEEN 3 AND 100`),
+    check("ck_provider_probe_window", sql`typeof(${table.checkedAt}) = 'integer' AND typeof(${table.validUntil}) = 'integer' AND ${table.checkedAt} BETWEEN 0 AND 9007199254740991 AND ${table.validUntil} BETWEEN 1 AND 9007199254740991 AND ${table.validUntil} > ${table.checkedAt}`)
+  ]
+);
+
+export const providerWebhookSignatureVerifications = sqliteTable(
+  "provider_webhook_signature_verifications",
+  {
+    id: text("id").primaryKey(),
+    provider: text("provider").notNull(),
+    eventId: text("event_id").notNull(),
+    eventType: text("event_type").notNull(),
+    configDigest: text("config_digest").notNull(),
+    signatureSource: text("signature_source").notNull(),
+    verifiedAt: integer("verified_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_provider_webhook_verification_event_config").on(table.provider, table.eventId, table.configDigest),
+    index("idx_provider_webhook_verification_config_time").on(table.provider, table.configDigest, table.verifiedAt),
+    check("ck_provider_webhook_verification_provider", sql`${table.provider} = 'stripe'`),
+    check("ck_provider_webhook_verification_event_id", sql`length(trim(${table.eventId})) BETWEEN 7 AND 100`),
+    check("ck_provider_webhook_verification_event_type", sql`length(trim(${table.eventType})) BETWEEN 3 AND 100`),
+    check("ck_provider_webhook_verification_digest", sql`typeof(${table.configDigest}) = 'text' AND length(${table.configDigest}) = 64`),
+    check("ck_provider_webhook_verification_source", sql`${table.signatureSource} = 'current'`),
+    check("ck_provider_webhook_verification_time", sql`typeof(${table.verifiedAt}) = 'integer' AND ${table.verifiedAt} BETWEEN 0 AND 9007199254740991`)
   ]
 );
 

@@ -27,17 +27,30 @@ function configuredEnv(overrides = {}) {
     control,
     evidence_ref: control === "final_policies" ? `policy-sha256:${policyDigest}` : `evidence_${control}`
   }));
-  const location = overrides.location === undefined ? { id: "loc_1", display_name: "Snooze Supply" } : overrides.location;
+  const location = overrides.location === undefined ? { id: "loc_1", display_name: "Snus Supply" } : overrides.location;
   const route = overrides.route === undefined ? { id: "zone_1" } : overrides.route;
   const saleable = overrides.saleable === undefined ? { sku: "SKU-1" } : overrides.saleable;
   const subscriptionPricing = overrides.subscriptionPricing === undefined ? { sku: "SKU-1" } : overrides.subscriptionPricing;
   const subscriptionDeliveryPrice = overrides.subscriptionDeliveryPrice === undefined ? { id: "zone_1" } : overrides.subscriptionDeliveryPrice;
+  const providerProbe = overrides.providerProbe === undefined ? {
+    status: "passed",
+    details_json: "{\"issues\":[]}",
+    actor_ref: "operator:route-desk",
+    checked_at: now,
+    valid_until: now + 24 * 60 * 60 * 1000
+  } : overrides.providerProbe;
+  const providerSignature = overrides.providerSignature === undefined ? {
+    event_id: "evt_probe123",
+    event_type: "payment_intent.succeeded",
+    verified_at: now
+  } : overrides.providerSignature;
   return {
     LIVE_CHECKOUT_ENABLED: "true",
     PAYMENT_PROVIDER: "stripe",
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
     PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
     PAYMENT_WEBHOOK_SECRET: "whsec_not_real_but_well_formed",
+    STRIPE_WEBHOOK_ENDPOINT_ID: "we_checkout123",
     PAYMENT_EXPECT_LIVEMODE: "false",
     ALLOW_TEST_CHECKOUT: "true",
     STRIPE_DELIVERY_TAX_CODE: "txcd_99999999",
@@ -60,12 +73,15 @@ function configuredEnv(overrides = {}) {
     EMAIL_PROVIDER_TOKEN: "email-secret",
     OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: "https://preview.example.com",
-    BUSINESS_NAME: "Snooze Supply Test LLC",
+    BUSINESS_NAME: "Snus Supply Test LLC",
     BUSINESS_POSTAL_ADDRESS: "123 Test Street, Denver, CO 80202",
-    SUPPORT_EMAIL: "support@snoozesupply.co",
+    SUPPORT_EMAIL: "support@snussupply.co",
     POLICY_DOCUMENT_DIGEST: policyDigest,
     SOURCE_RETAIL_LOCATION_ID: "loc_1",
     DELIVERY_EMPLOYEE_REFS: "employee_7",
+    REQUIRE_TURNSTILE: "true",
+    TURNSTILE_SITE_KEY: "turnstile-site-key",
+    TURNSTILE_SECRET_KEY: "turnstile-secret-key",
     DB: {
       prepare(sql) {
         return {
@@ -81,6 +97,8 @@ function configuredEnv(overrides = {}) {
           bind() {
             return {
               async first() {
+                if (sql.includes("FROM provider_probe_results")) return providerProbe;
+                if (sql.includes("FROM provider_webhook_signature_verifications")) return providerSignature;
                 if (sql.includes("FROM retail_locations")) return location;
                 if (sql.includes("FROM delivery_zones") && sql.includes("subscription_delivery_price_ref")) return subscriptionDeliveryPrice;
                 if (sql.includes("FROM delivery_zones")) return route;
@@ -109,11 +127,32 @@ test("commerce is fail-closed behind the runtime kill switch", async () => {
   assert.deepEqual(state, { available: false, reason: "kill_switch" });
 });
 
+test("commerce requires Turnstile to be explicitly enabled and fully configured", async () => {
+  for (const overrides of [
+    { REQUIRE_TURNSTILE: "false" },
+    { REQUIRE_TURNSTILE: "" },
+    { TURNSTILE_SITE_KEY: "" },
+    { TURNSTILE_SECRET_KEY: "" }
+  ]) {
+    const env = configuredEnv(overrides);
+    assert.equal((await getCommerceState(env, env.now)).reason, "bot_protection");
+  }
+});
+
 test("commerce requires final policies, every control, an active route, and saleable inventory", async () => {
   const env = configuredEnv();
   const ready = await getCommerceState(env, env.now, env.now + 1_800_000);
   assert.equal(ready.available, true);
   assert.equal(ready.location.id, "loc_1");
+
+  const missingProviderProbe = configuredEnv({ providerProbe: null });
+  assert.equal((await getCommerceState(missingProviderProbe, missingProviderProbe.now)).reason, "provider_probe");
+  const expiredProviderProbe = configuredEnv({
+    providerProbe: { status: "passed", details_json: "{}", actor_ref: "operator:route-desk", checked_at: 1, valid_until: 2 }
+  });
+  assert.equal((await getCommerceState(expiredProviderProbe, expiredProviderProbe.now)).reason, "provider_probe");
+  const missingProviderSignature = configuredEnv({ providerSignature: null });
+  assert.equal((await getCommerceState(missingProviderSignature, missingProviderSignature.now)).reason, "provider_probe");
 
   const previewEnv = configuredEnv({ settings: { privacy_policy_version: "preview-2026-08-02", terms_version: "terms-2026-08-02" } });
   assert.equal((await getCommerceState(previewEnv, previewEnv.now)).reason, "policy_versions");

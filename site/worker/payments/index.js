@@ -8,7 +8,8 @@ import {
   retrieveStripeCharge,
   retrieveStripeInvoice,
   retrieveStripeSession,
-  retrieveStripeSubscription
+  retrieveStripeSubscription,
+  retrieveStripeWebhookEndpoint
 } from "./stripe.js";
 
 export function paymentAdapter(env) {
@@ -22,6 +23,7 @@ export function paymentAdapter(env) {
     retrieveCharge: (chargeId) => retrieveStripeCharge(chargeId, env),
     retrieveInvoice: (invoiceId) => retrieveStripeInvoice(invoiceId, env),
     retrieveSubscription: (subscriptionId) => retrieveStripeSubscription(subscriptionId, env),
+    retrieveWebhookEndpoint: (endpointId) => retrieveStripeWebhookEndpoint(endpointId, env),
     pauseSubscriptionCollection: (input) => pauseStripeSubscriptionCollection(input, env),
     createPortalSession: (input) => createStripePortalSession(input, env),
     expireSession: (sessionId) => expireStripeSession(sessionId, env)

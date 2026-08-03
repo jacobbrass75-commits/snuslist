@@ -26,16 +26,20 @@ test("table rebuild migrations use D1-supported deferred foreign keys", () => {
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 25);
+  assert.equal(migrations.length, 27);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 35);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 39);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_order_status_token_hash' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_payment_events_due'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_subscriptions_manage_token_expiry'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'inventory_lot_receipts'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_slot_transitions'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'provider_probe_results'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'provider_webhook_signature_verifications'").get()?.ok, 1);
   database.close();
 });
 
@@ -105,7 +109,8 @@ test("provider recovery migration quarantines every unresolved legacy creating c
     "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql",
     "0020_waitlist_club_hard_cap.sql", "0021_payment_recovery_and_order_access.sql",
     "0022_subscription_manage_token_lifecycle.sql", "0023_delivery_route_capacity.sql",
-    "0024_inventory_custody_ledger.sql"
+    "0024_inventory_custody_ledger.sql", "0025_inventory_receipts_and_route_lifecycle.sql",
+    "0026_provider_runtime_probe.sql"
   ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
@@ -167,7 +172,7 @@ test("catalog product-media authorization is paired and legacy rows fail closed"
 test("subscription migration preserves a historical order, item, and delivery with foreign keys enforced", () => {
   const { native: database } = createMigratedD1({ through: "0007_sharp_post.sql" });
   database.exec(`
-    INSERT INTO retail_locations VALUES ('loc_history', 'Snooze Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
+    INSERT INTO retail_locations VALUES ('loc_history', 'Snus Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
     INSERT INTO delivery_zones (
       id, retail_location_id, postal_code, locality, zone_version, status, delivery_day, order_cutoff,
       delivery_fee_amount, effective_at, expires_at, created_at, updated_at
@@ -229,7 +234,8 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql",
     "0019_catalog_product_media_authorization.sql", "0020_waitlist_club_hard_cap.sql",
     "0021_payment_recovery_and_order_access.sql", "0022_subscription_manage_token_lifecycle.sql",
-    "0023_delivery_route_capacity.sql", "0024_inventory_custody_ledger.sql"
+    "0023_delivery_route_capacity.sql", "0024_inventory_custody_ledger.sql",
+    "0025_inventory_receipts_and_route_lifecycle.sql", "0026_provider_runtime_probe.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at
@@ -480,7 +486,7 @@ test("checkout invariant migration refuses populated legacy rows that cannot be 
 test("inventory reservations are atomic, reversible, and fulfillment-guarded", () => {
   const { native: database } = createMigratedD1();
   database.exec(`
-    INSERT INTO retail_locations VALUES ('loc_1', 'Snooze Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
+    INSERT INTO retail_locations VALUES ('loc_1', 'Snus Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
     INSERT INTO delivery_zones VALUES ('zone_1', 'loc_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL);
     INSERT INTO catalog_skus (
       sku, display_name, brand, country_of_manufacture, product_class, flavor, format,
@@ -518,8 +524,23 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
     );
     INSERT INTO checkout_lines VALUES ('checkout_1', 'SKU-1', 3, 1000, 'price_123ABC');
     INSERT INTO inventory_lots VALUES ('lot_1', 'SKU-1', 'LOT-1', 'invoice_ref', 10, 10, 1, 9999999999999, 1, 1);
+    INSERT INTO inventory_lot_receipts (
+      id, idempotency_key, payload_digest, lot_id, supplier_invoice_ref, evidence_ref,
+      quantity_invoiced, quantity_counted, quantity_accepted, quantity_rejected, variance_reason,
+      actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'receipt_1', 'inventory-receipt-test-0001',
+      'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+      'lot_1', 'invoice_ref', 'receiving-record-0001', 10, 10, 10, 0, NULL,
+      'operator:route-desk', 1, 2
+    );
     INSERT INTO inventory_reservations VALUES ('reservation_1', 'checkout_1', 'lot_1', 3, 'reserved', 1, 9999999999999, NULL, NULL);
   `);
+  database.exec("INSERT INTO inventory_lots VALUES ('lot_unreceipted', 'SKU-1', 'LOT-U', 'invoice_unreceipted', 2, 2, 1, 9999999999999, 1, 1)");
+  assert.throws(
+    () => database.exec("INSERT INTO inventory_reservations VALUES ('reservation_unreceipted', 'checkout_1', 'lot_unreceipted', 1, 'reserved', 1, 9999999999999, NULL, NULL)"),
+    /inventory_receipt_required/
+  );
   assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 7);
   assert.throws(() => database.exec("INSERT INTO inventory_reservations VALUES ('reservation_2', 'checkout_1', 'lot_1', 8, 'reserved', 1, 9999999999999, NULL, NULL)"), /inventory_unavailable|UNIQUE/);
   assert.throws(
@@ -589,6 +610,8 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 7);
   assert.throws(() => database.exec("UPDATE inventory_lot_adjustments SET quantity = 1 WHERE id = 'adjustment_damage_1'"), /inventory_adjustment_update_forbidden/);
   assert.throws(() => database.exec("DELETE FROM inventory_lot_adjustments WHERE id = 'adjustment_damage_1'"), /inventory_adjustment_delete_forbidden/);
+  assert.throws(() => database.exec("UPDATE inventory_lot_receipts SET evidence_ref = 'changed-evidence' WHERE id = 'receipt_1'"), /inventory_receipt_update_forbidden/);
+  assert.throws(() => database.exec("UPDATE inventory_lots SET supplier_invoice_ref = 'changed-invoice' WHERE id = 'lot_1'"), /inventory_received_fields_immutable/);
   database.close();
 });
 
@@ -607,6 +630,12 @@ test("attended route slots enforce capacity, driver separation, and immutable ho
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
       assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
     ) VALUES ('slot_overlap', 'zone_route', 1500, 2500, 600, 1, 'open', 'driver_route_1', 'evidence_route_2', 'route-slot-test-0002', 1, 1)
+  `), /route_driver_overlap/);
+  assert.throws(() => database.exec(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES ('slot_closed_overlap', 'zone_route', 1500, 2500, 600, 1, 'closed', 'driver_route_1', 'evidence_route_closed', 'route-slot-test-closed', 1, 1)
   `), /route_driver_overlap/);
   database.exec(`
     INSERT INTO delivery_route_slots (
@@ -649,7 +678,56 @@ test("attended route slots enforce capacity, driver separation, and immutable ho
     INSERT INTO delivery_route_reservations (id, slot_id, checkout_id, status, hold_expires_at, created_at, updated_at)
     VALUES ('route_hold_two', 'slot_route_1', 'checkout_route_two', 'held', 400, 10, 10)
   `);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM delivery_route_reservations WHERE status = 'held'").get().count, 1);
+  assert.throws(
+    () => database.exec("UPDATE delivery_route_slots SET status = 'closed', updated_at = 19 WHERE id = 'slot_route_1'"),
+    /route_slot_transition_ledger_required/
+  );
+  assert.throws(
+    () => database.exec("UPDATE delivery_route_reservations SET status = 'cancelled', order_id = 'wrong_order', delivery_id = 'wrong_delivery', updated_at = 19 WHERE id = 'route_hold_two'"),
+    /route_cancellation_invalid/
+  );
+  database.exec(`
+    INSERT INTO delivery_route_slot_transitions (
+      id, idempotency_key, payload_digest, slot_id, from_status, to_status,
+      reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'route_transition_close', 'route-transition-test-0001',
+      'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+      'slot_route_1', 'open', 'closed', 'booking-closed', 'route-close-record-0001',
+      'operator:route-desk', 20, 20
+    )
+  `);
+  assert.equal(database.prepare("SELECT status FROM delivery_route_slots WHERE id = 'slot_route_1'").get().status, "closed");
+  assert.throws(() => database.exec(`
+    INSERT INTO delivery_route_slot_transitions (
+      id, idempotency_key, payload_digest, slot_id, from_status, to_status,
+      reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'route_transition_cancel_blocked', 'route-transition-test-0002',
+      'abababababababababababababababababababababababababababababababab',
+      'slot_route_1', 'closed', 'cancelled', 'weather-cancel', 'route-cancel-record-0002',
+      'operator:route-desk', 21, 21
+    )
+  `), /route_slot_transition_unavailable|route_slot_has_active_bookings/);
+  database.exec("UPDATE delivery_route_reservations SET status = 'released', updated_at = 22 WHERE id = 'route_hold_two'");
+  database.exec(`
+    INSERT INTO delivery_route_slot_transitions (
+      id, idempotency_key, payload_digest, slot_id, from_status, to_status,
+      reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'route_transition_cancel', 'route-transition-test-0003',
+      'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd',
+      'slot_route_1', 'closed', 'cancelled', 'weather-cancel', 'route-cancel-record-0003',
+      'operator:route-desk', 23, 23
+    )
+  `);
+  assert.equal(database.prepare("SELECT status FROM delivery_route_slots WHERE id = 'slot_route_1'").get().status, "cancelled");
+  assert.throws(() => database.exec("UPDATE delivery_route_slot_transitions SET reason_code = 'changed' WHERE id = 'route_transition_cancel'"), /route_slot_transition_update_forbidden/);
+  assert.throws(
+    () => database.exec("UPDATE delivery_route_slots SET status = 'in_progress', updated_at = 2000 WHERE id = 'slot_adjacent'"),
+    /route_slot_dispatch_not_ready/
+  );
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM delivery_route_reservations WHERE status = 'held'").get().count, 0);
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   database.close();
@@ -658,7 +736,7 @@ test("attended route slots enforce capacity, driver separation, and immutable ho
 function seedCheckoutInvariantBase(database) {
   database.exec(`
     INSERT INTO retail_locations VALUES (
-      'loc_invariants', 'Snooze Supply', 'active', 'license_ref', 9999999999999,
+      'loc_invariants', 'Snus Supply', 'active', 'license_ref', 9999999999999,
       'permit_ref', 9999999999999, 1, 1
     );
     INSERT INTO delivery_zones VALUES (

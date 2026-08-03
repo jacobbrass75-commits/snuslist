@@ -249,6 +249,7 @@ async function loadRenewalPlan(subscription, invoice, providerState, env) {
   for (const item of items.results) {
     const lots = await env.DB.prepare(`
       SELECT id, quantity_available, supplier_invoice_ref, lot_code FROM inventory_lots WHERE sku = ? AND quantity_available > 0
+        AND EXISTS (SELECT 1 FROM inventory_lot_receipts receipt WHERE receipt.lot_id = inventory_lots.id)
         AND length(trim(supplier_invoice_ref)) > 0 AND length(trim(lot_code)) > 0
         AND (expires_at IS NULL OR expires_at > ?)
       ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END, expires_at, received_at, id
