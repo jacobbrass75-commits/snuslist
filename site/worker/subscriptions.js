@@ -1,11 +1,13 @@
 import {
   REQUIRED_COMMERCE_CONTROLS,
   SUBSCRIPTION_CONTROL,
+  configuredPolicyEvidenceRef,
   decryptText,
   encryptText,
   httpError,
   jsonResponse,
   piiKeyForVersion,
+  policyReleaseVersionsMatch,
   readJson,
   sha256
 } from "./lib.js";
@@ -35,6 +37,7 @@ export async function subscriptionStatus(request, env) {
     cadenceDays: subscription.cadence_days,
     nextChargeAt: subscription.next_charge_at,
     cancelAt: subscription.cancel_at,
+    supportEmail: env.SUPPORT_EMAIL,
     items: items.results || [],
     latestOrder: latest ? {
       reference: publicOrderReference(latest.id),
@@ -195,12 +198,15 @@ export async function updateSubscriptionFromWebhook(event, env) {
 
 async function loadRenewalPlan(subscription, invoice, providerState, env) {
   const now = Date.now();
+  if (!policyReleaseVersionsMatch(subscription.privacy_policy_version, subscription.terms_version)) {
+    throw codedError("subscription_controls_inactive");
+  }
   const validThrough = now + OPERATING_HORIZON_MS;
   const requiredControls = [...REQUIRED_COMMERCE_CONTROLS, SUBSCRIPTION_CONTROL];
   const placeholders = requiredControls.map(() => "?").join(",");
   const [controls, zone, items] = await Promise.all([
     env.DB.prepare(`
-      SELECT control FROM compliance_controls WHERE control IN (${placeholders})
+      SELECT control, evidence_ref FROM compliance_controls WHERE control IN (${placeholders})
         AND approved = 1 AND approved_at <= ? AND (expires_at IS NULL OR expires_at > ?)
     `).bind(...requiredControls, now, validThrough).all(),
     env.DB.prepare(`
@@ -219,8 +225,11 @@ async function loadRenewalPlan(subscription, invoice, providerState, env) {
       WHERE item.subscription_id = ?
     `).bind(subscription.id).all()
   ]);
-  const approved = new Set((controls.results || []).map((row) => row.control));
-  if (!requiredControls.every((control) => approved.has(control))) throw codedError("subscription_controls_inactive");
+  const approved = new Map((controls.results || []).map((row) => [row.control, row.evidence_ref]));
+  if (!requiredControls.every((control) => {
+    const evidence = String(approved.get(control) || "").trim();
+    return control === "final_policies" ? evidence === configuredPolicyEvidenceRef(env) : evidence.length > 0;
+  })) throw codedError("subscription_controls_inactive");
   if (!zone || !/^price_[A-Za-z0-9]+$/.test(String(zone.subscription_delivery_price_ref || ""))) throw codedError("subscription_route_inactive");
   if (!(items.results || []).length) throw codedError("subscription_items_missing");
   for (const item of items.results || []) {

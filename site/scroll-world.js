@@ -413,7 +413,17 @@
     return wrapper;
   }
 
+  const PRODUCT_TINS = {
+    "HELWIT MINT": "./product-reference/helwit-mint.webp",
+    "XQS TROPICAL": "./product-reference/xqs-tropical.webp",
+    "GLITCH CHERRY COLA": "./product-reference/glitch-cherry-cola.webp",
+    "DUNC ICE": "./product-reference/dunc-ice.webp",
+    "77 WATERMELON": "./product-reference/77-watermelon.webp"
+  };
+
   function tin(label, number, tone, detail) {
+    const source = PRODUCT_TINS[label];
+    if (source) return `<div class="tin tin--photo tin--${tone}"><img src="${source}" alt="" width="560" height="560" loading="lazy" decoding="async"></div>`;
     return `<div class="tin tin--${tone}"><div class="tin__rim"></div><div class="tin__face"><small>NORDIC / ${number}</small><strong>${label}</strong><span>${detail}</span></div></div>`;
   }
 
@@ -425,7 +435,7 @@
       <div class="fjord"></div><div class="pier"></div>
       <div class="cargo-crate"><i></i><span>STHLM<br>→ DEN</span></div>
       <div class="route-arc"><i></i><b></b></div>
-      ${tin("BIRCH MINT", "01", "mint", "SLIM · 6 MG")}
+      ${tin("HELWIT MINT", "HLW1030", "mint", "SLIM · 3.5 MG")}
       <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Small-batch finds.<br>Close-to-home drops.</strong></div>
     `,
     vault: `
@@ -433,10 +443,10 @@
       <div class="vault-shell"><div class="vault-grid"></div><div class="vault-light vault-light--one"></div><div class="vault-light vault-light--two"></div></div>
       <div class="display-shelf display-shelf--top"></div><div class="display-shelf display-shelf--bottom"></div>
       <div class="vault-tins">
-        ${tin("BIRCH MINT", "01", "mint", "6 MG / POUCH")}
-        ${tin("JUNIPER", "04", "citrus", "3 MG / POUCH")}
-        ${tin("DARK ROAST", "07", "coffee", "6 MG / POUCH")}
-        ${tin("NORTH STAR", "09", "ice", "9 MG / POUCH")}
+        ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH")}
+        ${tin("XQS TROPICAL", "3082", "citrus", "8 MG / POUCH")}
+        ${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG / POUCH")}
+        ${tin("DUNC ICE", "DC1011", "ice", "4 MG / POUCH")}
       </div>
       <div class="list-card"><span>FOUNDING MEMBER</span><strong>038</strong><small>NO. / 100</small></div>
     `,
@@ -449,7 +459,7 @@
         <div class="flavor-tile flavor-tile--coffee"><span>04</span><strong>COFFEE</strong><small>ROAST / SPICE</small></div>
       </div>
       <div class="selector-dial"><i></i><span>YOUR<br>LANE</span></div>
-      ${tin("HOUSE PICK", "CO", "cream", "MATCHED FOR YOU")}
+      ${tin("77 WATERMELON", "773020", "cream", "10.4 MG / POUCH")}
       <div class="spec-card"><small>FORMAT</small><strong>SLIM</strong><small>STRENGTH</small><strong>6 MG</strong></div>
     `,
     route: `
@@ -463,15 +473,15 @@
     bogo: `
       <div class="scene-chip">THE HOUSE PAIR · PREVIEW OFFER</div>
       <div class="offer-ticket"><small>DROP 001 / TEST OFFER</small><strong>PAIR<br>THE<br>NORTH.</strong><span>FIXED-PRICE BUNDLE PREVIEW</span></div>
-      <div class="sleeve sleeve--one"><i></i>${tin("BIRCH MINT", "01", "mint", "6 MG / POUCH")}${tin("JUNIPER", "04", "citrus", "3 MG / POUCH")}</div>
-      <div class="sleeve sleeve--two"><i></i>${tin("DARK ROAST", "07", "coffee", "6 MG / POUCH")}${tin("NORTH STAR", "09", "ice", "9 MG / POUCH")}</div>
+      <div class="sleeve sleeve--one"><i></i>${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG / POUCH")}${tin("XQS TROPICAL", "3082", "citrus", "8 MG / POUCH")}</div>
+      <div class="sleeve sleeve--two"><i></i>${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG / POUCH")}${tin("DUNC ICE", "DC1011", "ice", "4 MG / POUCH")}</div>
       <div class="legal-tag"><span>PROMO STATUS</span><strong>PREVIEW</strong><small>NO LIVE OFFER</small></div>
     `,
     monthly: `
       <div class="scene-chip">MONTHLY NORTHBOUND</div>
       <div class="parcel"><div class="parcel__lid"><span>SNOOZE SUPPLY</span><small>PACKED FOR THE LIST</small></div><div class="parcel__base"></div></div>
       <div class="parcel-tins">
-        ${tin("BIRCH", "01", "mint", "6 MG")}${tin("JUNIPER", "04", "citrus", "3 MG")}${tin("ROAST", "07", "coffee", "6 MG")}
+        ${tin("HELWIT MINT", "HLW1030", "mint", "3.5 MG")}${tin("XQS TROPICAL", "3082", "citrus", "8 MG")}${tin("GLITCH CHERRY COLA", "961060", "coffee", "12.8 MG")}
       </div>
       <div class="calendar-card"><small>NEXT ROUTE</small><strong>SEP<br>03</strong><span>SKIP · PAUSE · CANCEL</span></div>
       <div class="final-stamp"><span>SS</span><i>CO</i><small>FOUNDING LIST</small></div>

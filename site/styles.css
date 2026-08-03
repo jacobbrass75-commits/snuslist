@@ -224,6 +224,33 @@
 
   .planned-collection__art { position: relative; min-width: 0; margin: 0; overflow: hidden; background: #07110e; }
   .planned-collection__art img { width: 100%; height: 100%; min-height: 600px; display: block; object-fit: cover; object-position: 54% center; }
+  .planned-product-study {
+    display: grid;
+    place-items: center;
+    background:
+      linear-gradient(150deg, rgb(200 213 138 / 10%), transparent 52%),
+      repeating-linear-gradient(164deg, transparent 0 28px, rgb(241 238 229 / 5%) 29px 30px),
+      #07110e;
+  }
+  .planned-product-study__tins {
+    display: grid;
+    width: min(86%, 680px);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: clamp(18px, 4vw, 48px);
+    align-items: center;
+    transform: rotate(-3deg);
+  }
+  .planned-product-study .planned-product-study__tins img {
+    width: 100%;
+    height: auto;
+    min-height: 0;
+    aspect-ratio: 1;
+    object-fit: contain;
+    border: 8px solid #172520;
+    border-radius: 22px;
+    box-shadow: 0 28px 58px rgb(0 0 0 / 44%);
+  }
+  .planned-product-study .planned-product-study__tins img:nth-child(2) { transform: translateY(42px) rotate(7deg); }
   .planned-collection__art figcaption {
     position: absolute;
     right: 18px;
@@ -275,26 +302,29 @@
   .planned-card__visual {
     position: relative;
     display: grid;
-    width: 118px;
-    aspect-ratio: 1;
+    width: 136px;
+    margin: 0;
     place-self: center;
-    place-content: center;
-    gap: 8px;
-    color: #07110e;
-    text-align: center;
-    background: linear-gradient(135deg, var(--tin), color-mix(in srgb, var(--tin-accent) 72%, var(--tin)));
-    border: 8px solid #18221f;
-    border-radius: 50%;
-    box-shadow: 0 13px 0 #050b09, 0 24px 44px rgb(0 0 0 / 30%);
+    gap: 7px;
+    padding: 7px;
+    color: rgb(241 238 229 / 60%);
+    background: #eff0ea;
+    border: 1px solid rgb(241 238 229 / 20%);
+    border-radius: 16px;
+    box-shadow: 0 14px 0 #050b09, 0 25px 44px rgb(0 0 0 / 32%);
     transform: rotate(-5deg);
   }
 
-  .planned-card__visual::before,
-  .planned-card__visual::after { content: ""; position: absolute; border-radius: 50%; pointer-events: none; }
-  .planned-card__visual::before { inset: 7px; border: 1px dashed rgb(7 17 14 / 31%); }
-  .planned-card__visual::after { inset: -11px; border: 1px solid rgb(241 238 229 / 8%); }
-  .planned-card__visual span { position: relative; z-index: 1; font: 900 clamp(1.35rem, 2vw, 2rem)/0.8 var(--sans); letter-spacing: -0.07em; }
-  .planned-card__visual small { position: relative; z-index: 1; max-width: 13ch; font: 850 0.48rem/1.2 var(--mono); letter-spacing: 0.04em; }
+  .planned-card__visual::after { content: ""; position: absolute; inset: -10px; border: 1px solid rgb(241 238 229 / 8%); border-radius: 22px; pointer-events: none; }
+  .planned-card__visual img { display: block; width: 100%; height: auto; aspect-ratio: 1; object-fit: contain; border-radius: 10px; }
+  .planned-card__visual figcaption {
+    padding: 0 4px 2px;
+    color: #32433d;
+    font: 750 0.46rem/1.3 var(--mono);
+    letter-spacing: 0.055em;
+    text-align: center;
+    text-transform: uppercase;
+  }
 
   .planned-card__copy { display: grid; align-content: center; justify-items: start; min-width: 0; padding: 32px 28px 32px 0; }
   .planned-card__label { margin: 0 0 11px; color: var(--copper); font: 750 0.57rem/1.35 var(--mono); letter-spacing: 0.055em; text-transform: uppercase; }
@@ -1348,6 +1378,20 @@
     place-items: center;
   }
 
+  .product-card__image {
+    width: 150px;
+    height: 150px;
+    object-fit: contain;
+    background: #f3f3ee;
+    border: 7px solid #f7f7f2;
+    border-radius: 18px;
+    box-shadow: 0 15px 0 #18221f, 0 32px 42px rgb(7 17 14 / 24%);
+    transform: rotate(-7deg);
+    transition: transform 260ms ease;
+  }
+
+  .product-card:hover .product-card__image { transform: rotate(1deg) translateY(-6px); }
+
   .product-card__can {
     position: relative;
     width: 142px;
@@ -1913,6 +1957,12 @@
   .tin--coffee { --tin-color: #705246; --tin-ink: var(--cream); }
   .tin--ice { --tin-color: var(--ice); }
   .tin--cream { --tin-color: var(--cream); }
+  .tin--photo {
+    overflow: hidden;
+    background: #eff0ea;
+    border: 1px solid rgb(241 238 229 / 25%);
+  }
+  .tin--photo img { display: block; width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
 
   .sun-disc { position: absolute; top: 17%; right: 18%; width: clamp(130px, 16vw, 250px); aspect-ratio: 1; border: 1px solid var(--copper); border-radius: 50%; opacity: 0.5; }
   .sun-disc::before,

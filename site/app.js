@@ -140,7 +140,14 @@ async function loadStorefront() {
   try {
     const payload = await apiFetch("/storefront", { method: "GET" });
     const supportEmail = String(payload.support?.email || "").trim();
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) sessionStore.setItem("snooze-support-email", supportEmail);
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) {
+      sessionStore.setItem("snooze-support-email", supportEmail);
+      const footerSupport = document.getElementById("footer-support");
+      const footerSupportLink = document.getElementById("footer-support-link");
+      footerSupportLink.textContent = supportEmail;
+      footerSupportLink.href = `mailto:${supportEmail}`;
+      footerSupport.hidden = false;
+    }
     state.products = Array.isArray(payload.products) ? payload.products : [];
     for (const [sku, quantity] of state.cart) {
       const product = state.products.find((item) => item.sku === sku);
@@ -164,6 +171,8 @@ async function loadStorefront() {
     state.storefrontLoaded = true;
     renderCatalog(payload.commerce?.message);
   } catch (error) {
+    state.products = [];
+    state.commerceAvailable = false;
     state.storefrontLoaded = false;
     state.waitlistStatus = "error";
     renderCatalog("Private preview is online. Verified inventory is not connected yet.");
@@ -215,8 +224,8 @@ function renderCatalog(message = "") {
 
   catalog.innerHTML = state.products.map((product) => `
     <article class="product-card" style="--product-color:${safeColor(product.color)};--product-ink:#07110e">
-      <div class="product-card__visual" aria-hidden="true">
-        <div class="product-card__can"><span>${escapeHtml(product.brand)}<br>${escapeHtml(product.displayName).toUpperCase()}</span></div>
+      <div class="product-card__visual">
+        <img class="product-card__image" src="${escapeAttribute(safeProductImage(product.imagePath))}" alt="${escapeAttribute(product.displayName)} product package" width="560" height="560" loading="lazy" decoding="async" />
       </div>
       <div class="product-card__meta">
         <small>${escapeHtml(product.countryOfManufacture)} | ${escapeHtml(product.format)}</small>
@@ -297,6 +306,13 @@ function setupWaitlist() {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     error.textContent = "";
+
+    const turnstileContainer = document.getElementById("turnstile-container");
+    if (!turnstileContainer.hidden && !form.elements.turnstileToken.value) {
+      error.textContent = "Complete the secure bot-protection check before joining.";
+      turnstileContainer.querySelector("button")?.focus();
+      return;
+    }
 
     if (!form.checkValidity()) {
       error.textContent = "Enter a valid email and five-digit Colorado ZIP, then confirm age and email consent.";
@@ -385,22 +401,67 @@ function setupTurnstile(siteKey) {
   if (!container || container.dataset.ready === "true") return;
   container.hidden = false;
   container.dataset.ready = "true";
-  const render = () => window.turnstile?.render(container, {
-    sitekey: siteKey,
-    theme: "light",
-    callback: (token) => { document.querySelector('input[name="turnstileToken"]').value = token; },
-    "expired-callback": () => { document.querySelector('input[name="turnstileToken"]').value = ""; }
-  });
+  const submitButton = document.querySelector("#signup-form button[type='submit']");
+  submitButton.disabled = true;
+  const render = () => {
+    try {
+      const widgetId = window.turnstile?.render(container, {
+        sitekey: siteKey,
+        theme: "light",
+        callback: (token) => {
+          document.querySelector('input[name="turnstileToken"]').value = token;
+          submitButton.disabled = false;
+          document.getElementById("signup-error").textContent = "";
+        },
+        "expired-callback": () => {
+          document.querySelector('input[name="turnstileToken"]').value = "";
+          submitButton.disabled = true;
+        },
+        "error-callback": () => showTurnstileError(container, siteKey)
+      });
+      if (widgetId !== undefined) container.dataset.widgetId = String(widgetId);
+    } catch {
+      showTurnstileError(container, siteKey);
+    }
+  };
   if (window.turnstile) {
     render();
     return;
   }
   window.onTurnstileReady = render;
   const script = document.createElement("script");
+  script.id = "turnstile-script";
   script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onTurnstileReady&render=explicit";
   script.async = true;
   script.defer = true;
+  script.onerror = () => showTurnstileError(container, siteKey);
   document.head.appendChild(script);
+}
+
+function showTurnstileError(container, siteKey) {
+  document.querySelector('input[name="turnstileToken"]').value = "";
+  container.dataset.ready = "error";
+  const copy = document.createElement("p");
+  copy.textContent = "Bot protection could not load. Check the connection, then try again.";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "button button--small";
+  retry.textContent = "Retry secure check";
+  retry.addEventListener("click", () => {
+    try {
+      if (container.dataset.widgetId) window.turnstile?.remove(container.dataset.widgetId);
+    } catch {
+      // A failed widget can already be gone. Rebuild the container either way.
+    }
+    document.getElementById("turnstile-script")?.remove();
+    container.replaceChildren();
+    delete container.dataset.ready;
+    delete container.dataset.widgetId;
+    setupTurnstile(siteKey);
+  }, { once: true });
+  container.replaceChildren(copy, retry);
+  document.querySelector("#signup-form button[type='submit']").disabled = true;
+  document.getElementById("signup-error").textContent = "Secure signup protection is unavailable. No information was submitted.";
 }
 
 function setupCart() {
@@ -414,7 +475,14 @@ function setupCart() {
   document.getElementById("route-lines").addEventListener("click", (event) => {
     const quantityButton = event.target.closest("[data-quantity]");
     if (!quantityButton) return;
-    changeQuantity(quantityButton.dataset.productId, Number(quantityButton.dataset.quantity));
+    const sku = quantityButton.dataset.productId;
+    const delta = Number(quantityButton.dataset.quantity);
+    changeQuantity(sku, delta);
+    requestAnimationFrame(() => {
+      const replacement = [...document.querySelectorAll("[data-product-id][data-quantity]")]
+        .find((button) => button.dataset.productId === sku && Number(button.dataset.quantity) === Math.sign(delta));
+      (replacement || document.getElementById("clear-route"))?.focus({ preventScroll: true });
+    });
   });
 
   document.getElementById("clear-route").addEventListener("click", () => {
@@ -493,13 +561,14 @@ function renderCart() {
   const subscriptionDetails = subscriptionCartDetails(entries);
   if (state.purchase.mode === "subscription" && !subscriptionDetails.eligible) clearPurchaseChoice();
   const monthlyMode = state.purchase.mode === "subscription" && subscriptionDetails.eligible;
-  const offerProduct = entries.map(([sku, quantity]) => ({
+  const offerProducts = entries.map(([sku, quantity]) => ({
     product: state.products.find((item) => item.sku === sku),
     quantity
-  })).find(({ product }) => product?.offer);
-  const activeOffer = !monthlyMode && offerProduct?.quantity === Number(offerProduct?.product?.offer?.requiredQuantity)
-    ? offerProduct
-    : null;
+  })).filter(({ product }) => product?.offer).sort(compareOfferProducts);
+  const activeOffer = monthlyMode ? null : offerProducts.find(({ product, quantity }) =>
+    quantity === Number(product.offer.requiredQuantity)
+  ) || null;
+  const offerProduct = activeOffer || offerProducts[0] || null;
   const discount = activeOffer ? Number(activeOffer.product.unitAmount || 0) : 0;
   const subtotal = monthlyMode ? subscriptionDetails.subtotal : oneTimeSubtotal - discount;
 
@@ -653,7 +722,10 @@ async function handleCheckout() {
         renderCart();
         return;
       }
-      const age = await apiFetch("/checkout/age-grants", { method: "POST", body: "{}" });
+      const age = await apiFetch("/checkout/age-grants", {
+        method: "POST",
+        body: JSON.stringify(checkoutIntentPayload(items))
+      });
       if (!age.url) throw userError("Identity verification could not be opened.");
       state.checkout.ageStatus = "pending";
       persistPurchaseChoiceForReturn();
@@ -679,6 +751,7 @@ async function hydrateExistingFlow() {
     state.checkout.ageVerified = status.age?.status === "verified";
     state.checkout.ageStatus = status.age?.status || null;
     state.checkout.route = status.delivery?.route || state.checkout.route;
+    restoreCheckoutIntent(status.checkoutIntent);
     return status;
   } catch (error) {
     if (["checkout_flow_required", "checkout_flow_invalid", "checkout_flow_expired"].includes(error.code)) {
@@ -699,15 +772,60 @@ async function openPaymentSession(items) {
   const payload = await apiFetch("/checkout/sessions", {
     method: "POST",
     headers: { "Idempotency-Key": checkoutIdempotencyKey(items) },
-    body: JSON.stringify({
-      items,
-      mode,
-      recurringConsent: mode === "subscription" && state.purchase.recurringConsent,
-      subscriptionTermsVersion: mode === "subscription" ? state.purchase.termsVersion : null
-    })
+    body: JSON.stringify(checkoutIntentPayload(items))
   });
   if (!payload.url) throw userError("The payment provider did not return a secure checkout URL.");
   window.location.assign(payload.url);
+}
+
+function checkoutIntentPayload(items) {
+  const mode = state.purchase.mode === "subscription" ? "subscription" : "one_time";
+  return {
+    items,
+    mode,
+    recurringConsent: mode === "subscription" && state.purchase.recurringConsent,
+    subscriptionTermsVersion: mode === "subscription" ? state.purchase.termsVersion : null
+  };
+}
+
+function restoreCheckoutIntent(intent) {
+  const params = new URLSearchParams(window.location.search);
+  if ((!params.has("verification") && !params.has("checkout")) || state.cart.size || !intent) return;
+  if (!["one_time", "subscription"].includes(intent.mode) || !Array.isArray(intent.items) || !intent.items.length) {
+    throw userError("Your saved checkout could not be restored. No payment was made.");
+  }
+  const restored = new Map();
+  for (const item of intent.items) {
+    const sku = String(item?.sku || "");
+    const quantity = Number(item?.quantity);
+    const product = state.products.find((candidate) => candidate.sku === sku);
+    if (!product || !Number.isInteger(quantity) || quantity < 1 || quantity > Number(product.maxQuantity || 0) || restored.has(sku)) {
+      throw userError("Your saved cart no longer matches the verified catalog. Review current availability before trying again.");
+    }
+    restored.set(sku, quantity);
+  }
+
+  state.cart = restored;
+  persistCart();
+  if (intent.mode === "subscription") {
+    const entries = [...restored.entries()];
+    if (
+      intent.recurringConsent !== true ||
+      intent.subscriptionTermsVersion !== state.subscriptions.termsVersion ||
+      !subscriptionCartDetails(entries).eligible
+    ) {
+      clearPurchaseChoice();
+      throw userError("Your cart was restored, but the monthly option needs a fresh review because its availability or terms changed. No payment was made.");
+    }
+    state.purchase = {
+      mode: "subscription",
+      recurringConsent: true,
+      termsVersion: intent.subscriptionTermsVersion
+    };
+    persistPurchaseChoiceForReturn();
+  } else {
+    clearPurchaseChoice();
+  }
 }
 
 async function resumeCheckoutFromReturn() {
@@ -720,7 +838,9 @@ async function resumeCheckoutFromReturn() {
   const note = document.getElementById("checkout-note");
   if (checkout === "cancelled") {
     note.textContent = "Payment was cancelled. No new charge was made; your cart is still here.";
-    try { await hydrateExistingFlow(); } catch { /* The button can start a fresh flow. */ }
+    try { await hydrateExistingFlow(); } catch (error) {
+      if (error.userMessage) note.textContent = error.userMessage;
+    }
     state.checkout.busy = false;
     renderCart();
     cleanReturnParameters();
@@ -728,7 +848,9 @@ async function resumeCheckoutFromReturn() {
   }
   if (verification === "cancelled") {
     note.textContent = "21+ verification was cancelled. No payment was started.";
-    try { await hydrateExistingFlow(); } catch { /* The button can retry. */ }
+    try { await hydrateExistingFlow(); } catch (error) {
+      if (error.userMessage) note.textContent = error.userMessage;
+    }
     state.checkout.busy = false;
     renderCart();
     cleanReturnParameters();
@@ -811,6 +933,17 @@ function checkoutIdempotencyKey(items) {
   const key = crypto.randomUUID();
   sessionStore.setItem("snooze-checkout-key", JSON.stringify({ signature, key }));
   return key;
+}
+
+function compareOfferProducts(left, right) {
+  return Number(right.product.offer.priority || 0) - Number(left.product.offer.priority || 0) ||
+    String(left.product.offer.id || "").localeCompare(String(right.product.offer.id || ""));
+}
+
+function safeProductImage(value) {
+  const path = String(value || "");
+  if (!/^\/product-reference\/[a-z0-9-]+\.webp$/.test(path)) throw new Error("Invalid product package image path");
+  return path;
 }
 
 function subscriptionCartDetails(entries) {

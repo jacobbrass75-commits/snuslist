@@ -10,6 +10,7 @@ import {
   httpError,
   jsonResponse,
   piiKeyForVersion,
+  policyReleaseVersionsMatch,
   randomToken,
   readJson,
   readRawBody,
@@ -46,6 +47,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     "PAYMENT_PROVIDER", "PAYMENT_PROVIDER_SECRET", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_EXPECT_LIVEMODE",
     "STRIPE_DELIVERY_TAX_CODE",
     "AGE_VERIFICATION_PROVIDER", "AGE_VERIFICATION_PROVIDER_ENDPOINT", "AGE_VERIFICATION_PROVIDER_SECRET", "AGE_VERIFICATION_WEBHOOK_SECRET",
+    "AGE_VERIFICATION_REDIRECT_ORIGINS",
     "DELIVERY_VERIFICATION_PROVIDER", "DELIVERY_VERIFICATION_PROVIDER_ENDPOINT", "DELIVERY_VERIFICATION_PROVIDER_SECRET",
     "PII_ENCRYPTION_KEY", "PII_KEY_VERSION", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "OPS_API_TOKEN",
     "EMAIL_PROVIDER_ENDPOINT", "EMAIL_PROVIDER_TOKEN", "OPERATIONS_EMAIL", "PUBLIC_ORIGIN", "SOURCE_RETAIL_LOCATION_ID",
@@ -56,6 +58,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   if (requiredEnv.some((key) => !env[key])) return { available: false, reason: "adapter_configuration" };
   if (env.PAYMENT_PROVIDER !== "stripe") return { available: false, reason: "unsupported_payment_provider" };
   const expectedMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : null;
+  if (expectedMode === "test" && env.ALLOW_TEST_CHECKOUT !== "true") return { available: false, reason: "test_checkout_switch" };
   if (
     !expectedMode ||
     !new RegExp(`^(?:sk|rk)_${expectedMode}_`).test(env.PAYMENT_PROVIDER_SECRET) ||
@@ -63,6 +66,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     !/^txcd_[A-Za-z0-9]+$/.test(env.STRIPE_DELIVERY_TAX_CODE) ||
     !isHttpsUrl(env.PUBLIC_ORIGIN) ||
     !isHttpsUrl(env.AGE_VERIFICATION_PROVIDER_ENDPOINT) ||
+    !configuredHttpsOrigins(env.AGE_VERIFICATION_REDIRECT_ORIGINS).length ||
     !isHttpsUrl(env.DELIVERY_VERIFICATION_PROVIDER_ENDPOINT) ||
     !isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) ||
     !isEmail(env.OPERATIONS_EMAIL) ||
@@ -116,7 +120,11 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     SELECT privacy_policy_version, terms_version, subscription_terms_version
     FROM site_settings WHERE id = 1
   `).first();
-  if (!isFinalPolicyVersion(settings?.privacy_policy_version) || !isFinalPolicyVersion(settings?.terms_version)) {
+  if (
+    !isFinalPolicyVersion(settings?.privacy_policy_version) ||
+    !isFinalPolicyVersion(settings?.terms_version) ||
+    !policyReleaseVersionsMatch(settings.privacy_policy_version, settings.terms_version)
+  ) {
     return { available: false, reason: "policy_versions" };
   }
 
@@ -316,7 +324,7 @@ export async function createDeliveryGrant(request, env) {
 
 export async function createAgeGrant(request, env) {
   const now = Date.now();
-  await requireCommerce(env, now, now + SESSION_TTL_MS);
+  const commerce = await requireCommerce(env, now, now + SESSION_TTL_MS);
   const flow = await requireFlow(request, env, now);
   const pending = await env.DB.prepare(`
     SELECT provider_ref, expires_at FROM verification_grants
@@ -325,6 +333,13 @@ export async function createAgeGrant(request, env) {
   `).bind(flow.id, now).first();
   if (pending) {
     throw httpError(409, "age_verification_pending", "Your current identity verification is still processing. Check its status instead of starting another one.");
+  }
+  const intent = validateCart(await readJson(request));
+  if (intent.mode === "subscription") {
+    const subscription = await getSubscriptionState(env, commerce, now, now + SESSION_TTL_MS);
+    if (!subscription.available || intent.subscriptionTermsVersion !== subscription.termsVersion) {
+      throw httpError(409, "subscription_terms_changed", "Monthly renewal terms changed. Review the current terms before continuing.");
+    }
   }
   const stateToken = randomToken();
   const stateHash = await sha256(stateToken);
@@ -344,18 +359,34 @@ export async function createAgeGrant(request, env) {
   let payload;
   try { payload = await response.json(); } catch { payload = {}; }
   if (!response.ok) throw httpError(response.status >= 500 ? 503 : 422, "age_provider_unavailable", "Identity verification could not be started.");
-  const providerUrl = safeHttpsUrl(payload.url);
+  const providerUrl = safeProviderRedirectUrl(payload.url, env.AGE_VERIFICATION_REDIRECT_ORIGINS);
   const providerRef = boundedProviderRef(payload.reference);
   const grantId = crypto.randomUUID();
   const expiresAt = Math.min(numberOr(payload.expiresAt, now + FLOW_TTL_MS), flow.expires_at);
+  const encryptedIntent = await encryptText(
+    JSON.stringify(intent),
+    env.PII_ENCRYPTION_KEY,
+    grantAad(flow.id, grantId, "age-intent")
+  );
   await env.DB.batch([
     env.DB.prepare("UPDATE verification_grants SET status = 'expired' WHERE flow_id = ? AND kind = 'age' AND status IN ('pending', 'verified')")
       .bind(flow.id),
     env.DB.prepare(`
       INSERT INTO verification_grants (
-        id, flow_id, kind, provider, provider_ref, callback_state_hash, status, expires_at
-      ) VALUES (?, ?, 'age', ?, ?, ?, 'pending', ?)
-    `).bind(grantId, flow.id, env.AGE_VERIFICATION_PROVIDER, providerRef, stateHash, expiresAt)
+        id, flow_id, kind, provider, provider_ref, callback_state_hash, status,
+        payload_key_version, payload_cipher, payload_iv, expires_at
+      ) VALUES (?, ?, 'age', ?, ?, ?, 'pending', ?, ?, ?, ?)
+    `).bind(
+      grantId,
+      flow.id,
+      env.AGE_VERIFICATION_PROVIDER,
+      providerRef,
+      stateHash,
+      Number(env.PII_KEY_VERSION || 1),
+      encryptedIntent.cipher,
+      encryptedIntent.iv,
+      expiresAt
+    )
   ]);
   return jsonResponse({ url: providerUrl, expiresAt }, 201);
 }
@@ -404,7 +435,7 @@ export async function checkoutFlowStatus(request, env) {
     FROM verification_grants grant
     LEFT JOIN delivery_zones zone ON zone.id = grant.zone_id
     WHERE grant.flow_id = ? AND grant.status IN ('pending', 'verified', 'failed', 'expired')
-    ORDER BY grant.expires_at DESC
+    ORDER BY grant.rowid DESC
   `).bind(flow.id).all();
   const latest = {};
   for (const grant of grants.results || []) if (!latest[grant.kind]) latest[grant.kind] = grant;
@@ -418,10 +449,21 @@ export async function checkoutFlowStatus(request, env) {
     ));
     delivery.normalizedAddress = normalizeProviderAddress(payload.address);
   }
+  const age = publicGrantStatus(latest.age, now);
+  let checkoutIntent = null;
+  if (latest.age?.payload_cipher && latest.age.payload_iv && latest.age.payload_key_version) {
+    checkoutIntent = JSON.parse(await decryptText(
+      latest.age.payload_cipher,
+      latest.age.payload_iv,
+      piiKeyForVersion(env, latest.age.payload_key_version),
+      grantAad(flow.id, latest.age.id, "age-intent")
+    ));
+  }
   return jsonResponse({
     flowStatus: flow.status,
     delivery,
-    age: publicGrantStatus(latest.age, now)
+    age,
+    checkoutIntent
   });
 }
 
@@ -2264,7 +2306,7 @@ async function requireVerifiedGrants(flowId, env, grantValidThrough, operational
     FROM verification_grants grant
     LEFT JOIN delivery_zones zone ON zone.id = grant.zone_id
     WHERE grant.flow_id = ? AND grant.status = 'verified' AND grant.expires_at > ?
-    ORDER BY grant.verified_at DESC
+    ORDER BY grant.verified_at DESC, grant.rowid DESC
   `).bind(flowId, grantValidThrough).all();
   const age = (grants.results || []).find((grant) => grant.kind === "age");
   const delivery = (grants.results || []).find((grant) => grant.kind === "delivery");
@@ -2353,16 +2395,17 @@ async function loadServerCart(items, mode, env, validThrough) {
 }
 
 async function checkoutFulfillmentStillAllowed(attempt, env, now) {
+  if (!policyReleaseVersionsMatch(attempt.privacy_policy_version, attempt.terms_version)) return false;
   const operationalThrough = now + DELIVERY_OPERATING_HORIZON_MS;
   const placeholders = REQUIRED_COMMERCE_CONTROLS.map(() => "?").join(",");
   const [controls, checkout] = await Promise.all([
     env.DB.prepare(`
-      SELECT COUNT(DISTINCT control) AS count
+      SELECT control, evidence_ref
       FROM compliance_controls
       WHERE control IN (${placeholders}) AND approved = 1 AND approved_at <= ?
         AND length(trim(evidence_ref)) > 0
         AND (expires_at IS NULL OR expires_at > ?)
-    `).bind(...REQUIRED_COMMERCE_CONTROLS, now, operationalThrough).first(),
+    `).bind(...REQUIRED_COMMERCE_CONTROLS, now, operationalThrough).all(),
     env.DB.prepare(`
       SELECT checkout.id
       FROM checkout_attempts checkout
@@ -2406,7 +2449,11 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
       operationalThrough, operationalThrough
     ).first()
   ]);
-  if (Number(controls?.count || 0) !== REQUIRED_COMMERCE_CONTROLS.length || !checkout) return false;
+  const approvedControls = new Map((controls.results || []).map((row) => [row.control, row.evidence_ref]));
+  if (!REQUIRED_COMMERCE_CONTROLS.every((control) => {
+    const evidence = String(approvedControls.get(control) || "").trim();
+    return control === "final_policies" ? evidence === configuredPolicyEvidenceRef(env) : evidence.length > 0;
+  }) || !checkout) return false;
   if (attempt.mode !== "subscription") return true;
   const subscriptionControl = await env.DB.prepare(`
     SELECT control FROM compliance_controls
@@ -2498,14 +2545,29 @@ function boundedCode(value) {
   return String(value || "unknown").replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 100);
 }
 
-function safeHttpsUrl(value) {
+function safeProviderRedirectUrl(value, allowedOrigins) {
   try {
     const url = new URL(value);
     if (url.protocol !== "https:") throw new Error("not https");
+    if (!configuredHttpsOrigins(allowedOrigins).includes(url.origin)) throw new Error("origin not allowed");
     return url.toString();
   } catch {
-    throw httpError(502, "provider_url_invalid", "A verification provider returned an invalid URL.");
+    throw httpError(502, "provider_url_invalid", "A verification provider returned an untrusted URL.");
   }
+}
+
+function configuredHttpsOrigins(value) {
+  const origins = [];
+  for (const entry of String(value || "").split(",").map((item) => item.trim()).filter(Boolean)) {
+    try {
+      const url = new URL(entry);
+      if (url.protocol !== "https:" || url.origin !== entry.replace(/\/$/, "")) return [];
+      origins.push(url.origin);
+    } catch {
+      return [];
+    }
+  }
+  return [...new Set(origins)];
 }
 
 function isHttpsUrl(value) {

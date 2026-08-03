@@ -1,4 +1,6 @@
 export const API_PREFIX = "/api/v1";
+import { POLICY_RELEASE } from "./policy-release.js";
+
 export const MAX_BODY_BYTES = 16 * 1024;
 export const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 export const WAITLIST_LANES = new Set(["mint", "citrus", "botanical", "coffee"]);
@@ -11,7 +13,8 @@ export const REQUIRED_COMMERCE_CONTROLS = [
   "exact_sku_catalog",
   "tax_configuration",
   "age_verification",
-  "service_zone"
+  "service_zone",
+  "notification_delivery"
 ];
 export const SUBSCRIPTION_CONTROL = "subscription_approval";
 
@@ -28,7 +31,14 @@ export function hasConfiguredBusinessContact(env) {
 
 export function configuredPolicyEvidenceRef(env) {
   const digest = String(env.POLICY_DOCUMENT_DIGEST || "").trim().toLowerCase();
-  return /^[a-f0-9]{64}$/.test(digest) ? `policy-sha256:${digest}` : null;
+  return POLICY_RELEASE.status === "final" && digest === POLICY_RELEASE.sha256
+    ? POLICY_RELEASE.evidenceRef
+    : null;
+}
+
+export function policyReleaseVersionsMatch(privacyVersion, termsVersion) {
+  const versions = Object.fromEntries(POLICY_RELEASE.documents.map((document) => [document.kind, document.version]));
+  return POLICY_RELEASE.status === "final" && privacyVersion === versions.privacy && termsVersion === versions.terms;
 }
 
 export function jsonResponse(payload, status = 200, extraHeaders = {}) {

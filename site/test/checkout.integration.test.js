@@ -3,13 +3,42 @@ import test from "node:test";
 import worker from "../worker/index.js";
 import { encryptText, hmacText, sha256 } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
+import { POLICY_RELEASE } from "../worker/policy-release.js";
 
 const ORIGIN = "https://shop.example.com";
+
+POLICY_RELEASE.status = "final";
+POLICY_RELEASE.sha256 = "a".repeat(64);
+POLICY_RELEASE.evidenceRef = `policy-sha256:${POLICY_RELEASE.sha256}`;
+POLICY_RELEASE.documents.find((document) => document.kind === "privacy").version = "privacy-2026-08-02";
+POLICY_RELEASE.documents.find((document) => document.kind === "terms").version = "terms-2026-08-02";
 
 test("verified checkout reserves inventory and fulfills one order from a signed Stripe webhook", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
   seedCommerce(native, now);
+  native.prepare(`
+    INSERT INTO promotions (
+      id, code, kind, configuration_json, status, starts_at, ends_at,
+      compliance_evidence_ref, created_at, updated_at
+    ) VALUES (?, ?, 'fixed_bundle', ?, 'active', ?, ?, ?, ?, ?)
+  `).run(
+    "promotion_bogo_lower_priority",
+    "BOGO-LOWER-PRIORITY",
+    JSON.stringify({
+      label: "Lower-priority duplicate",
+      eligibleSku: "SKU-1",
+      buyQuantity: 1,
+      freeQuantity: 1,
+      stripeCouponRef: "BOGO_LOWER_PRIORITY",
+      priority: 10
+    }),
+    now - 1000,
+    now + 45 * 24 * 60 * 60 * 1000,
+    "promotion_evidence_ref",
+    now,
+    now + 1
+  );
   native.prepare("UPDATE inventory_lots SET quantity_received = 1, quantity_available = 1 WHERE id = 'lot_1'").run();
   native.prepare(`
     INSERT INTO inventory_lots VALUES ('lot_2', 'SKU-1', 'LOT-2', 'invoice_ref_2', 1, 1, ?, ?, ?, ?)
@@ -38,9 +67,11 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
     PAYMENT_WEBHOOK_SECRET: "whsec_checkout_integration",
     PAYMENT_EXPECT_LIVEMODE: "false",
+    ALLOW_TEST_CHECKOUT: "true",
     STRIPE_DELIVERY_TAX_CODE: "txcd_99999999",
     AGE_VERIFICATION_PROVIDER: "age-test",
     AGE_VERIFICATION_PROVIDER_ENDPOINT: "https://age.example.test/sessions",
+    AGE_VERIFICATION_REDIRECT_ORIGINS: "https://age.example.test",
     AGE_VERIFICATION_PROVIDER_SECRET: "age-provider-secret",
     AGE_VERIFICATION_WEBHOOK_SECRET: "age-webhook-secret-at-least-32-bytes",
     DELIVERY_VERIFICATION_PROVIDER: "address-test",
@@ -77,16 +108,26 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const storefront = await storefrontResponse.json();
   assert.equal(storefront.commerce.available, true);
   assert.equal(storefront.products.length, 1);
+  assert.equal(storefront.products[0].displayName, "77 Watermelon Ice Strong");
+  assert.equal(storefront.products[0].imagePath, "/product-reference/77-watermelon.webp");
   assert.equal(storefront.products[0].maxQuantity, 2);
   assert.deepEqual(storefront.products[0].offer, {
     id: "promotion_bogo_1",
     code: "BOGO-RARE-MINT",
-    label: "Buy one Rare Mint, get one",
+    label: "Buy one 77 Watermelon Ice Strong, get one",
     eligibleSku: "SKU-1",
     requiredQuantity: 2,
     priority: 100,
     kind: "bogo"
   });
+
+  native.prepare("UPDATE catalog_skus SET display_name = 'Rare Mint' WHERE sku = 'SKU-1'").run();
+  const mismatchedCatalogResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const mismatchedCatalog = await mismatchedCatalogResponse.json();
+  assert.equal(mismatchedCatalog.commerce.available, false);
+  assert.equal(mismatchedCatalog.commerce.message, "Verified catalog photography is not ready.");
+  assert.deepEqual(mismatchedCatalog.products, []);
+  native.prepare("UPDATE catalog_skus SET display_name = '77 Watermelon Ice Strong' WHERE sku = 'SKU-1'").run();
 
   const readinessResponse = await callApi(worker, env, "/api/v1/internal/readiness", {
     method: "GET",
@@ -144,12 +185,23 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US"
   });
 
-  const ageStartResponse = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: {} });
+  const checkoutIntent = {
+    mode: "one_time",
+    items: [{ sku: "SKU-1", quantity: 2 }],
+    recurringConsent: false,
+    subscriptionTermsVersion: null
+  };
+  const retryFlow = native.prepare("SELECT id, expires_at FROM checkout_flows LIMIT 1").get();
+  native.prepare(`
+    INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, failure_code, expires_at)
+    VALUES ('old-failed-age-grant', ?, 'age', 'age-test', 'age_old_failed', 'failed', 'provider_retry', ?)
+  `).run(retryFlow.id, retryFlow.expires_at);
+  const ageStartResponse = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
   assert.equal(ageStartResponse.status, 201);
   const ageStart = await ageStartResponse.json();
   assert.equal(ageStart.url, "https://age.example.test/verify/session_123");
   assert.ok(providerState.ageState);
-  const duplicateAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: {} });
+  const duplicateAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
   assert.equal(duplicateAgeStart.status, 409);
   assert.equal((await duplicateAgeStart.json()).error, "age_verification_pending");
 
@@ -175,6 +227,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(verifiedFlow.delivery.status, "verified");
   assert.deepEqual(verifiedFlow.delivery.normalizedAddress, delivery.normalizedAddress);
   assert.equal(verifiedFlow.age.status, "verified");
+  assert.deepEqual(verifiedFlow.checkoutIntent, checkoutIntent);
   assert.equal(typeof verifiedFlow.delivery.expiresAt, "number");
   assert.equal(typeof verifiedFlow.age.expiresAt, "number");
   assert.deepEqual(verifiedFlow.delivery.route, {
@@ -1103,7 +1156,7 @@ function seedCommerce(database, now) {
   `).run(now - 2 * 60 * 60 * 1000, through, now, now);
   const controls = [
     "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog",
-    "tax_configuration", "age_verification", "service_zone", "promotion_approval", "subscription_approval"
+    "tax_configuration", "age_verification", "service_zone", "notification_delivery", "promotion_approval", "subscription_approval"
   ];
   const insertControl = database.prepare(`
     INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
@@ -1119,8 +1172,8 @@ function seedCommerce(database, now) {
   );
   database.prepare(`
     INSERT INTO catalog_skus VALUES (
-      'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
-      'authority_ref', ?, ?, 'distributor_sku', 'txcd_123', ?, ?
+      'SKU-1', '77 Watermelon Ice Strong', '77', 'Poland', 'nicotine_pouch', 'Watermelon', 'Slim', 10.4, 20, 12, 1,
+      'authority_ref', ?, ?, '773020', 'txcd_123', ?, ?
     )
   `).run(now, through, now, now);
   database.prepare(`
@@ -1141,7 +1194,7 @@ function seedCommerce(database, now) {
     "promotion_bogo_1",
     "BOGO-RARE-MINT",
     JSON.stringify({
-      label: "Buy one Rare Mint, get one",
+      label: "Buy one 77 Watermelon Ice Strong, get one",
       eligibleSku: "SKU-1",
       buyQuantity: 1,
       freeQuantity: 1,

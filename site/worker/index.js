@@ -190,6 +190,7 @@ async function storefront(env) {
       s.strength_mg,
       s.pouches_per_can,
       s.max_quantity,
+      s.distributor_sku,
       p.unit_amount,
       p.currency,
       recurring.unit_amount AS subscription_unit_amount,
@@ -204,12 +205,18 @@ async function storefront(env) {
       AND (i.expires_at IS NULL OR i.expires_at > ?)
     WHERE s.active = 1 AND s.authority_review_expires_at > ?
       AND length(trim(s.marketing_authority_ref)) > 0 AND length(trim(s.distributor_sku)) > 0
-    GROUP BY s.sku, p.unit_amount, p.currency, recurring.unit_amount, recurring.currency
+    GROUP BY s.sku, s.distributor_sku, p.unit_amount, p.currency, recurring.unit_amount, recurring.currency
     HAVING available_quantity > 0
     ORDER BY s.display_name
   `).bind(env.PAYMENT_PROVIDER || "disabled", catalogValidThrough, catalogValidThrough).all();
-  const offers = commerce.available ? await listPublicOffers(env, now, commerce.operationalThrough) : [];
-  const offersBySku = new Map(offers.map((offer) => [offer.eligibleSku, offer]));
+  const displayProducts = (products.results || []).map((row) => ({
+    ...row,
+    package_image_path: packageImageForCatalogRow(row)
+  })).filter((row) => row.package_image_path);
+  const publicCommerceAvailable = commerce.available && displayProducts.length > 0;
+  const offers = publicCommerceAvailable ? await listPublicOffers(env, now, commerce.operationalThrough) : [];
+  const offersBySku = new Map();
+  for (const offer of offers) if (!offersBySku.has(offer.eligibleSku)) offersBySku.set(offer.eligibleSku, offer);
 
   const waitlistOpen = Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true" && await waitlistRuntimeReady(env);
 
@@ -223,10 +230,14 @@ async function storefront(env) {
       turnstileSiteKey: env.TURNSTILE_SITE_KEY || null
     },
     commerce: {
-      available: commerce.available,
-      message: commerce.available ? "Verified inventory is available." : "Checkout remains off until every launch control is active.",
-      privacyPolicyVersion: commerce.available ? commerce.privacyPolicyVersion : null,
-      termsVersion: commerce.available ? commerce.termsVersion : null
+      available: publicCommerceAvailable,
+      message: publicCommerceAvailable
+        ? "Verified inventory is available."
+        : commerce.available
+          ? "Verified catalog photography is not ready."
+          : "Checkout remains off until every launch control is active.",
+      privacyPolicyVersion: publicCommerceAvailable ? commerce.privacyPolicyVersion : null,
+      termsVersion: publicCommerceAvailable ? commerce.termsVersion : null
     },
     subscriptions: {
       available: subscriptions.available,
@@ -234,7 +245,7 @@ async function storefront(env) {
       termsVersion: subscriptions.available ? subscriptions.termsVersion : null,
       cadenceDays: subscriptions.available ? subscriptions.cadenceDays : null
     },
-    products: (products.results || []).map((row) => ({
+    products: displayProducts.map((row) => ({
       sku: row.sku,
       displayName: row.display_name,
       brand: row.brand,
@@ -253,10 +264,32 @@ async function storefront(env) {
         termsVersion: subscriptions.termsVersion
       } : null,
       offer: offersBySku.get(row.sku) || null,
+      imagePath: row.package_image_path,
       color: "#c8d58a"
     })),
-    offers: offers.filter((offer) => (products.results || []).some((product) => product.sku === offer.eligibleSku))
+    offers: offers.filter((offer) => displayProducts.some((product) => product.sku === offer.eligibleSku))
   });
+}
+
+function packageImageForCatalogRow(row) {
+  const reference = ({
+    "773020": ["77 Watermelon Ice Strong", "/product-reference/77-watermelon.webp"],
+    HLW1030: ["HELWIT Mint", "/product-reference/helwit-mint.webp"],
+    DC1011: ["DUNC Ice Slim", "/product-reference/dunc-ice.webp"],
+    "3082": ["XQS Tropical Strong", "/product-reference/xqs-tropical.webp"],
+    "2305190": ["GOAT Double Apple #16", "/product-reference/goat-double-apple.webp"],
+    "9097": ["ON! Licorice 3", "/product-reference/on-licorice.webp"],
+    "961060": ["Glitch Frozen Cherry Cola", "/product-reference/glitch-cherry-cola.webp"],
+    "697140": ["DOSH Cola 16mg", "/product-reference/dosh-cola.webp"],
+    "697139": ["DOSH Citrus 16mg", "/product-reference/dosh-citrus.webp"],
+    SMD17251: ["LOOP Fresh Peppermint Hyper Strong", "/product-reference/loop-peppermint.webp"],
+    ICE1122: ["ICE Freeze XL Extreme", "/product-reference/ice-freeze-xl.webp"],
+    "971280": ["RUSH Grape Ice Extreme", "/product-reference/rush-grape-ice.webp"],
+    "331194": ["CUBA White Grape", "/product-reference/cuba-white-grape.webp"],
+    HLWSE20: ["HELWIT Banana Extra Strong", "/product-reference/helwit-banana.webp"],
+    "2305090": ["GOAT Cool Mint #12", "/product-reference/goat-cool-mint.webp"]
+  })[String(row?.distributor_sku || "").trim()];
+  return reference && String(row?.display_name || "").trim() === reference[0] ? reference[1] : null;
 }
 
 async function waitlistStatus(env) {

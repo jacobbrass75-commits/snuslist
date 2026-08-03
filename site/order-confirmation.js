@@ -3,8 +3,9 @@ const SESSION_STORAGE_KEY = "snooze-order-session-id";
 const SUPPORT_STORAGE_KEY = "snooze-support-email";
 const pageUrl = new URL(window.location.href);
 const querySessionId = pageUrl.searchParams.get("session_id");
-const sessionId = resolveSessionId(querySessionId);
-if (pageUrl.searchParams.has("session_id")) {
+const sessionResolution = resolveSessionId(querySessionId);
+const sessionId = sessionResolution.value;
+if (pageUrl.searchParams.has("session_id") && (!isValidSessionId(querySessionId) || sessionResolution.persisted)) {
   pageUrl.searchParams.delete("session_id");
   window.history.replaceState({}, "", `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
 }
@@ -41,7 +42,7 @@ async function checkUntilSettled() {
   message.textContent = "Checking the server-confirmed payment and order record. Do not submit another payment.";
   let lastError;
   try {
-    for (let attempt = 0; attempt < 12; attempt += 1) {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
       try {
         const status = await fetchOrderStatus();
         lastError = undefined;
@@ -49,7 +50,7 @@ async function checkUntilSettled() {
         if (status.paymentStatus !== "processing") return;
       } catch (error) {
         lastError = error;
-        if (!isRetryableStatusError(error)) break;
+        if (!isRetryableStatusError(error) || error.status === 0) break;
       }
       await delay(Math.min(5000, 900 + attempt * 450));
     }
@@ -66,11 +67,11 @@ async function checkUntilSettled() {
 }
 
 async function fetchOrderStatus() {
-  const response = await fetch(`${config.apiBase}/orders/status?session_id=${encodeURIComponent(sessionId)}`, {
+  const response = await fetchWithTimeout(`${config.apiBase}/orders/status?session_id=${encodeURIComponent(sessionId)}`, {
     credentials: "same-origin",
     cache: "no-store",
     headers: { Accept: "application/json" }
-  });
+  }, 8_000);
   let payload = {};
   try { payload = await response.json(); } catch { /* Use the generic status error. */ }
   if (!response.ok) {
@@ -173,15 +174,33 @@ function renderError(heading, body, allowRetry = false) {
 
 async function hydrateSupportContact() {
   try {
-    const response = await fetch(`${config.apiBase}/storefront`, {
+    const response = await fetchWithTimeout(`${config.apiBase}/storefront`, {
       credentials: "same-origin",
       cache: "no-store",
       headers: { Accept: "application/json" }
-    });
+    }, 8_000);
     if (!response.ok) return;
     const payload = await response.json();
     showSupportContact(payload.support?.email);
   } catch { /* The checkout session can still restore the previously cached support contact. */ }
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      const timeoutError = new Error("status_timeout");
+      timeoutError.status = 0;
+      timeoutError.userMessage = "The status check timed out. Do not pay again; use Check again in a moment.";
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeout);
+  }
 }
 
 function restoreSupportContact() {
@@ -200,19 +219,23 @@ function showSupportContact(value) {
 function resolveSessionId(queryValue) {
   if (queryValue !== null) {
     const value = String(queryValue);
-    if (isValidSessionId(value)) storeSessionId(value);
-    return value;
+    return { value, persisted: isValidSessionId(value) && storeSessionId(value) };
   }
   try {
     const stored = sessionStorage.getItem(SESSION_STORAGE_KEY) || "";
-    return isValidSessionId(stored) ? stored : "";
+    return { value: isValidSessionId(stored) ? stored : "", persisted: true };
   } catch {
-    return "";
+    return { value: "", persisted: false };
   }
 }
 
 function storeSessionId(value) {
-  try { sessionStorage.setItem(SESSION_STORAGE_KEY, value); } catch { /* The current redirect can still be checked. */ }
+  try {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, value);
+    return sessionStorage.getItem(SESSION_STORAGE_KEY) === value;
+  } catch {
+    return false;
+  }
 }
 
 function isValidSessionId(value) {

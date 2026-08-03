@@ -12,6 +12,9 @@ const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 
 export async function createWaitlistCampaign(request, env) {
   await requireOperator(request, env);
+  if (env.WAITLIST_ENABLED !== "true") {
+    throw httpError(503, "campaign_switch_disabled", "Drop campaigns are disabled by the Snooze List emergency switch.");
+  }
   const input = await readJson(request);
   const campaignId = String(input?.campaignId || "").trim().toLowerCase();
   if (!/^[a-z0-9][a-z0-9._:-]{7,79}$/.test(campaignId)) {
@@ -202,12 +205,16 @@ export async function getOperationsReadiness(request, env) {
     env.DB.prepare(`
       SELECT COUNT(DISTINCT sku.sku) AS sku_count, COALESCE(SUM(lot.quantity_available), 0) AS units
       FROM catalog_skus sku
-      JOIN catalog_prices price ON price.sku = sku.sku AND price.provider = 'stripe' AND price.mode = 'one_time'
+      JOIN catalog_prices price ON price.sku = sku.sku AND price.provider = ? AND price.mode = 'one_time'
         AND price.active = 1 AND price.currency = 'usd' AND price.unit_amount > 0
       JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
       WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
         AND (lot.expires_at IS NULL OR lot.expires_at > ?)
-    `).bind(now + OPERATING_HORIZON_MS, now + OPERATING_HORIZON_MS).first(),
+        AND length(trim(sku.marketing_authority_ref)) > 0
+        AND length(trim(sku.distributor_sku)) > 0
+        AND length(trim(lot.supplier_invoice_ref)) > 0
+        AND length(trim(lot.lot_code)) > 0
+    `).bind(env.PAYMENT_PROVIDER, now + OPERATING_HORIZON_MS, now + OPERATING_HORIZON_MS).first(),
     env.DB.prepare(`
       SELECT
         (SELECT COUNT(*) FROM waitlist_outbox WHERE status IN ('pending', 'sending')) AS waitlist_pending,

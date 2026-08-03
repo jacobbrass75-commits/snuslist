@@ -5,8 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
-    "build": "vite build && node scripts/prepare-dist.mjs",
-    "check": "node --check app.js && node --check ops.js && node --check subscription.js && node --check order-confirmation.js && node --check scroll-world.js && node --check worker/index.js && node --check worker/commerce.js && node --check worker/operations.js && node --check worker/notifications.js && node --check worker/offers.js && node --check worker/subscriptions.js && node --check worker/lib.js && node --check worker/payments/index.js && node --check worker/payments/stripe.js",
+    "build": "node scripts/policy-digest.mjs --write-worker && vite build && node scripts/prepare-dist.mjs && node scripts/policy-digest.mjs --write-dist",
+    "check": "node scripts/policy-digest.mjs --check-worker && node --check app.js && node --check ops.js && node --check subscription.js && node --check order-confirmation.js && node --check scroll-world.js && node --check worker/index.js && node --check worker/commerce.js && node --check worker/operations.js && node --check worker/notifications.js && node --check worker/offers.js && node --check worker/subscriptions.js && node --check worker/lib.js && node --check worker/policy-release.js && node --check worker/payments/index.js && node --check worker/payments/stripe.js",
+    "policy:digest": "node scripts/policy-digest.mjs",
+    "policy:sync": "node scripts/policy-digest.mjs --write-worker",
     "test": "node --test",
     "verify": "npm run check && npm test && npm run build",
     "preview": "vite preview --host 0.0.0.0"

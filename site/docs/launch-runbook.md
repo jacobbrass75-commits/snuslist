@@ -25,12 +25,15 @@ Rollback immediately if there is a paid exception, provider/D1 mismatch, termina
 
 - Record the operating entity, trade name, physical retail location, support contact, and responsible operator.
 - Obtain Colorado tobacco/nicotine retail licensing, the delivery permit, and every required city or county license.
+- Retain written commercial-use permission for every product photo, or replace the research-board images with manufacturer/distributor-authorized media before public launch.
 - Have Colorado tobacco counsel review the exact delivery model, employee requirements, age checks, records, promotions, returns, and subscription proposal.
 - Confirm tax registration and exact product/delivery tax configuration with a tax adviser.
 
 Evidence maps to the server controls `state_retail_license`, `delivery_permit`, and `tax_configuration`.
 
 Final counsel-approved Terms, Privacy Notice, delivery/refusal/refund rules, support contact, vendor disclosures, retention schedule, and the required nicotine warning map to `final_policies`. Store a dated evidence reference and expiry that identifies the exact deployed policy versions and a SHA-256 digest of the reviewed HTML; a non-preview version string alone is never sufficient to open the waitlist, a drop campaign, or checkout.
+
+After counsel approves both pages, mark their release metadata `final`, assign non-preview versions, run `npm run policy:digest`, and store the printed `policy-sha256:...` value as the `final_policies.evidence_ref`. Set `POLICY_DOCUMENT_DIGEST` to the 64-character digest only. After deployment, fetch `/policy-release.json` and verify its status, document versions, digest, and evidence reference match the approved record before changing either runtime switch.
 
 The private build intentionally ships `noindex,nofollow` and a disallow-all `robots.txt`. At an authorized public launch, update the canonical/social origin to the final customer domain, replace both indexing blocks, add the public sitemap, and verify the resulting source through an external crawler before announcing the URL.
 
@@ -76,6 +79,7 @@ Evidence maps to `age_verification` and `service_zone`.
 
 - Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs.
 - Verify double opt-in, generic duplicate/full responses, a working unsubscribe action in every marketing message, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
+- Send the real confirmation, order, operator, and subscription templates through the production adapter to controlled customer and operator inboxes. Record the dated result as the `notification_delivery` compliance control; an empty queue is not delivery evidence.
 - During PII-key rotation, retain each prior `PII_ENCRYPTION_KEY_V<n>` and `PII_LOOKUP_HMAC_KEY_V<n>` until its versioned waitlist, checkout, order, and outbox rows have been re-encrypted or deleted under the retention schedule. Re-consent any pre-AAD waitlist row before making it campaign-eligible.
 - Define and test a Stripe Customer retention/deletion procedure. Local D1 redaction does not erase provider-held names, email addresses, phone numbers, or delivery addresses, and interrupted Session creation can leave a Customer without a local order.
 - Replace the draft Privacy Notice with the operator identity, contact channel, vendors, purposes, retention periods, rights, and jurisdiction-specific disclosures.

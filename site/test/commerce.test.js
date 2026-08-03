@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { getCommerceState, getSubscriptionState } from "../worker/commerce.js";
 import { REQUIRED_COMMERCE_CONTROLS } from "../worker/lib.js";
+import { POLICY_RELEASE } from "../worker/policy-release.js";
+
+setFinalPolicyFixture();
+
+function setFinalPolicyFixture() {
+  POLICY_RELEASE.status = "final";
+  POLICY_RELEASE.sha256 = "a".repeat(64);
+  POLICY_RELEASE.evidenceRef = `policy-sha256:${POLICY_RELEASE.sha256}`;
+  POLICY_RELEASE.documents.find((document) => document.kind === "privacy").version = "privacy-2026-08-02";
+  POLICY_RELEASE.documents.find((document) => document.kind === "terms").version = "terms-2026-08-02";
+}
 
 function configuredEnv(overrides = {}) {
   const now = 1_800_000_000_000;
@@ -27,9 +38,11 @@ function configuredEnv(overrides = {}) {
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
     PAYMENT_WEBHOOK_SECRET: "whsec_not_real_but_well_formed",
     PAYMENT_EXPECT_LIVEMODE: "false",
+    ALLOW_TEST_CHECKOUT: "true",
     STRIPE_DELIVERY_TAX_CODE: "txcd_99999999",
     AGE_VERIFICATION_PROVIDER: "age",
     AGE_VERIFICATION_PROVIDER_ENDPOINT: "https://age.example.com/start",
+    AGE_VERIFICATION_REDIRECT_ORIGINS: "https://age.example.com",
     AGE_VERIFICATION_PROVIDER_SECRET: "secret",
     AGE_VERIFICATION_WEBHOOK_SECRET: "age-webhook-secret-at-least-32-bytes",
     DELIVERY_VERIFICATION_PROVIDER: "address",
@@ -103,6 +116,9 @@ test("commerce requires final policies, every control, an active route, and sale
 
   const previewEnv = configuredEnv({ settings: { privacy_policy_version: "preview-2026-08-02", terms_version: "terms-2026-08-02" } });
   assert.equal((await getCommerceState(previewEnv, previewEnv.now)).reason, "policy_versions");
+
+  const testModeBlocked = configuredEnv({ ALLOW_TEST_CHECKOUT: "false" });
+  assert.equal((await getCommerceState(testModeBlocked, testModeBlocked.now)).reason, "test_checkout_switch");
 
   const missingControlEnv = configuredEnv({ controls: REQUIRED_COMMERCE_CONTROLS.slice(1).map((control) => ({ control, evidence_ref: `evidence_${control}` })) });
   assert.equal((await getCommerceState(missingControlEnv, missingControlEnv.now)).reason, "controls");

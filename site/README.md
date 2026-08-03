@@ -4,6 +4,8 @@ Snooze Supply is a private Colorado availability-list and local-delivery storefr
 
 The purchase path is implemented but intentionally fail-closed. This repository does not represent a license or payment-processor approval to sell nicotine products.
 
+The locally cached SnusMe product photography is research-only reference media. Attribution is not a license; obtain written permission or replace every reference image with manufacturer/distributor-authorized media before a public commercial launch.
+
 ## Local development
 
 ```powershell
@@ -43,6 +45,7 @@ The Worker expects a D1 binding named `DB`. Waitlist activation also requires:
 - `WORKERS_PAID_PLAN_CONFIRMED=true` (required because the maintenance/recovery path can exceed D1's 50-query Free limit)
 - `WAITLIST_ENABLED=true` (runtime switch; the database switch must also be open)
 - `BUSINESS_NAME`, `BUSINESS_POSTAL_ADDRESS`, and `SUPPORT_EMAIL` (required in every confirmation/campaign payload and before either the list or checkout can open)
+- `POLICY_DOCUMENT_DIGEST` (the 64-character digest printed by `npm run policy:digest` for the exact jointly reviewed Privacy Notice and Terms bundle)
 - `PII_ENCRYPTION_KEY` (base64-encoded 32-byte key)
 - `PII_KEY_VERSION`
 - `PII_LOOKUP_HMAC_KEY` (base64-encoded, at least 32 bytes)
@@ -56,10 +59,13 @@ The Worker expects a D1 binding named `DB`. Waitlist activation also requires:
 - `OPS_API_TOKEN` (separate high-entropy credential for the route desk)
 - `OPERATIONS_EMAIL` (monitored address for new-order and paid-exception alerts)
 - `DELIVERY_EMPLOYEE_REFS` (comma-separated active internal driver references; scheduling rejects every other value)
+- `AGE_VERIFICATION_REDIRECT_ORIGINS` (comma-separated exact HTTPS origins allowed for browser redirects returned by the identity provider)
 
 The email endpoint receives server-to-server JSON for waitlist confirmation, authenticated private-drop campaigns, paid-order confirmation, delivery updates, new-order alerts, and paid-exception alerts. Requests have bounded deadlines and an outbox-based `Idempotency-Key`. A campaign is limited to 100 active confirmed members, stores a unique campaign/member claim, carries each member's unsubscribe link, and cannot be resent by reusing its campaign reference. The Worker keeps encrypted D1 outboxes, prioritizes payment exceptions, and retries failures; the provider must still escape all supplied template data, queue accepted mail durably, and honor that key.
 
-Commerce remains unavailable unless `LIVE_CHECKOUT_ENABLED=true`, all payment, webhook, address, identity, encryption, location, and maintenance settings are present, policies are final, the source retail location and permits remain active through checkout, and every required control is approved and unexpired. Client configuration cannot override those controls.
+Commerce remains unavailable unless `LIVE_CHECKOUT_ENABLED=true`, all payment, webhook, address, identity, encryption, location, and maintenance settings are present, policies are final, the source retail location and permits remain active through checkout, and every required control is approved and unexpired. Test-mode checkout also requires the separate `ALLOW_TEST_CHECKOUT=true` sandbox switch; production must use approved live mode. Client configuration cannot override those controls.
+
+`npm run policy:digest` validates the coordinated Privacy/Terms release metadata and prints the exact `policy-sha256:...` evidence reference. The production build also publishes that manifest at `/policy-release.json`. Before opening the list or checkout, verify the deployed manifest matches `POLICY_DOCUMENT_DIGEST` and the `final_policies` evidence record; the application rejects any mismatch.
 
 Promotions and monthly plans have independent kill switches and approval records. BOGO requires `PROMOTIONS_ENABLED=true`, an unexpired `promotion_approval` control, and an active `fixed_bundle` row whose `configuration_json` has the exact form `{"label":"Buy one, get one","eligibleSku":"SKU","stripeCouponRef":"coupon_ref","buyQuantity":1,"freeQuantity":1,"priority":100}`. The coupon is never accepted from the browser, and the server snapshots its configuration and expected discount on the checkout attempt. Before creating a customer or Checkout Session, the payment adapter retrieves the coupon and eligible Price from Stripe and verifies the exact one-time amount, currency, active Price, and single-product scope.
 

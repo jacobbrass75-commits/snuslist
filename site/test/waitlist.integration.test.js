@@ -4,10 +4,17 @@ import worker from "../worker/index.js";
 import { decryptText, encryptText } from "../worker/lib.js";
 import { processWaitlistOutbox } from "../worker/notifications.js";
 import { createMigratedD1 } from "./helpers/d1.js";
+import { POLICY_RELEASE } from "../worker/policy-release.js";
 
 const ORIGIN = "https://shop.example.com";
 const CURRENT_KEY = Buffer.alloc(32, 31).toString("base64");
 const PREVIOUS_KEY = Buffer.alloc(32, 19).toString("base64");
+
+POLICY_RELEASE.status = "final";
+POLICY_RELEASE.sha256 = "a".repeat(64);
+POLICY_RELEASE.evidenceRef = `policy-sha256:${POLICY_RELEASE.sha256}`;
+POLICY_RELEASE.documents.find((document) => document.kind === "privacy").version = "privacy-2026-08-02";
+POLICY_RELEASE.documents.find((document) => document.kind === "terms").version = "terms-2026-08-02";
 
 test("waitlist signup encrypts and sends the confirmation with the current PII key", async (context) => {
   const { db, native } = createMigratedD1();
@@ -145,6 +152,33 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
     lane: "mint",
     capped: false
   });
+  env.WAITLIST_ENABLED = "false";
+  const pausedMaintenance = await worker.fetch(new Request(`${ORIGIN}/api/v1/internal/maintenance`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }
+  }), env, testContext(pendingTasks));
+  assert.equal(pausedMaintenance.status, 200, await pausedMaintenance.clone().text());
+  assert.equal(emails.length, 1);
+  assert.equal(native.prepare("SELECT status FROM waitlist_outbox WHERE kind = 'drop_invite'").get().status, "pending");
+  env.WAITLIST_ENABLED = "true";
+  env.POLICY_DOCUMENT_DIGEST = "b".repeat(64);
+  const mismatchedPolicyMaintenance = await worker.fetch(new Request(`${ORIGIN}/api/v1/internal/maintenance`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }
+  }), env, testContext(pendingTasks));
+  assert.equal(mismatchedPolicyMaintenance.status, 200, await mismatchedPolicyMaintenance.clone().text());
+  assert.equal(emails.length, 1);
+  assert.equal(native.prepare("SELECT status FROM waitlist_outbox WHERE kind = 'drop_invite'").get().status, "pending");
+  env.POLICY_DOCUMENT_DIGEST = "a".repeat(64);
+  native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'notification_delivery'").run();
+  const pausedNotificationMaintenance = await worker.fetch(new Request(`${ORIGIN}/api/v1/internal/maintenance`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }
+  }), env, testContext(pendingTasks));
+  assert.equal(pausedNotificationMaintenance.status, 200, await pausedNotificationMaintenance.clone().text());
+  assert.equal(emails.length, 1);
+  assert.equal(native.prepare("SELECT status FROM waitlist_outbox WHERE kind = 'drop_invite'").get().status, "pending");
+  native.prepare("UPDATE compliance_controls SET approved = 1 WHERE control = 'notification_delivery'").run();
   const maintenance = await worker.fetch(new Request(`${ORIGIN}/api/v1/internal/maintenance`, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }
@@ -335,6 +369,10 @@ function enableWaitlist(database, now) {
     INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
     VALUES ('final_policies', 1, 'CO', ?, ?, ?, ?, ?)
   `).run(`policy-sha256:${"a".repeat(64)}`, now - 60_000, now + 24 * 60 * 60 * 1000, now, now);
+  database.prepare(`
+    INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
+    VALUES ('notification_delivery', 1, 'CO', 'email-provider-approval', ?, ?, ?, ?)
+  `).run(now - 60_000, now + 24 * 60 * 60 * 1000, now, now);
 }
 
 function emailProvider(emails) {

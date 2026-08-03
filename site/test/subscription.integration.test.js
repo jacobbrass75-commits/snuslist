@@ -3,9 +3,16 @@ import test from "node:test";
 import worker from "../worker/index.js";
 import { hmacText } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
+import { POLICY_RELEASE } from "../worker/policy-release.js";
 
 const ORIGIN = "https://shop.example.com";
 const SUBSCRIPTION_TERMS_VERSION = "subscription-2026-08-03";
+
+POLICY_RELEASE.status = "final";
+POLICY_RELEASE.sha256 = "a".repeat(64);
+POLICY_RELEASE.evidenceRef = `policy-sha256:${POLICY_RELEASE.sha256}`;
+POLICY_RELEASE.documents.find((document) => document.kind === "privacy").version = "privacy-2026-08-02";
+POLICY_RELEASE.documents.find((document) => document.kind === "terms").version = "terms-2026-08-02";
 
 test("monthly checkout creates a manageable subscription and fulfills one idempotent renewal", async (context) => {
   const { db, native } = createMigratedD1();
@@ -20,10 +27,12 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
     PAYMENT_WEBHOOK_SECRET: "whsec_subscription_integration",
     PAYMENT_EXPECT_LIVEMODE: "false",
+    ALLOW_TEST_CHECKOUT: "true",
     STRIPE_DELIVERY_TAX_CODE: "txcd_99999999",
     STRIPE_BILLING_PORTAL_CONFIGURATION_ID: "bpc_monthly123",
     AGE_VERIFICATION_PROVIDER: "age-test",
     AGE_VERIFICATION_PROVIDER_ENDPOINT: "https://age.example.test/sessions",
+    AGE_VERIFICATION_REDIRECT_ORIGINS: "https://age.example.test",
     AGE_VERIFICATION_PROVIDER_SECRET: "age-provider-secret",
     AGE_VERIFICATION_WEBHOOK_SECRET: "age-webhook-secret-at-least-32-bytes",
     DELIVERY_VERIFICATION_PROVIDER: "address-test",
@@ -94,7 +103,12 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   const ageResponse = await callApi(worker, env, "/api/v1/checkout/age-grants", {
     method: "POST",
     cookie,
-    body: {}
+    body: {
+      mode: "subscription",
+      items: [{ sku: "SKU-1", quantity: 1 }],
+      recurringConsent: true,
+      subscriptionTermsVersion: SUBSCRIPTION_TERMS_VERSION
+    }
   });
   assert.equal(ageResponse.status, 201, await ageResponse.clone().text());
   const ageEvent = JSON.stringify({
@@ -206,7 +220,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(status.items.length, 1);
   assert.deepEqual(status.items[0], {
     sku: "SKU-1",
-    product_name: "Rare Mint",
+    product_name: "77 Watermelon Ice Strong",
     quantity: 1,
     unit_amount: 900
   });
@@ -488,7 +502,7 @@ function seedSubscriptionCommerce(database, now) {
   `).run(now - 1000, through, now, now);
   const controls = [
     "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog",
-    "tax_configuration", "age_verification", "service_zone", "subscription_approval"
+    "tax_configuration", "age_verification", "service_zone", "notification_delivery", "subscription_approval"
   ];
   const insertControl = database.prepare(`
     INSERT INTO compliance_controls (
@@ -509,8 +523,8 @@ function seedSubscriptionCommerce(database, now) {
       strength_mg, pouches_per_can, max_quantity, active, marketing_authority_ref,
       authority_checked_at, authority_review_expires_at, distributor_sku, tax_class, created_at, updated_at
     ) VALUES (
-      'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim',
-      6, 20, 12, 1, 'authority_ref', ?, ?, 'distributor_sku', 'txcd_123', ?, ?
+      'SKU-1', '77 Watermelon Ice Strong', '77', 'Poland', 'nicotine_pouch', 'Watermelon', 'Slim',
+      10.4, 20, 12, 1, 'authority_ref', ?, ?, '773020', 'txcd_123', ?, ?
     )
   `).run(now, through, now, now);
   database.prepare(`

@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { buildPolicyManifest } from "../scripts/policy-digest.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const index = readFileSync(resolve(root, "index.html"), "utf8");
@@ -10,19 +11,21 @@ const index = readFileSync(resolve(root, "index.html"), "utf8");
 test("storefront metadata has durable absolute sharing references and app identity", () => {
   assert.match(index, /<link rel="canonical" href="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/" \/>/);
   assert.match(index, /<meta property="og:url" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/" \/>/);
-  assert.match(index, /<meta property="og:image" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/og\.png" \/>/);
-  assert.match(index, /<meta property="og:image:width" content="1734" \/>/);
-  assert.match(index, /<meta property="og:image:height" content="907" \/>/);
+  assert.match(index, /<meta property="og:image" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/og\.jpg" \/>/);
+  assert.match(index, /<meta property="og:image:width" content="1200" \/>/);
+  assert.match(index, /<meta property="og:image:height" content="628" \/>/);
   assert.match(index, /<meta name="twitter:image:alt"/);
-  assert.match(index, /<link rel="icon" type="image\/png" href="\.\/ss-app-icon-v1\.png" \/>/);
+  assert.match(index, /<link rel="icon" type="image\/png" sizes="32x32" href="\.\/favicon-32\.png" \/>/);
   assert.match(index, /<link rel="manifest" href="\.\/site\.webmanifest" \/>/);
 
   const manifest = JSON.parse(readFileSync(resolve(root, "public", "site.webmanifest"), "utf8"));
   assert.equal(manifest.name, "Snooze Supply");
   assert.equal(manifest.theme_color, "#0b1714");
-  assert.equal(manifest.icons[0].src, "/ss-app-icon-v1.png");
-  assert.equal(manifest.icons[0].sizes, "1254x1254");
-  assert.ok(existsSync(resolve(root, "public", "ss-app-icon-v1.png")));
+  assert.equal(manifest.icons[0].src, "/icon-192.png");
+  assert.equal(manifest.icons[1].src, "/icon-512.png");
+  for (const asset of ["favicon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "og.jpg"]) {
+    assert.ok(existsSync(resolve(root, "public", asset)), `missing optimized identity asset ${asset}`);
+  }
   assert.equal(readFileSync(resolve(root, "public", "robots.txt"), "utf8"), "User-agent: *\nDisallow: /\n");
 });
 
@@ -74,4 +77,32 @@ test("required nicotine warning and policy approval gate are present", () => {
   assert.match(index, /WARNING: This product contains nicotine\. Nicotine is an addictive chemical\./);
   assert.match(controls, /"final_policies"/);
   assert.doesNotMatch(index, /\bmild\b/i);
+});
+
+test("every displayed pouch uses an exact cited product package image", () => {
+  const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
+  const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  const references = [...index.matchAll(/src="\.\/product-reference\/([a-z0-9-]+\.webp)"/g)].map((match) => match[1]);
+  assert.equal(new Set(references).size, 15);
+  for (const name of new Set(references)) assert.ok(existsSync(resolve(root, "public", "product-reference", name)), `missing product photo ${name}`);
+  for (const [, name] of story.matchAll(/"\.\/product-reference\/([a-z0-9-]+\.webp)"/g)) {
+    assert.ok(existsSync(resolve(root, "public", "product-reference", name)), `story references missing product photo ${name}`);
+  }
+  assert.equal(new Set([...index.matchAll(/href="https:\/\/snusme\.io\/(?:ca\/)?[^"#]+\.html"/g)].map((match) => match[0])).size, 15);
+  assert.doesNotMatch(`${index}\n${story}`, /BIRCH MINT|JUNIPER|DARK ROAST|NORTH STAR|HOUSE PICK/);
+  assert.match(worker, /packageImageForCatalogRow/);
+  assert.match(worker, /display_name[^}]+reference\[0\]/s);
+  assert.match(index, /Exact product photography from the cited SnusMe listings/);
+});
+
+test("policy release metadata fingerprints the exact coordinated draft bundle", () => {
+  const release = buildPolicyManifest(root);
+  assert.equal(release.schemaVersion, 1);
+  assert.equal(release.status, "draft");
+  assert.match(release.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(release.evidenceRef, `policy-sha256:${release.sha256}`);
+  assert.deepEqual(release.documents.map(({ kind, status, version }) => ({ kind, status, version })), [
+    { kind: "privacy", status: "draft", version: "preview-2026-08-02" },
+    { kind: "terms", status: "draft", version: "preview-2026-08-02" }
+  ]);
 });

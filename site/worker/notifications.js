@@ -1,7 +1,9 @@
-import { decryptText, hasConfiguredBusinessContact, piiKeyForVersion } from "./lib.js";
+import { configuredPolicyEvidenceRef, decryptText, hasConfiguredBusinessContact, piiKeyForVersion, policyReleaseVersionsMatch } from "./lib.js";
 
 export async function processWaitlistOutbox(env, outboxId) {
   const now = Date.now();
+  const queued = await env.DB.prepare("SELECT kind FROM waitlist_outbox WHERE id = ? AND status = 'pending'").bind(outboxId).first();
+  if (queued?.kind === "drop_invite" && !await campaignDeliveryAllowed(env, now)) return;
   const row = await env.DB.prepare(`
     UPDATE waitlist_outbox
     SET status = 'sending', attempts = attempts + 1
@@ -67,6 +69,11 @@ export async function processWaitlistOutbox(env, outboxId) {
       };
     }
     const template = row.kind === "drop_invite" ? "snooze-drop-invite" : "snooze-waitlist-confirmation";
+    if (row.kind === "drop_invite" && !await campaignDeliveryAllowed(env, Date.now())) {
+      await env.DB.prepare("UPDATE waitlist_outbox SET status = 'pending', next_attempt_at = ? WHERE id = ? AND status = 'sending'")
+        .bind(Date.now() + 60_000, row.id).run();
+      return;
+    }
     const compliance = emailComplianceContext(env, true);
     const response = await fetch(env.EMAIL_PROVIDER_ENDPOINT, {
       method: "POST",
@@ -94,6 +101,27 @@ export async function processWaitlistOutbox(env, outboxId) {
     `).bind(terminal ? "failed" : "pending", Date.now() + delay, boundedCode(error?.code || error?.message), row.id).run();
     console.error("waitlist_email_failed", boundedCode(error?.code || error?.message));
   }
+}
+
+async function campaignDeliveryAllowed(env, now) {
+  if (env.WAITLIST_ENABLED !== "true") return false;
+  const evidenceRef = configuredPolicyEvidenceRef(env);
+  if (!evidenceRef) return false;
+  const approval = await env.DB.prepare(`
+    SELECT control.evidence_ref, settings.privacy_policy_version, settings.terms_version
+    FROM compliance_controls control, site_settings settings
+    WHERE control.control = 'final_policies' AND control.approved = 1
+      AND control.evidence_ref = ? AND control.approved_at <= ?
+      AND (control.expires_at IS NULL OR control.expires_at > ?)
+      AND settings.id = 1
+      AND EXISTS (
+        SELECT 1 FROM compliance_controls delivery
+        WHERE delivery.control = 'notification_delivery' AND delivery.approved = 1
+          AND length(trim(delivery.evidence_ref)) > 0 AND delivery.approved_at <= ?
+          AND (delivery.expires_at IS NULL OR delivery.expires_at > ?)
+      )
+  `).bind(evidenceRef, now, now, now, now).first();
+  return Boolean(approval) && policyReleaseVersionsMatch(approval.privacy_policy_version, approval.terms_version);
 }
 
 export async function processCommerceOutbox(env, outboxId) {

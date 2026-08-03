@@ -8,10 +8,14 @@ const errorPanel = document.getElementById("subscription-error");
 const errorCopy = document.getElementById("subscription-error-copy");
 const portalButton = document.getElementById("subscription-portal");
 const actionStatus = document.getElementById("subscription-action-status");
+const support = document.getElementById("subscription-support");
+const supportLink = document.getElementById("subscription-support-link");
 
 document.getElementById("subscription-retry").addEventListener("click", loadSubscription);
 document.getElementById("subscription-refresh").addEventListener("click", loadSubscription);
 portalButton.addEventListener("click", openPortal);
+restoreSupportContact();
+hydrateSupportContact();
 
 if (token) loadSubscription();
 else showError("Use the secure management link from your latest Snooze Supply email.", false);
@@ -25,6 +29,7 @@ async function loadSubscription() {
       body: JSON.stringify({ token })
     });
     renderSubscription(subscription);
+    showSupportContact(subscription.supportEmail);
     errorPanel.hidden = true;
     content.hidden = false;
   } catch (error) {
@@ -118,11 +123,16 @@ function readAndRemoveManageToken() {
   const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const query = new URLSearchParams(window.location.search);
   const supplied = fragment.get("token") || query.get("token") || "";
-  window.history.replaceState({}, document.title, window.location.pathname);
   if (/^[A-Za-z0-9_-]{40,100}$/.test(supplied)) {
-    try { sessionStorage.setItem(storageKey, supplied); } catch { /* The current secure link remains usable. */ }
+    let persisted = false;
+    try {
+      sessionStorage.setItem(storageKey, supplied);
+      persisted = sessionStorage.getItem(storageKey) === supplied;
+    } catch { /* Keep the no-referrer URL credential for reload recovery. */ }
+    if (persisted) window.history.replaceState({}, document.title, window.location.pathname);
     return supplied;
   }
+  if (supplied) window.history.replaceState({}, document.title, window.location.pathname);
   let stored = "";
   try { stored = sessionStorage.getItem(storageKey) || ""; } catch { /* Require a fresh secure link. */ }
   if (/^[A-Za-z0-9_-]{40,100}$/.test(stored)) return stored;
@@ -147,12 +157,27 @@ function showError(message, allowRetry = true) {
 }
 
 async function apiFetch(path, options) {
-  const response = await fetch(`${config.apiBase}${path}`, {
-    credentials: "same-origin",
-    cache: "no-store",
-    ...options,
-    headers: { "Content-Type": "application/json", ...(options?.headers || {}) }
-  });
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 10_000);
+  let response;
+  try {
+    response = await fetch(`${config.apiBase}${path}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+      ...options,
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", ...(options?.headers || {}) }
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      const timeoutError = new Error("request_timeout");
+      timeoutError.userMessage = "The secure request timed out. No change was made; try again in a moment.";
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeout);
+  }
   let payload = {};
   try { payload = await response.json(); } catch { payload = {}; }
   if (!response.ok) {
@@ -161,6 +186,26 @@ async function apiFetch(path, options) {
     throw error;
   }
   return payload;
+}
+
+async function hydrateSupportContact() {
+  try {
+    const payload = await apiFetch("/storefront", { method: "GET" });
+    showSupportContact(payload.support?.email);
+  } catch { /* A prior page or subscription response may still supply support. */ }
+}
+
+function restoreSupportContact() {
+  try { showSupportContact(sessionStorage.getItem("snooze-support-email")); } catch { /* Network responses may still supply it. */ }
+}
+
+function showSupportContact(value) {
+  const supportEmail = String(value || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail)) return;
+  supportLink.textContent = supportEmail;
+  supportLink.href = `mailto:${supportEmail}`;
+  support.hidden = false;
+  try { sessionStorage.setItem("snooze-support-email", supportEmail); } catch { /* The visible contact remains usable. */ }
 }
 
 function normalizedStatus(value) {
