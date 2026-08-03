@@ -480,6 +480,28 @@ export async function getOperationsReadiness(request, env) {
           AND (zone.expires_at IS NULL OR zone.expires_at > slot.ends_at)
           AND location.status = 'active' AND location.license_expires_at > slot.ends_at
           AND location.delivery_permit_expires_at > slot.ends_at
+          AND EXISTS (
+            SELECT 1
+            FROM delivery_employee_eligibility_reviews employee
+            JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+            JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
+            WHERE employee.id = slot.employee_eligibility_id
+              AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+              AND employee.age_21_verified_at <= slot.starts_at
+              AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+              AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+                WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+              AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+              AND license.authority_ref = location.license_ref
+              AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+              AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+                WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+              AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+              AND permit.authority_ref = location.delivery_permit_ref
+              AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+              AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+                WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
+          )
           AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
             WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity) AS available_slots,
       (SELECT COUNT(*) FROM delivery_route_slots slot
@@ -492,8 +514,34 @@ export async function getOperationsReadiness(request, env) {
           AND right_slot.status IN ('open', 'closed', 'in_progress') AND left_slot.status IN ('open', 'closed', 'in_progress')
           AND left_slot.starts_at < right_slot.ends_at AND left_slot.ends_at > right_slot.starts_at) AS driver_conflicts,
       (SELECT COUNT(*) FROM delivery_route_slots slot
+        JOIN delivery_zones zone ON zone.id = slot.zone_id
+        JOIN retail_locations location ON location.id = zone.retail_location_id
         WHERE slot.status IN ('open', 'closed', 'in_progress')
-          AND slot.assigned_employee_ref NOT IN (${routeEmployeeBindings.map(() => "?").join(",")})
+          AND (
+            slot.assigned_employee_ref NOT IN (${routeEmployeeBindings.map(() => "?").join(",")})
+            OR NOT EXISTS (
+              SELECT 1
+              FROM delivery_employee_eligibility_reviews employee
+              JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+              JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
+              WHERE employee.id = slot.employee_eligibility_id
+                AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+                AND employee.age_21_verified_at <= slot.starts_at
+                AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+                AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+                  WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+                AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+                AND license.authority_ref = location.license_ref
+                AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+                AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+                  WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+                AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+                AND permit.authority_ref = location.delivery_permit_ref
+                AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+                AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+                  WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
+            )
+          )
           AND EXISTS (
             SELECT 1 FROM delivery_route_reservations reservation
             WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')
@@ -504,6 +552,20 @@ export async function getOperationsReadiness(request, env) {
     now + 60 * 60 * 1000, now + 60 * 60 * 1000, now + OPERATING_HORIZON_MS,
     ...routeEmployeeBindings, ...routeEmployeeBindings, now
   ).first();
+  const employeeEligibilityState = await env.DB.prepare(`
+    SELECT slot.id AS route_slot_id, slot.status AS route_status, slot.assigned_employee_ref,
+      slot.starts_at, slot.ends_at, slot.employee_eligibility_id,
+      employee.role, employee.age_21_verified_at, employee.evidence_ref,
+      employee.reviewer_ref, employee.valid_from, employee.valid_through, employee.recorded_at,
+      revocation.id AS revocation_id, revocation.revoked_at, revocation.reason_code AS revocation_reason_code,
+      revocation.evidence_ref AS revocation_evidence_ref,
+      revocation.recorded_by_ref AS revocation_recorded_by_ref, revocation.recorded_at AS revocation_recorded_at
+    FROM delivery_route_slots slot
+    LEFT JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    LEFT JOIN delivery_employee_eligibility_revocations revocation ON revocation.eligibility_review_id = employee.id
+    WHERE slot.status IN ('open', 'closed', 'in_progress')
+    ORDER BY slot.id
+  `).all();
   const deliveryRecovery = await env.DB.prepare(`
     SELECT
       COALESCE(SUM(CASE
@@ -582,8 +644,32 @@ export async function getOperationsReadiness(request, env) {
   `).bind(now - 24 * 60 * 60 * 1000, now).first();
   const paymentMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : "unconfigured";
   const employeeRosterDigest = await sha256(JSON.stringify({
-    schemaVersion: 1,
-    employeeRefs: [...routeEmployeeRefs].sort()
+    schemaVersion: 2,
+    environmentEmployeeRefs: [...routeEmployeeRefs].sort(),
+    operationalRouteEligibility: (employeeEligibilityState.results || []).map((row) => ({
+      routeSlotId: row.route_slot_id,
+      routeStatus: row.route_status,
+      assignedEmployeeRef: row.assigned_employee_ref,
+      environmentEligible: routeEmployeeRefs.includes(row.assigned_employee_ref),
+      startsAt: Number(row.starts_at),
+      endsAt: Number(row.ends_at),
+      eligibilityReviewId: row.employee_eligibility_id,
+      role: row.role,
+      age21VerifiedAt: row.age_21_verified_at == null ? null : Number(row.age_21_verified_at),
+      evidenceRef: row.evidence_ref,
+      reviewerRef: row.reviewer_ref,
+      validFrom: row.valid_from == null ? null : Number(row.valid_from),
+      validThrough: row.valid_through == null ? null : Number(row.valid_through),
+      recordedAt: row.recorded_at == null ? null : Number(row.recorded_at),
+      revocation: row.revocation_id ? {
+        id: row.revocation_id,
+        revokedAt: Number(row.revoked_at),
+        reasonCode: row.revocation_reason_code,
+        evidenceRef: row.revocation_evidence_ref,
+        recordedByRef: row.revocation_recorded_by_ref,
+        recordedAt: Number(row.revocation_recorded_at)
+      } : null
+    }))
   }));
   const catalogStateDigest = await sha256(JSON.stringify({
     schemaVersion: 1,
@@ -697,7 +783,7 @@ export async function getOperationsReadiness(request, env) {
       "route_capacity",
       "Attended route capacity",
       Number(routeCapacity?.available_slots || 0) > 0 && Number(routeCapacity?.over_capacity_slots || 0) === 0 && Number(routeCapacity?.driver_conflicts || 0) === 0 && Number(routeCapacity?.ineligible_booked_routes || 0) === 0 && Number(routeCapacity?.stale_holds || 0) === 0 ? "ready" : "blocked",
-      `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.ineligible_booked_routes || 0)} booked route${Number(routeCapacity?.ineligible_booked_routes || 0) === 1 ? " is" : "s are"} assigned to an inactive driver; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
+      `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.ineligible_booked_routes || 0)} booked route${Number(routeCapacity?.ineligible_booked_routes || 0) === 1 ? " has" : "s have"} inactive roster or exact evidence; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
       Number(routeCapacity?.ineligible_booked_routes || 0)
         ? "Stop new checkout. Move every paid pre-dispatch stop to an eligible Boulder route; preserve the assigned roster reference for any in-flight stop until its evidenced handoff or failure is recorded."
         : "Open an evidenced Boulder route with an eligible driver and clear every capacity or hold exception before checkout."
@@ -1272,7 +1358,31 @@ export async function listDeliveryRouteSlots(request, env, url) {
   const [rows, zones] = await Promise.all([env.DB.prepare(`
     SELECT slot.id, slot.zone_id, zone.locality, zone.postal_code,
       slot.starts_at, slot.ends_at, slot.cutoff_at, slot.stop_capacity, slot.status,
-      slot.assigned_employee_ref, slot.evidence_ref, slot.created_at, slot.updated_at,
+      slot.assigned_employee_ref, slot.employee_eligibility_id, slot.retail_license_evidence_id,
+      slot.delivery_permit_evidence_id, slot.evidence_ref, slot.created_at, slot.updated_at,
+      CASE WHEN EXISTS (
+        SELECT 1
+        FROM delivery_employee_eligibility_reviews employee
+        JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+        JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
+        JOIN retail_locations location ON location.id = zone.retail_location_id
+        WHERE employee.id = slot.employee_eligibility_id
+          AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+          AND employee.age_21_verified_at <= slot.starts_at
+          AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+          AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+            WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+          AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+          AND license.authority_ref = location.license_ref
+          AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+          AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+            WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+          AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+          AND permit.authority_ref = location.delivery_permit_ref
+          AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+          AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+            WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
+      ) THEN 1 ELSE 0 END AS exact_evidence_valid,
       COALESCE(SUM(CASE WHEN reservation.status IN ('held', 'confirmed') THEN 1 ELSE 0 END), 0) AS reserved_stops,
       COALESCE(SUM(CASE WHEN reservation.status = 'held' THEN 1 ELSE 0 END), 0) AS held_stops,
       COALESCE(SUM(CASE WHEN reservation.status = 'confirmed' THEN 1 ELSE 0 END), 0) AS confirmed_stops
@@ -1315,7 +1425,11 @@ export async function listDeliveryRouteSlots(request, env, url) {
         status: row.status,
         availableActions,
         assignedEmployeeRef: row.assigned_employee_ref,
-        assignedEmployeeEligible: activeEmployeeRefs.has(row.assigned_employee_ref),
+        assignedEmployeeEligible: activeEmployeeRefs.has(row.assigned_employee_ref) && row.exact_evidence_valid === 1,
+        exactEvidenceValid: row.exact_evidence_valid === 1,
+        employeeEligibilityId: row.employee_eligibility_id,
+        retailLicenseEvidenceId: row.retail_license_evidence_id,
+        deliveryPermitEvidenceId: row.delivery_permit_evidence_id,
         evidenceRef: row.evidence_ref,
         createdAt: row.created_at,
         updatedAt: row.updated_at
@@ -1327,6 +1441,9 @@ export async function listDeliveryRouteSlots(request, env, url) {
 export async function createDeliveryRouteSlot(request, env) {
   await requireOperator(request, env);
   const input = await readJson(request);
+  if (input?.confirmed !== true) {
+    throw httpError(400, "route_slot_confirmation_required", "Confirm the attended route, employee assignment, capacity, and exact evidence before opening it.");
+  }
   const now = Date.now();
   const zoneId = String(input?.zoneId || "").trim();
   if (!/^[A-Za-z0-9._:-]{2,80}$/.test(zoneId)) throw httpError(400, "invalid_zone_id", "Enter a valid active delivery-zone reference.");
@@ -1335,6 +1452,9 @@ export async function createDeliveryRouteSlot(request, env) {
   const cutoffAt = parseMountainRouteTimestamp(input?.cutoffAtLocal, input?.timeZone);
   const stopCapacity = Number(input?.stopCapacity);
   const employeeRef = validateEmployeeRef(input?.employeeRef, env);
+  const employeeEligibilityId = validateEvidenceId(input?.employeeEligibilityId, "employee_eligibility");
+  const retailLicenseEvidenceId = validateEvidenceId(input?.retailLicenseEvidenceId, "retail_license_evidence");
+  const deliveryPermitEvidenceId = validateEvidenceId(input?.deliveryPermitEvidenceId, "delivery_permit_evidence");
   const evidenceRef = String(input?.evidenceRef || "").trim();
   const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
   if (startsAt < now + 60 * 60 * 1000 || startsAt > now + OPERATING_HORIZON_MS) {
@@ -1354,18 +1474,38 @@ export async function createDeliveryRouteSlot(request, env) {
   const zone = await env.DB.prepare(`
     SELECT zone.id FROM delivery_zones zone
     JOIN retail_locations location ON location.id = zone.retail_location_id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = ?
+    JOIN retail_location_authority_reviews license ON license.id = ?
+    JOIN retail_location_authority_reviews permit ON permit.id = ?
     WHERE zone.id = ? AND zone.status = 'active' AND zone.effective_at <= ?
       AND zone.postal_code GLOB '803[0-9][0-9]'
       AND (zone.expires_at IS NULL OR zone.expires_at > ?)
       AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
-  `).bind(zoneId, now, endsAt, endsAt, endsAt).first();
-  if (!zone) throw httpError(409, "route_slot_zone_unavailable", "That zone is not authorized through the end of this route.");
+      AND employee.employee_ref = ? AND employee.role IN ('owner', 'employee')
+      AND employee.age_21_verified_at <= ? AND employee.valid_from <= ? AND employee.valid_through > ?
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= ?)
+      AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = location.license_ref AND license.valid_from <= ? AND license.valid_through > ?
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= ?)
+      AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = location.delivery_permit_ref AND permit.valid_from <= ? AND permit.valid_through > ?
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= ?)
+  `).bind(
+    employeeEligibilityId, retailLicenseEvidenceId, deliveryPermitEvidenceId,
+    zoneId, now, endsAt, endsAt, endsAt,
+    employeeRef, startsAt, startsAt, endsAt, endsAt,
+    startsAt, endsAt, endsAt,
+    startsAt, endsAt, endsAt
+  ).first();
+  if (!zone) throw httpError(409, "route_compliance_evidence_unavailable", "That zone, employee, retail-license, or delivery-permit evidence is not valid through the route.");
   const existing = await env.DB.prepare("SELECT * FROM delivery_route_slots WHERE idempotency_key = ?").bind(idempotencyKey).first();
   if (existing) {
     if (
       existing.zone_id !== zoneId || Number(existing.starts_at) !== startsAt || Number(existing.ends_at) !== endsAt ||
       Number(existing.cutoff_at) !== cutoffAt || Number(existing.stop_capacity) !== stopCapacity ||
-      existing.assigned_employee_ref !== employeeRef || existing.evidence_ref !== evidenceRef
+      existing.assigned_employee_ref !== employeeRef || existing.employee_eligibility_id !== employeeEligibilityId ||
+      existing.retail_license_evidence_id !== retailLicenseEvidenceId || existing.delivery_permit_evidence_id !== deliveryPermitEvidenceId ||
+      existing.evidence_ref !== evidenceRef
     ) throw httpError(409, "route_slot_idempotency_conflict", "That idempotency key already describes a different route slot.");
     return jsonResponse({ created: false, duplicate: true, slotId: existing.id, status: existing.status });
   }
@@ -1375,13 +1515,22 @@ export async function createDeliveryRouteSlot(request, env) {
       env.DB.prepare(`
         INSERT INTO delivery_route_slots (
           id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-          assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
-      `).bind(slotId, zoneId, startsAt, endsAt, cutoffAt, stopCapacity, employeeRef, evidenceRef, idempotencyKey, now, now),
+          assigned_employee_ref, employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id,
+          evidence_ref, idempotency_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        slotId, zoneId, startsAt, endsAt, cutoffAt, stopCapacity, employeeRef,
+        employeeEligibilityId, retailLicenseEvidenceId, deliveryPermitEvidenceId,
+        evidenceRef, idempotencyKey, now, now
+      ),
       env.DB.prepare(`
         INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
         VALUES (?, 'operator:route-desk', 'route.slot_opened', 'delivery_route_slot', ?, ?, ?)
-      `).bind(crypto.randomUUID(), slotId, JSON.stringify({ zoneId, startsAt, endsAt, cutoffAt, stopCapacity, employeeRef, evidenceRef }), now)
+      `).bind(crypto.randomUUID(), slotId, JSON.stringify({
+        zoneId, startsAt, endsAt, cutoffAt, stopCapacity, employeeRef,
+        employeeEligibilityId, retailLicenseEvidenceId, deliveryPermitEvidenceId, evidenceRef,
+        operatorConfirmed: true
+      }), now)
     ]);
   } catch (error) {
     if (/delivery_route_slots\.idempotency_key|uq_route_slots_idempotency/i.test(String(error?.message || error))) {
@@ -1389,12 +1538,17 @@ export async function createDeliveryRouteSlot(request, env) {
       if (
         raced && raced.zone_id === zoneId && Number(raced.starts_at) === startsAt && Number(raced.ends_at) === endsAt &&
         Number(raced.cutoff_at) === cutoffAt && Number(raced.stop_capacity) === stopCapacity &&
-        raced.assigned_employee_ref === employeeRef && raced.evidence_ref === evidenceRef
+        raced.assigned_employee_ref === employeeRef && raced.employee_eligibility_id === employeeEligibilityId &&
+        raced.retail_license_evidence_id === retailLicenseEvidenceId && raced.delivery_permit_evidence_id === deliveryPermitEvidenceId &&
+        raced.evidence_ref === evidenceRef
       ) return jsonResponse({ created: false, duplicate: true, slotId: raced.id, status: raced.status });
       throw httpError(409, "route_slot_idempotency_conflict", "That idempotency key already describes a different route slot.");
     }
     if (/route_driver_overlap/i.test(String(error?.message || error))) {
       throw httpError(409, "route_driver_overlap", "That driver already has an overlapping active route.");
+    }
+    if (/route_compliance_evidence_unavailable/i.test(String(error?.message || error))) {
+      throw httpError(409, "route_compliance_evidence_unavailable", "The exact employee, retail-license, or delivery-permit evidence changed before the route could be opened.");
     }
     throw error;
   }
@@ -2397,6 +2551,7 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
   const toSlotId = String(input?.toSlotId || "").trim();
   const reasonCode = String(input?.reasonCode || "").trim().toLowerCase();
   const evidenceRef = String(input?.evidenceRef || "").trim();
+  const nonEventEvidenceRef = String(input?.nonEventEvidenceRef || "").trim();
   const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
   if (input?.confirmed !== true) {
     throw httpError(400, "route_reassignment_confirmation_required", "Confirm the evidenced route move before continuing.");
@@ -2423,7 +2578,11 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
   if (!existing && (occurredAt < recordedAt - 24 * 60 * 60 * 1000 || occurredAt > recordedAt + 5 * 60 * 1000)) {
     throw httpError(400, "route_reassignment_occurrence_invalid", "Record the route move within 24 hours of the operational event and not in the future.");
   }
-  const canonical = JSON.stringify({ deliveryId, toSlotId, reasonCode, evidenceRef, occurredAt });
+  const canonical = JSON.stringify({
+    deliveryId, toSlotId, reasonCode, evidenceRef, occurredAt,
+    nonEventConfirmed: input?.nonEventConfirmed === true,
+    nonEventEvidenceRef
+  });
   const payloadDigest = await sha256(canonical);
   if (existing) {
     if (existing.delivery_id !== deliveryId || existing.to_slot_id !== toSlotId || existing.payload_digest !== payloadDigest) {
@@ -2443,6 +2602,7 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
   const current = await env.DB.prepare(`
     SELECT delivery.id, delivery.order_id, delivery.status AS delivery_status,
       delivery.route_slot_id, delivery.assigned_employee_ref, delivery.scheduled_at,
+      delivery.delivery_address_cipher, delivery.delivery_address_iv, delivery.pii_key_version AS delivery_pii_key_version,
       orders.status AS order_status, orders.checkout_id, orders.subscription_id,
       orders.recipient_name_cipher, orders.recipient_name_iv,
       orders.customer_email_cipher, orders.customer_email_iv, orders.pii_key_version,
@@ -2479,10 +2639,14 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
   if (!zoneId) throw httpError(409, "route_reassignment_zone_unavailable", "The paid delivery has no authoritative service zone.");
   const target = await env.DB.prepare(`
     SELECT slot.id, slot.zone_id, slot.starts_at, slot.ends_at, slot.cutoff_at,
-      slot.assigned_employee_ref, slot.stop_capacity, zone.delivery_day
+      slot.assigned_employee_ref, slot.employee_eligibility_id, slot.retail_license_evidence_id,
+      slot.delivery_permit_evidence_id, slot.stop_capacity, zone.delivery_day
     FROM delivery_route_slots slot
     JOIN delivery_zones zone ON zone.id = slot.zone_id
     JOIN retail_locations location ON location.id = zone.retail_location_id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+    JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
     WHERE slot.id = ? AND slot.zone_id = ? AND slot.status = 'open'
       AND zone.postal_code GLOB '803[0-9][0-9]'
       AND slot.cutoff_at > ? AND slot.starts_at > ? AND slot.ends_at <= ?
@@ -2490,6 +2654,15 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
       AND (zone.expires_at IS NULL OR zone.expires_at > slot.ends_at)
       AND location.status = 'active' AND location.license_expires_at > slot.ends_at
       AND location.delivery_permit_expires_at > slot.ends_at
+      AND employee.employee_ref = slot.assigned_employee_ref
+      AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+      AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = location.license_ref AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+      AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = location.delivery_permit_ref AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
       AND (SELECT COUNT(*) FROM compliance_controls control
         WHERE control.control IN ('state_retail_license', 'delivery_permit', 'service_zone', 'delivery_employee_eligibility', 'non_event_delivery')
           AND control.approved = 1 AND control.approved_at <= slot.starts_at
@@ -2505,6 +2678,16 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
     throw httpError(409, "route_reassignment_target_unavailable", "Choose an open, compatible future Boulder route with available capacity.");
   }
   const targetEmployeeRef = validateEmployeeRef(target.assigned_employee_ref, env);
+  if (current.delivery_status === "scheduled" && (input?.nonEventConfirmed !== true || nonEventEvidenceRef.length < 8 || nonEventEvidenceRef.length > 200)) {
+    throw httpError(400, "non_event_review_required", "Confirm the replacement address is not an event and attach the reviewed evidence reference.");
+  }
+  const nonEventReviewId = current.delivery_status === "scheduled" ? crypto.randomUUID() : null;
+  const addressEvidenceDigest = current.delivery_status === "scheduled" ? await deliveryAddressEvidenceDigest({
+    id: deliveryId,
+    delivery_address_cipher: current.delivery_address_cipher,
+    delivery_address_iv: current.delivery_address_iv,
+    pii_key_version: current.delivery_pii_key_version
+  }) : null;
 
   let outboxId = null;
   let outboxSubjectRef = null;
@@ -2553,11 +2736,26 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
       replacementReservationId, target.id, Number(target.starts_at), recordedAt, recordedAt,
       current.source_reservation_id, current.order_id, deliveryId
     ),
+  ];
+  if (nonEventReviewId) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO delivery_non_event_reviews (
+        id, delivery_id, route_slot_id, decision, evidence_ref, address_evidence_digest,
+        reviewed_by_ref, reviewed_at, valid_through, recorded_at
+      ) VALUES (?, ?, ?, 'non_event', ?, ?, 'operator:route-desk', ?, ?, ?)
+    `).bind(
+      nonEventReviewId, deliveryId, target.id, nonEventEvidenceRef, addressEvidenceDigest,
+      recordedAt, Number(target.ends_at), recordedAt
+    ));
+  }
+  const deliveryUpdateIndex = statements.length;
+  statements.push(
     env.DB.prepare(`
       UPDATE deliveries
       SET route_slot_id = ?,
         assigned_employee_ref = CASE WHEN status = 'scheduled' THEN ? ELSE NULL END,
         scheduled_at = CASE WHEN status = 'scheduled' THEN ? ELSE NULL END,
+        non_event_review_id = CASE WHEN status = 'scheduled' THEN ? ELSE NULL END,
         updated_at = ?
       WHERE id = ? AND order_id = ? AND route_slot_id = ? AND status = ?
         AND EXISTS (
@@ -2566,10 +2764,13 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
             AND reservation.slot_id = ? AND reservation.status = 'confirmed'
         )
     `).bind(
-      target.id, targetEmployeeRef, Number(target.starts_at), recordedAt,
+      target.id, targetEmployeeRef, Number(target.starts_at), nonEventReviewId, recordedAt,
       deliveryId, current.order_id, current.route_slot_id, current.delivery_status,
       replacementReservationId, target.id
-    ),
+    )
+  );
+  const reassignmentIndex = statements.length;
+  statements.push(
     env.DB.prepare(`
       INSERT INTO delivery_route_reassignments (
         id, idempotency_key, payload_digest, order_id, delivery_id,
@@ -2593,6 +2794,8 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
       toEmployeeRef: targetEmployeeRef,
       reasonCode,
       evidenceRef,
+      nonEventReviewId,
+      nonEventEvidenceRef: nonEventReviewId ? nonEventEvidenceRef : null,
       scheduledAt: current.delivery_status === "scheduled" ? Number(target.starts_at) : null
     }), recordedAt),
     env.DB.prepare(`
@@ -2604,7 +2807,7 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
             AND reservation.status IN ('held', 'confirmed')
         )
     `).bind(recordedAt, current.route_slot_id)
-  ];
+  );
   if (outboxId && outboxSubjectRef && encryptedNotification) {
     statements.push(env.DB.prepare(`
       INSERT INTO commerce_outbox (
@@ -2619,7 +2822,12 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
 
   try {
     const results = await env.DB.batch(statements);
-    if (results.slice(0, 4).some((result) => Number(result?.meta?.changes || 0) !== 1)) {
+    if (
+      Number(results[0]?.meta?.changes || 0) !== 1 ||
+      Number(results[1]?.meta?.changes || 0) !== 1 ||
+      Number(results[deliveryUpdateIndex]?.meta?.changes || 0) !== 1 ||
+      Number(results[reassignmentIndex]?.meta?.changes || 0) !== 1
+    ) {
       throw httpError(409, "route_reassignment_changed", "The route assignment changed. Refresh the route desk before trying again.");
     }
   } catch (error) {
@@ -2647,6 +2855,9 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
     if (/route_reassignment_invalid|route_reservation_transition_invalid/i.test(String(error?.message || error))) {
       throw httpError(409, "route_reassignment_changed", "The route assignment changed. Refresh the route desk before trying again.");
     }
+    if (/route_compliance_evidence_unavailable|delivery_reassignment_compliance_evidence_unavailable|non_event_review_invalid/i.test(String(error?.message || error))) {
+      throw httpError(409, "delivery_compliance_evidence_unavailable", "The replacement route's employee, authority, or non-event evidence changed before reassignment completed.");
+    }
     throw error;
   }
 
@@ -2673,13 +2884,18 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
   const now = Date.now();
   const delivery = await env.DB.prepare(`
     SELECT delivery.*, orders.id AS order_id, orders.status AS order_status,
+      orders.checkout_id, orders.subscription_id, orders.source_retail_location_id,
       orders.recipient_name_cipher, orders.recipient_name_iv, orders.customer_email_cipher, orders.customer_email_iv,
       orders.pii_key_version AS order_pii_key_version,
       zone.status AS zone_status, zone.effective_at AS zone_effective_at, zone.expires_at AS zone_expires_at,
       zone.id AS zone_id, zone.delivery_day,
       slot.id AS route_slot_id, slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at,
       slot.status AS route_slot_status, slot.assigned_employee_ref AS route_employee_ref,
-      location.status AS location_status, location.license_expires_at, location.delivery_permit_expires_at
+      slot.employee_eligibility_id AS route_employee_eligibility_id,
+      slot.retail_license_evidence_id AS route_retail_license_evidence_id,
+      slot.delivery_permit_evidence_id AS route_delivery_permit_evidence_id,
+      location.status AS location_status, location.license_ref, location.license_expires_at,
+      location.delivery_permit_ref, location.delivery_permit_expires_at
     FROM deliveries delivery
     JOIN orders ON orders.id = delivery.order_id
     LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
@@ -2720,6 +2936,22 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     const scheduledAt = Number(routeSlot.starts_at);
     notificationScheduledAt = scheduledAt;
     await requireDeliveryAuthorization(delivery, env, scheduledAt);
+    await requireStoredRouteComplianceEvidence(env, routeSlot.id, employeeRef, now, Number(routeSlot.ends_at));
+    const nonEventEvidenceRef = String(input?.nonEventEvidenceRef || "").trim();
+    if (input?.nonEventConfirmed !== true || nonEventEvidenceRef.length < 8 || nonEventEvidenceRef.length > 200) {
+      throw httpError(400, "non_event_review_required", "Confirm the delivery address is not an event and attach the reviewed evidence reference.");
+    }
+    const nonEventReviewId = crypto.randomUUID();
+    const addressEvidenceDigest = await deliveryAddressEvidenceDigest(delivery);
+    beforeTransition.push(env.DB.prepare(`
+      INSERT INTO delivery_non_event_reviews (
+        id, delivery_id, route_slot_id, decision, evidence_ref, address_evidence_digest,
+        reviewed_by_ref, reviewed_at, valid_through, recorded_at
+      ) VALUES (?, ?, ?, 'non_event', ?, ?, 'operator:route-desk', ?, ?, ?)
+    `).bind(
+      nonEventReviewId, deliveryId, routeSlot.id, nonEventEvidenceRef, addressEvidenceDigest,
+      now, Number(routeSlot.ends_at), now
+    ));
     if (delivery.status === "failed") {
       beforeTransition.push(env.DB.prepare(`
         INSERT INTO delivery_route_reservations (
@@ -2738,7 +2970,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       UPDATE deliveries
       SET status = 'scheduled', route_slot_id = ?, assigned_employee_ref = ?, scheduled_at = ?, delivered_at = NULL,
         id_type_checked = NULL, recipient_age_checked_at = NULL, address_verified_at = NULL,
-        failed_reason = NULL, updated_at = ?
+        non_event_review_id = ?, failed_reason = NULL, updated_at = ?
       WHERE id = ? AND status IN ('pending', 'failed')
         AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status IN ('paid_pending_review', 'failed_delivery'))
         AND EXISTS (
@@ -2748,7 +2980,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
             AND reservation.slot_id = ? AND reservation.delivery_id = deliveries.id
             AND reservation.status = 'confirmed'
         )
-    `).bind(routeSlot.id, employeeRef, scheduledAt, now, deliveryId, routeSlot.id);
+    `).bind(routeSlot.id, employeeRef, scheduledAt, nonEventReviewId, now, deliveryId, routeSlot.id);
   } else if (action === "start") {
     assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "scheduled") throw invalidTransition();
@@ -2776,6 +3008,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       throw httpError(409, "route_dispatch_not_ready", "Close booking and schedule every confirmed stop before dispatching this route.");
     }
     await requireDeliveryAuthorization(delivery, env, now);
+    await requireStoredRouteComplianceEvidence(env, delivery.route_slot_id, delivery.assigned_employee_ref, now, Math.max(now, Number(delivery.route_ends_at)));
     statement = env.DB.prepare(`
       UPDATE deliveries SET status = 'out_for_delivery', updated_at = ?
       WHERE id = ? AND status = 'scheduled'
@@ -2811,10 +3044,34 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
     await requireDeliveryAuthorization(delivery, env, now);
+    await requireStoredRouteComplianceEvidence(env, delivery.route_slot_id, delivery.assigned_employee_ref, now, now);
     const idType = String(input.idTypeChecked || "");
-    if (!ID_TYPES.has(idType) || input.recipientAgeConfirmed !== true || input.addressConfirmed !== true) {
-      throw httpError(400, "handoff_checks_required", "Record the accepted ID type, adult recipient check, and address check.");
+    const handoffNonEventEvidenceRef = String(input.handoffNonEventEvidenceRef || "").trim();
+    if (
+      !ID_TYPES.has(idType) || input.recipientAgeConfirmed !== true || input.addressConfirmed !== true ||
+      input.handoffNonEventConfirmed !== true || handoffNonEventEvidenceRef.length < 8 || handoffNonEventEvidenceRef.length > 200
+    ) {
+      throw httpError(400, "handoff_checks_required", "Record the accepted ID type, adult recipient check, address check, and evidenced non-event confirmation.");
     }
+    const addressEvidenceDigest = await deliveryAddressEvidenceDigest(delivery);
+    const complianceSnapshotId = crypto.randomUUID();
+    beforeTransition.push(env.DB.prepare(`
+      INSERT INTO delivery_compliance_snapshots (
+        id, delivery_id, order_id, route_slot_id, origin_retail_location_id,
+        order_received_channel, order_received_at, invoice_number,
+        retail_license_evidence_id, delivery_permit_evidence_id, employee_eligibility_id,
+        scheduled_non_event_review_id, handoff_employee_ref, handoff_non_event_confirmed_at,
+        handoff_non_event_evidence_ref, delivered_at, id_type_checked,
+        address_evidence_digest, address_pii_key_version, recorded_by_ref, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'operator:route-desk', ?)
+    `).bind(
+      complianceSnapshotId, deliveryId, delivery.order_id, delivery.route_slot_id, delivery.source_retail_location_id,
+      delivery.checkout_id ? "web_checkout" : "subscription_renewal", Number(delivery.order_received_at), delivery.invoice_number,
+      delivery.route_retail_license_evidence_id, delivery.route_delivery_permit_evidence_id, delivery.route_employee_eligibility_id,
+      delivery.non_event_review_id, delivery.assigned_employee_ref, now,
+      handoffNonEventEvidenceRef, now, idType,
+      addressEvidenceDigest, Number(delivery.pii_key_version), now
+    ));
     statement = env.DB.prepare(`
       UPDATE deliveries
       SET status = 'delivered', delivered_at = ?, id_type_checked = ?, recipient_age_checked_at = ?,
@@ -2843,6 +3100,8 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
   } else if (action === "failed") {
     assertAssignedEmployee(delivery, input.employeeRef, env);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
+    await requireDeliveryAuthorization(delivery, env, now);
+    await requireStoredRouteComplianceEvidence(env, delivery.route_slot_id, delivery.assigned_employee_ref, now, now);
     const reason = String(input.failureReason || "");
     if (!FAILURE_REASONS.has(reason)) throw httpError(400, "failure_reason_required", "Choose a valid failed-delivery reason.");
     statement = env.DB.prepare(`
@@ -2889,20 +3148,28 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     message: deliveryUpdateMessage(nextStatus, scheduledAt)
   }), currentKey, `commerce-outbox:${outboxId}`);
   const transitionIndex = beforeTransition.length;
-  const results = await env.DB.batch([
-    ...beforeTransition,
-    statement,
-    ...afterTransition,
-    env.DB.prepare(`
-      INSERT INTO commerce_outbox (
-        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
-        status, attempts, next_attempt_at, created_at
-      )
-      SELECT ?, ?, 'delivery_update', ?, ?, ?, 'pending', 0, ?, ?
-      FROM deliveries WHERE id = ? AND status = ? AND updated_at = ?
-      ON CONFLICT(subject_ref, kind) DO NOTHING
-    `).bind(outboxId, subjectRef, encrypted.cipher, encrypted.iv, currentKeyVersion, now, now, deliveryId, nextStatus, now)
-  ]);
+  let results;
+  try {
+    results = await env.DB.batch([
+      ...beforeTransition,
+      statement,
+      ...afterTransition,
+      env.DB.prepare(`
+        INSERT INTO commerce_outbox (
+          id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+          status, attempts, next_attempt_at, created_at
+        )
+        SELECT ?, ?, 'delivery_update', ?, ?, ?, 'pending', 0, ?, ?
+        FROM deliveries WHERE id = ? AND status = ? AND updated_at = ?
+        ON CONFLICT(subject_ref, kind) DO NOTHING
+      `).bind(outboxId, subjectRef, encrypted.cipher, encrypted.iv, currentKeyVersion, now, now, deliveryId, nextStatus, now)
+    ]);
+  } catch (error) {
+    if (/delivery_compliance|route_compliance|non_event_review|employee_eligibility|location_authority/i.test(String(error?.message || error))) {
+      throw httpError(409, "delivery_compliance_evidence_unavailable", "The employee, authority, non-event, or handoff evidence changed before the delivery transition completed.");
+    }
+    throw error;
+  }
   if (Number(results[transitionIndex]?.meta?.changes || 0) !== 1) throw httpError(409, "delivery_changed", "The delivery changed. Refresh before trying again.");
   if (
     requiredRouteLifecycleOffset !== null &&
@@ -2944,6 +3211,54 @@ function validateEmployeeRef(value, env) {
   const eligible = new Set(String(env.DELIVERY_EMPLOYEE_REFS || "").split(",").map((item) => item.trim()).filter(Boolean));
   if (!eligible.has(ref)) throw httpError(403, "employee_ineligible", "That employee is not on the active delivery roster.");
   return ref;
+}
+
+function validateEvidenceId(value, kind) {
+  const id = String(value || "").trim();
+  if (!/^[A-Za-z0-9._:-]{4,100}$/.test(id)) {
+    throw httpError(400, `${kind}_required`, `Enter a valid ${kind.replaceAll("_", " ")} version reference.`);
+  }
+  return id;
+}
+
+async function deliveryAddressEvidenceDigest(delivery) {
+  return sha256(JSON.stringify({
+    deliveryId: delivery.id,
+    cipher: String(delivery.delivery_address_cipher || ""),
+    iv: String(delivery.delivery_address_iv || ""),
+    piiKeyVersion: Number(delivery.pii_key_version)
+  }));
+}
+
+async function requireStoredRouteComplianceEvidence(env, slotId, employeeRef, at, validThrough) {
+  const evidence = await env.DB.prepare(`
+    SELECT slot.id
+    FROM delivery_route_slots slot
+    JOIN delivery_zones zone ON zone.id = slot.zone_id
+    JOIN retail_locations location ON location.id = zone.retail_location_id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+    JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
+    WHERE slot.id = ? AND slot.assigned_employee_ref = ?
+      AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+      AND employee.age_21_verified_at <= ? AND employee.valid_from <= ? AND employee.valid_through > ?
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= ?)
+      AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = location.license_ref AND license.valid_from <= ? AND license.valid_through > ?
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= ?)
+      AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = location.delivery_permit_ref AND permit.valid_from <= ? AND permit.valid_through > ?
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= ?)
+  `).bind(
+    slotId, employeeRef,
+    at, at, validThrough, validThrough,
+    at, validThrough, validThrough,
+    at, validThrough, validThrough
+  ).first();
+  if (!evidence) {
+    throw httpError(409, "delivery_compliance_evidence_unavailable", "The assigned employee or exact retail-license and delivery-permit evidence is missing, expired, or revoked.");
+  }
+  return evidence;
 }
 
 function assertAssignedEmployee(delivery, value, env) {

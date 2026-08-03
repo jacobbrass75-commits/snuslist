@@ -111,14 +111,17 @@ export async function prepareSubscriptionRenewal(event, env) {
     let hold;
     try {
       hold = await loadRenewalHoldPlan(subscription, invoice, env);
+      await reserveRenewalCapacity(subscription, invoice, event.id, hold, env);
     } catch (error) {
-      if (!isRenewalPlanningBlock(error)) throw error;
-      await recordBlockedRenewalAttempt(subscription, invoice, event.id, error.code, env);
+      const planningError = /route_compliance_evidence_unavailable/i.test(String(error?.message || error))
+        ? codedError("subscription_route_capacity_unavailable")
+        : error;
+      if (!isRenewalPlanningBlock(planningError)) throw planningError;
+      await recordBlockedRenewalAttempt(subscription, invoice, event.id, planningError.code, env);
       attempt = await env.DB.prepare("SELECT * FROM subscription_renewal_attempts WHERE provider_invoice_ref = ?").bind(invoiceRef).first();
-      await cancelRenewalAttempt(attempt, invoice, event.id, adapter, env, error.code);
+      await cancelRenewalAttempt(attempt, invoice, event.id, adapter, env, planningError.code);
       return [];
     }
-    await reserveRenewalCapacity(subscription, invoice, event.id, hold, env);
     attempt = await env.DB.prepare("SELECT * FROM subscription_renewal_attempts WHERE provider_invoice_ref = ?")
       .bind(invoiceRef).first();
   }
@@ -297,8 +300,28 @@ async function loadRenewalHoldPlan(subscription, invoice, env) {
     `).bind(subscription.id).all(),
     env.DB.prepare(`
       SELECT slot.* FROM delivery_route_slots slot
+      JOIN delivery_zones route_zone ON route_zone.id = slot.zone_id
+      JOIN retail_locations location ON location.id = route_zone.retail_location_id
+      JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+      JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+      JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
       WHERE slot.zone_id = ? AND slot.status = 'open' AND slot.cutoff_at > ?
         AND slot.starts_at > ? AND slot.ends_at <= ?
+        AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+        AND employee.age_21_verified_at <= slot.starts_at
+        AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+        AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+          WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+        AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+        AND license.authority_ref = location.license_ref
+        AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+        AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+          WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+        AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+        AND permit.authority_ref = location.delivery_permit_ref
+        AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+        AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+          WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
         AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
           WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
       ORDER BY slot.starts_at, slot.id LIMIT 12
@@ -629,14 +652,37 @@ async function dispatchRenewalPayment(attempt, subscription, invoice, eventId, a
 async function renewalRouteHoldIsPayable(attempt, env) {
   const now = Date.now();
   const safeThrough = now + RENEWAL_PAY_SAFETY_MS;
+  const employeeRefs = deliveryEmployeeRefs(env);
+  if (!employeeRefs.length) return false;
   const hold = await env.DB.prepare(`
     SELECT reservation.id
     FROM delivery_route_reservations reservation
     JOIN delivery_route_slots slot ON slot.id = reservation.slot_id
+    JOIN delivery_zones zone ON zone.id = slot.zone_id
+    JOIN retail_locations location ON location.id = zone.retail_location_id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+    JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
     WHERE reservation.renewal_attempt_id = ? AND reservation.slot_id = ?
       AND reservation.status = 'held' AND reservation.hold_expires_at > ?
       AND slot.status IN ('open', 'closed') AND slot.cutoff_at > ? AND slot.starts_at > ?
-  `).bind(attempt.id, attempt.route_slot_id, safeThrough, safeThrough, safeThrough).first();
+      AND slot.assigned_employee_ref IN (${employeeRefs.map(() => "?").join(",")})
+      AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+      AND employee.age_21_verified_at <= slot.starts_at
+      AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+        WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+      AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = location.license_ref
+      AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+      AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = location.delivery_permit_ref
+      AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
+  `).bind(attempt.id, attempt.route_slot_id, safeThrough, safeThrough, safeThrough, ...employeeRefs).first();
   return Boolean(hold);
 }
 

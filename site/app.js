@@ -243,6 +243,18 @@ function renderSiteStatus() {
     : availabilityLoading
       ? "Checking current list and checkout availability."
       : state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
+  const shopTitle = document.getElementById("shop-title");
+  const shopModeCopy = document.getElementById("shop-mode-copy");
+  shopTitle.textContent = availabilityFailed
+    ? "Verified availability is unavailable."
+    : availabilityLoading
+      ? "Checking verified drop availability."
+      : state.commerceAvailable ? "Shop the verified drop." : "Preview verified drop availability.";
+  shopModeCopy.textContent = availabilityFailed
+    ? "Current stock and list status could not be confirmed. Retry below; no order or charge was started."
+    : state.commerceAvailable
+      ? "Only server-verified stock for the current private drop appears below. A valid member link and approved Boulder address are required."
+      : "Private preview: no product is for sale, reservable, or chargeable from this page.";
   document.getElementById("monthly-faq-copy").textContent = state.subscriptions.available
     ? "Yes, for products showing a monthly price. Billing recurs once per calendar month, requires separate consent after the exact route fee is shown, and can be managed from the secure link sent after purchase."
     : "Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.";
@@ -651,7 +663,7 @@ function setupCart() {
 
   document.getElementById("route-lines").addEventListener("click", (event) => {
     const quantityButton = event.target.closest("[data-quantity]");
-    if (!quantityButton) return;
+    if (!quantityButton || quantityButton.disabled) return;
     const sku = quantityButton.dataset.productId;
     const delta = Number(quantityButton.dataset.quantity);
     const result = changeQuantity(sku, delta);
@@ -661,7 +673,8 @@ function setupCart() {
     });
   });
 
-  document.getElementById("clear-route").addEventListener("click", () => {
+  document.getElementById("clear-route").addEventListener("click", (event) => {
+    if (event.currentTarget.disabled) return;
     state.cart.clear();
     persistCart();
     resetCheckoutState();
@@ -781,6 +794,7 @@ function renderCart() {
   const lines = document.getElementById("route-lines");
   const entries = [...state.cart.entries()];
   const count = entries.reduce((sum, [, quantity]) => sum + quantity, 0);
+  const cartLocked = state.checkout.busy;
   const oneTimeSubtotal = entries.reduce((sum, [sku, quantity]) => {
     const product = state.products.find((item) => item.sku === sku);
     return sum + (product?.unitAmount || 0) * quantity;
@@ -806,7 +820,7 @@ function renderCart() {
         <strong>${escapeHtml(sku)}</strong>
         <span>Catalog details are temporarily unavailable. Your saved quantity is ${quantity}.</span>
         <div class="quantity-stepper" role="group" aria-label="Quantity for unavailable item ${escapeAttribute(sku)}">
-          <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-${quantity}" aria-label="Remove unavailable item ${escapeAttribute(sku)}">Remove</button>
+          <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-${quantity}" aria-label="Remove unavailable item ${escapeAttribute(sku)}" ${cartLocked ? 'disabled title="Checkout check in progress"' : ""}>Remove</button>
         </div>
       </div>`;
     }
@@ -816,14 +830,18 @@ function renderCart() {
       <strong>${escapeHtml(product.displayName)}</strong>
       <span>${formatMoney(price.unitAmount, price.currency)} &times; ${quantity} = ${formatMoney(Number(price.unitAmount) * quantity, price.currency)}${cadence}</span>
       <div class="quantity-stepper" role="group" aria-label="Quantity for ${escapeAttribute(product.displayName)}">
-        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-1" aria-label="Decrease ${escapeAttribute(product.displayName)} quantity">&minus;</button>
+        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-1" aria-label="Decrease ${escapeAttribute(product.displayName)} quantity" ${cartLocked ? 'disabled title="Checkout check in progress"' : ""}>&minus;</button>
         <output aria-label="Quantity">${quantity}</output>
-        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="1" aria-label="Increase ${escapeAttribute(product.displayName)} quantity" ${quantity >= Number(product.maxQuantity || 12) ? `disabled title="Maximum ${Number(product.maxQuantity || 12)} cans"` : ""}>+</button>
+        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="1" aria-label="Increase ${escapeAttribute(product.displayName)} quantity" ${cartLocked ? 'disabled title="Checkout check in progress"' : quantity >= Number(product.maxQuantity || 12) ? `disabled title="Maximum ${Number(product.maxQuantity || 12)} cans"` : ""}>+</button>
       </div>
     </div>`;
   }).join("") : '<p class="empty-state">Your cart is empty.</p>';
+  lines.setAttribute("aria-busy", String(cartLocked));
 
   document.getElementById("route-count").textContent = `${count} ${count === 1 ? "item" : "items"}`;
+  const clearRoute = document.getElementById("clear-route");
+  clearRoute.disabled = count === 0 || cartLocked;
+  clearRoute.title = cartLocked ? "Checkout check in progress." : count === 0 ? "Cart is empty." : "Clear cart.";
   document.getElementById("route-total").textContent = formatMoney(subtotal, subscriptionDetails.currency || "usd");
   document.getElementById("route-total-label").textContent = monthlyMode ? "Monthly item subtotal" : "Subtotal";
   const offer = document.getElementById("route-offer");
@@ -905,9 +923,9 @@ function syncCatalogControls() {
     const quantity = state.cart.get(product.sku) || 0;
     const maximum = Number(product.maxQuantity || 12);
     const atMaximum = quantity >= maximum;
-    button.disabled = !state.commerceAvailable || !hasMemberCheckoutAccess() || atMaximum;
-    button.textContent = !hasMemberCheckoutAccess() ? memberCheckoutButtonText() : atMaximum ? `Maximum ${maximum}` : quantity > 0 ? `Add another · ${quantity} in cart` : "Add to cart";
-    button.title = !hasMemberCheckoutAccess() ? "Private purchasing opens from a current Snus List drop email." : atMaximum ? `Maximum ${maximum} cans available for this product.` : "";
+    button.disabled = state.checkout.busy || !state.commerceAvailable || !hasMemberCheckoutAccess() || atMaximum;
+    button.textContent = state.checkout.busy ? "Checking cart..." : !hasMemberCheckoutAccess() ? memberCheckoutButtonText() : atMaximum ? `Maximum ${maximum}` : quantity > 0 ? `Add another · ${quantity} in cart` : "Add to cart";
+    button.title = state.checkout.busy ? "Checkout check in progress." : !hasMemberCheckoutAccess() ? "Private purchasing opens from a current Snus List drop email." : atMaximum ? `Maximum ${maximum} cans available for this product.` : "";
   });
 }
 

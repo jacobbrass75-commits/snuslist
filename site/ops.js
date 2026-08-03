@@ -112,9 +112,9 @@ async function loadRouteSlots() {
   const inactiveBookedRoutes = state.routeSlots.filter((slot) => slot.assignedEmployeeEligible === false && Number(slot.reservedStops) > 0).length;
   const openRosteredRoutes = state.routeSlots.filter((slot) => slot.status === "open" && slot.assignedEmployeeEligible === true && Number(slot.cutoffAt) > Date.now());
   const openRosteredStops = openRosteredRoutes.reduce((sum, slot) => sum + Number(slot.remainingStops || 0), 0);
-  document.getElementById("ops-route-slot-summary").textContent = `${openRosteredRoutes.length} open rostered · ${openRosteredStops} stops with open cutoff · ${inactiveBookedRoutes} booked inactive-driver route${inactiveBookedRoutes === 1 ? "" : "s"}`;
+  document.getElementById("ops-route-slot-summary").textContent = `${openRosteredRoutes.length} open evidenced · ${openRosteredStops} stops with open cutoff · ${inactiveBookedRoutes} booked invalid-evidence route${inactiveBookedRoutes === 1 ? "" : "s"}`;
   document.getElementById("ops-route-slot-list").innerHTML = state.routeSlots.length
-    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)} · ${escapeHtml(statusLabel(slot.status))}${slot.assignedEmployeeEligible === false ? " · INACTIVE DRIVER" : ""}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.heldStops || 0)} held · ${Number(slot.confirmedStops || 0)} confirmed · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
+    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)} · ${escapeHtml(statusLabel(slot.status))}${slot.assignedEmployeeEligible === false ? " · INVALID DRIVER / ROUTE EVIDENCE" : ""}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.heldStops || 0)} held · ${Number(slot.confirmedStops || 0)} confirmed · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small><small>Eligibility ${escapeHtml(slot.employeeEligibilityId || "missing")} · license ${escapeHtml(slot.retailLicenseEvidenceId || "missing")} · permit ${escapeHtml(slot.deliveryPermitEvidenceId || "missing")}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
     : '<p class="ops-note">No route slots are recorded. Checkout remains blocked.</p>';
   const transitionSelect = routeTransitionForm.elements.slotId;
   const previousTransitionSlot = transitionSelect.value;
@@ -141,13 +141,17 @@ async function handleRouteSlotCreate(event) {
       body: JSON.stringify({
         zoneId: values.get("zoneId"),
         employeeRef: values.get("employeeRef"),
+        employeeEligibilityId: values.get("employeeEligibilityId"),
+        retailLicenseEvidenceId: values.get("retailLicenseEvidenceId"),
+        deliveryPermitEvidenceId: values.get("deliveryPermitEvidenceId"),
         startsAtLocal: values.get("startsAt"),
         endsAtLocal: values.get("endsAt"),
         cutoffAtLocal: values.get("cutoffAt"),
         timeZone: "America/Denver",
         stopCapacity: Number(values.get("stopCapacity")),
         evidenceRef: values.get("evidenceRef"),
-        idempotencyKey: values.get("idempotencyKey")
+        idempotencyKey: values.get("idempotencyKey"),
+        confirmed: values.get("confirmed") === "on"
       })
     });
     routeSlotStatus.textContent = result.duplicate ? "That exact route was already open." : "Attended route opened and capacity is now authoritative.";
@@ -901,7 +905,9 @@ function renderRouteReassignment(order) {
       <label class="field"><span>Compatible Boulder route</span><select name="toSlotId" required>${targets.map((slot) => `<option value="${escapeAttribute(slot.id)}">${escapeHtml(formatDateTime(slot.startsAt))} · ${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.remainingStops)} stop${Number(slot.remainingStops) === 1 ? "" : "s"} left</option>`).join("")}</select></label>
       <label class="field"><span>Reason code</span><input name="reasonCode" value="driver-unavailable" minlength="3" maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{2,79}" required /></label>
       <label class="field"><span>Evidence reference</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="callout-record-2026-..." required /></label>
+      ${delivery.status === "scheduled" ? '<label class="field"><span>Replacement non-event review evidence</span><input name="nonEventEvidenceRef" minlength="8" maxlength="200" placeholder="address-classification-2026-..." required /></label>' : ""}
     </div>
+    ${delivery.status === "scheduled" ? '<label class="check-row check-row--light"><input name="nonEventConfirmed" type="checkbox" required /><span>I re-reviewed the verified destination and confirmed it is not an event for the replacement route.</span></label>' : ""}
     <label class="check-row check-row--light"><input name="confirmed" type="checkbox" required /><span>I reviewed the route evidence and confirmed this paid delivery has not been dispatched.</span></label>
     <button class="button button--ink" type="submit">Move confirmed reservation</button><p class="form-error" role="alert"></p>
   </form>`;
@@ -929,6 +935,8 @@ async function handleRouteReassignment(event) {
         evidenceRef: values.get("evidenceRef"),
         idempotencyKey: values.get("idempotencyKey"),
         occurredAt: Number(values.get("occurredAt")),
+        nonEventConfirmed: values.get("nonEventConfirmed") === "on",
+        nonEventEvidenceRef: values.get("nonEventEvidenceRef"),
         confirmed: values.get("confirmed") === "on"
       })
     });
@@ -959,6 +967,8 @@ function renderActions(order) {
       ${isReschedule
         ? `<label class="field"><span>Available attended route</span><select name="routeSlotId" required>${slotOptions}</select></label>`
         : `<p>${order.route?.startsAt ? `Assigned for <strong>${escapeHtml(formatDateTime(order.route.startsAt))}</strong>` : "The paid order is missing its authoritative route slot."}${delivery.assignedEmployeeRef ? ` with ${escapeHtml(delivery.assignedEmployeeRef)}` : ""}.</p>`}
+      <label class="field"><span>Non-event review evidence</span><input name="nonEventEvidenceRef" minlength="8" maxlength="200" placeholder="address-classification-2026-..." required /></label>
+      <label class="check-row check-row--light"><input name="nonEventConfirmed" type="checkbox" required /><span>I reviewed the verified destination and confirmed it is not an event for this route.</span></label>
       <button class="button button--ink" type="submit">${isReschedule ? "Claim new route capacity" : "Confirm schedule"}</button><p class="form-error" role="alert"></p>
     </form>`;
   }
@@ -976,6 +986,8 @@ function renderActions(order) {
         <label class="field"><span>Accepted ID type</span><select name="idTypeChecked" required><option value="">Choose ID</option><option value="driver_license">Driver license</option><option value="state_id">State ID</option><option value="passport">Passport</option><option value="military_id">Military ID</option></select></label>
         <label class="check-row check-row--light"><input name="recipientAgeConfirmed" type="checkbox" required /><span>The verified recipient is 21+ and matches the ID.</span></label>
         <label class="check-row check-row--light"><input name="addressConfirmed" type="checkbox" required /><span>The handoff address matches the verified order.</span></label>
+        <label class="field"><span>Handoff non-event evidence</span><input name="handoffNonEventEvidenceRef" minlength="8" maxlength="200" placeholder="handoff-non-event-2026-..." required /></label>
+        <label class="check-row check-row--light"><input name="handoffNonEventConfirmed" type="checkbox" required /><span>I confirmed at handoff that this destination is not an event.</span></label>
         <button class="button button--ink" type="submit">Record delivery</button><p class="form-error" role="alert"></p>
       </form>
       <form class="ops-action ops-action--warning" data-delivery-id="${escapeAttribute(delivery.id)}" data-action="failed">
@@ -1002,11 +1014,17 @@ async function handleTransition(event) {
   const values = new FormData(form);
   const action = form.dataset.action;
   const payload = { action, employeeRef: values.get("employeeRef") };
-  if (action === "schedule" && values.get("routeSlotId")) payload.routeSlotId = values.get("routeSlotId");
+  if (action === "schedule") {
+    if (values.get("routeSlotId")) payload.routeSlotId = values.get("routeSlotId");
+    payload.nonEventConfirmed = values.get("nonEventConfirmed") === "on";
+    payload.nonEventEvidenceRef = values.get("nonEventEvidenceRef");
+  }
   if (action === "delivered") {
     payload.idTypeChecked = values.get("idTypeChecked");
     payload.recipientAgeConfirmed = values.get("recipientAgeConfirmed") === "on";
     payload.addressConfirmed = values.get("addressConfirmed") === "on";
+    payload.handoffNonEventConfirmed = values.get("handoffNonEventConfirmed") === "on";
+    payload.handoffNonEventEvidenceRef = values.get("handoffNonEventEvidenceRef");
   }
   if (action === "failed") payload.failureReason = values.get("failureReason");
   setBusy(true);

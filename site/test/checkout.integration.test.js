@@ -291,6 +291,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(readiness.releaseBinding.paymentMode, "test");
   assert.match(readiness.releaseBinding.providerConfigDigest, /^[a-f0-9]{64}$/);
   assert.match(readiness.releaseBinding.employeeRosterDigest, /^[a-f0-9]{64}$/);
+  const initialEmployeeRosterDigest = readiness.releaseBinding.employeeRosterDigest;
   assert.match(readiness.releaseBinding.catalogStateDigest, /^[a-f0-9]{64}$/);
   assert.equal(readiness.releaseBinding.switches.commercePaused, false);
   assert.equal(readiness.controlEvidence.length, 12);
@@ -911,11 +912,22 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(detail.address.postalCode, "80302");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'operations.order_viewed'").get(orderId).count, 1);
 
+  const missingNonEventSchedule = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: { action: "schedule", employeeRef: "employee_7", scheduledAt: now + 60 * 60 * 1000 }
+  });
+  assert.equal(missingNonEventSchedule.status, 400);
+  assert.equal((await missingNonEventSchedule.json()).error, "non_event_review_required");
+
   native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'delivery_permit'").run();
   const blockedSchedule = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
-    body: { action: "schedule", employeeRef: "employee_7", scheduledAt: now + 60 * 60 * 1000 }
+    body: {
+      action: "schedule", employeeRef: "employee_7", scheduledAt: now + 60 * 60 * 1000,
+      nonEventConfirmed: true, nonEventEvidenceRef: "test-non-event-review-initial"
+    }
   });
   assert.equal(blockedSchedule.status, 409);
   assert.equal((await blockedSchedule.json()).error, "delivery_controls_inactive");
@@ -925,7 +937,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const serverAssignedSchedule = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
-    body: { action: "schedule", employeeRef: "not-on-roster", scheduledAt: now + 60 * 60 * 1000 }
+    body: {
+      action: "schedule", employeeRef: "not-on-roster", scheduledAt: now + 60 * 60 * 1000,
+      nonEventConfirmed: true, nonEventEvidenceRef: "test-non-event-review-initial"
+    }
   });
   assert.equal(serverAssignedSchedule.status, 200, await serverAssignedSchedule.clone().text());
   Date.now = () => now;
@@ -933,14 +948,80 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     assigned_employee_ref: "employee_7",
     scheduled_at: now + 2 * 24 * 60 * 60 * 1000
   });
+  const originalRouteStartsAt = Number(detail.route.startsAt);
+  native.prepare(`
+    INSERT INTO delivery_employee_eligibility_revocations (
+      id, eligibility_review_id, revoked_at, reason_code, evidence_ref, recorded_by_ref, recorded_at
+    ) VALUES ('employee_7_revocation_v1', 'employee_eligibility_employee_7', ?,
+      'employment-ended', 'test-employment-termination-0001', 'role:test-reviewer', ?)
+  `).run(originalRouteStartsAt, originalRouteStartsAt);
+  Date.now = () => originalRouteStartsAt;
+  const revokedEligibilityReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal(revokedEligibilityReadiness.status, 200, await revokedEligibilityReadiness.clone().text());
+  const revokedEligibilityDigest = (await revokedEligibilityReadiness.json()).releaseBinding.employeeRosterDigest;
+  assert.notEqual(revokedEligibilityDigest, initialEmployeeRosterDigest);
+  const revokedEmployeeDispatch = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: { action: "start", employeeRef: "employee_7" }
+  });
+  assert.equal(revokedEmployeeDispatch.status, 409);
+  assert.equal((await revokedEmployeeDispatch.json()).error, "delivery_compliance_evidence_unavailable");
+  Date.now = () => now;
   const replacementStartsAt = now + 3 * 24 * 60 * 60 * 1000;
   const replacementRouteSlotId = "route_slot_reassignment_1";
+  seedEmployeeEligibility(native, {
+    id: "employee_eligibility_employee_8",
+    employeeRef: "employee_8",
+    now,
+    validThrough: now + 45 * 24 * 60 * 60 * 1000
+  });
+  const originalRoster = env.DELIVERY_EMPLOYEE_REFS;
+  env.DELIVERY_EMPLOYEE_REFS = "employee_8";
+  const routeCreateBody = {
+    zoneId: "zone_1",
+    startsAtLocal: mountainLocalDateTime(now, 10, 12),
+    endsAtLocal: mountainLocalDateTime(now, 10, 14),
+    cutoffAtLocal: mountainLocalDateTime(now, 10, 11),
+    timeZone: "America/Denver",
+    stopCapacity: 2,
+    employeeRef: "employee_8",
+    employeeEligibilityId: "employee_eligibility_employee_8",
+    retailLicenseEvidenceId: "location_1_retail_license_v1",
+    deliveryPermitEvidenceId: "location_1_delivery_permit_v1",
+    evidenceRef: "test-route-opening-evidence-0001",
+    idempotencyKey: "test-route-opening-0001"
+  };
+  const unconfirmedRouteCreate = await callApi(worker, env, "/api/v1/internal/route-slots", {
+    method: "POST", headers: operatorHeaders, body: routeCreateBody
+  });
+  assert.equal(unconfirmedRouteCreate.status, 400);
+  assert.equal((await unconfirmedRouteCreate.json()).error, "route_slot_confirmation_required");
+  const confirmedRouteCreate = await callApi(worker, env, "/api/v1/internal/route-slots", {
+    method: "POST", headers: operatorHeaders, body: { ...routeCreateBody, confirmed: true }
+  });
+  assert.equal(confirmedRouteCreate.status, 201, await confirmedRouteCreate.clone().text());
+  const duplicateRouteCreate = await callApi(worker, env, "/api/v1/internal/route-slots", {
+    method: "POST", headers: operatorHeaders, body: { ...routeCreateBody, confirmed: true }
+  });
+  assert.equal(duplicateRouteCreate.status, 200, await duplicateRouteCreate.clone().text());
+  assert.equal((await duplicateRouteCreate.json()).duplicate, true);
+  env.DELIVERY_EMPLOYEE_REFS = originalRoster;
+  const reviewedEligibilityReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal(reviewedEligibilityReadiness.status, 200, await reviewedEligibilityReadiness.clone().text());
+  assert.notEqual((await reviewedEligibilityReadiness.json()).releaseBinding.employeeRosterDigest, revokedEligibilityDigest);
   native.prepare(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
     ) VALUES (?, 'zone_1', ?, ?, ?, 1, 'open', 'employee_8',
-      'replacement-route-evidence-0001', 'replacement-route-slot-0001', ?, ?)
+      'replacement-route-evidence-0001', 'replacement-route-slot-0001', ?, ?,
+      'employee_eligibility_employee_8', 'location_1_retail_license_v1', 'location_1_delivery_permit_v1')
   `).run(
     replacementRouteSlotId,
     replacementStartsAt,
@@ -949,7 +1030,6 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     now,
     now
   );
-  const originalRoster = env.DELIVERY_EMPLOYEE_REFS;
   env.DELIVERY_EMPLOYEE_REFS = "employee_8";
   const rosterDriftReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
     method: "GET", headers: operatorHeaders
@@ -958,7 +1038,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const rosterDriftReport = await rosterDriftReadiness.json();
   const rosterDriftCheck = rosterDriftReport.checks.find((check) => check.id === "route_capacity");
   assert.equal(rosterDriftCheck.status, "blocked");
-  assert.match(rosterDriftCheck.detail, /1 booked route is assigned to an inactive driver/);
+  assert.match(rosterDriftCheck.detail, /1 booked route has inactive roster or exact evidence/);
   assert.equal(rosterDriftReport.summary.ineligibleBookedRoutes, 1);
   const rosterDriftRoutes = await callApi(worker, env, "/api/v1/internal/route-slots", {
     method: "GET", headers: operatorHeaders
@@ -966,6 +1046,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(rosterDriftRoutes.status, 200, await rosterDriftRoutes.clone().text());
   const rosterDriftRouteList = (await rosterDriftRoutes.json()).slots;
   assert.equal(rosterDriftRouteList.find((slot) => slot.id === originalRouteSlotId).assignedEmployeeEligible, false);
+  assert.equal(rosterDriftRouteList.find((slot) => slot.id === originalRouteSlotId).exactEvidenceValid, false);
   assert.equal(rosterDriftRouteList.find((slot) => slot.id === replacementRouteSlotId).assignedEmployeeEligible, true);
   const financialBeforeRouteMove = { ...native.prepare(`
     SELECT status, subtotal_amount, discount_amount, delivery_amount, tax_amount,
@@ -984,6 +1065,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     evidenceRef: "driver-callout-record-0001",
     idempotencyKey: "route-reassignment-0001",
     occurredAt: now,
+    nonEventConfirmed: true,
+    nonEventEvidenceRef: "test-non-event-reassignment-0001",
     confirmed: true
   };
   const unauthorizedRouteMove = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/route-reassignments`, {
@@ -1078,9 +1161,11 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   native.prepare(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
     ) VALUES (?, 'zone_1', ?, ?, ?, 1, 'open', 'employee_8',
-      'missed-route-recovery-evidence-0001', 'missed-route-recovery-slot-0001', ?, ?)
+      'missed-route-recovery-evidence-0001', 'missed-route-recovery-slot-0001', ?, ?,
+      'employee_eligibility_employee_8', 'location_1_retail_license_v1', 'location_1_delivery_permit_v1')
   `).run(
     recoveryRouteSlotId,
     recoveryRouteStartsAt,
@@ -1103,6 +1188,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     evidenceRef: "missed-route-incident-0001",
     idempotencyKey: "route-reassignment-missed-0001",
     occurredAt: missedRouteObservedAt,
+    nonEventConfirmed: true,
+    nonEventEvidenceRef: "test-non-event-reassignment-0002",
     confirmed: true
   };
   const missedRouteMove = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/route-reassignments`, {
@@ -1187,6 +1274,19 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     body: { action: "start", employeeRef: "employee_8" }
   });
   assert.equal(start.status, 200, await start.clone().text());
+  const missingHandoffNonEvent = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: {
+      action: "delivered",
+      employeeRef: "employee_8",
+      idTypeChecked: "driver_license",
+      recipientAgeConfirmed: true,
+      addressConfirmed: true
+    }
+  });
+  assert.equal(missingHandoffNonEvent.status, 400);
+  assert.equal((await missingHandoffNonEvent.json()).error, "handoff_checks_required");
   native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'delivery_permit'").run();
   const blockedHandoff = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
@@ -1196,7 +1296,9 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
       employeeRef: "employee_8",
       idTypeChecked: "driver_license",
       recipientAgeConfirmed: true,
-      addressConfirmed: true
+      addressConfirmed: true,
+      handoffNonEventConfirmed: true,
+      handoffNonEventEvidenceRef: "test-handoff-non-event-0001"
     }
   });
   assert.equal(blockedHandoff.status, 409);
@@ -1210,13 +1312,37 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
       employeeRef: "employee_8",
       idTypeChecked: "driver_license",
       recipientAgeConfirmed: true,
-      addressConfirmed: true
+      addressConfirmed: true,
+      handoffNonEventConfirmed: true,
+      handoffNonEventEvidenceRef: "test-handoff-non-event-0001"
     }
   });
   assert.equal(delivered.status, 200, await delivered.clone().text());
   Date.now = originalDateNow;
   assert.equal(native.prepare("SELECT status FROM orders WHERE id = ?").get(orderId).status, "delivered");
   assert.equal(native.prepare("SELECT id_type_checked FROM deliveries WHERE id = ?").get(deliveryId).id_type_checked, "driver_license");
+  const complianceSnapshot = native.prepare(`
+    SELECT origin_retail_location_id, order_received_channel, retail_license_evidence_id,
+      delivery_permit_evidence_id, employee_eligibility_id, handoff_employee_ref,
+      handoff_non_event_evidence_ref, id_type_checked, address_evidence_digest
+    FROM delivery_compliance_snapshots WHERE delivery_id = ?
+  `).get(deliveryId);
+  assert.deepEqual({ ...complianceSnapshot }, {
+    origin_retail_location_id: "location_1",
+    order_received_channel: "web_checkout",
+    retail_license_evidence_id: "location_1_retail_license_v1",
+    delivery_permit_evidence_id: "location_1_delivery_permit_v1",
+    employee_eligibility_id: "employee_eligibility_employee_8",
+    handoff_employee_ref: "employee_8",
+    handoff_non_event_evidence_ref: "test-handoff-non-event-0001",
+    id_type_checked: "driver_license",
+    address_evidence_digest: complianceSnapshot.address_evidence_digest
+  });
+  assert.match(complianceSnapshot.address_evidence_digest, /^[a-f0-9]{64}$/);
+  assert.throws(
+    () => native.prepare("UPDATE delivery_compliance_snapshots SET id_type_checked = 'passport' WHERE delivery_id = ?").run(deliveryId),
+    /delivery_compliance_snapshot_update_forbidden/
+  );
   const minimumHandoffRetention = recoveryRouteStartsAt + 400 * 24 * 60 * 60 * 1000;
   assert.ok(native.prepare("SELECT retention_delete_at FROM deliveries WHERE id = ?").get(deliveryId).retention_delete_at >= minimumHandoffRetention);
   assert.ok(native.prepare("SELECT retention_delete_at FROM orders WHERE id = ?").get(orderId).retention_delete_at >= minimumHandoffRetention);
@@ -1242,6 +1368,19 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const routeAudit = native.prepare("SELECT actor_ref, metadata_json FROM audit_events WHERE object_ref = ? AND action = 'delivery.out_for_delivery'").get(orderId);
   assert.equal(routeAudit.actor_ref, "operator:route-desk");
   assert.equal(JSON.parse(routeAudit.metadata_json).assignedEmployeeRef, "employee_8");
+  native.prepare(`
+    INSERT INTO delivery_employee_eligibility_revocations (
+      id, eligibility_review_id, revoked_at, reason_code, evidence_ref, recorded_by_ref, recorded_at
+    ) VALUES ('employee_8_revocation_v1', 'employee_eligibility_employee_8', ?,
+      'employment-ended', 'test-employment-termination-0002', 'role:test-reviewer', ?)
+  `).run(recoveryRouteStartsAt, recoveryRouteStartsAt);
+  const revokedRouteStorefront = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  assert.equal((await revokedRouteStorefront.json()).commerce.available, false);
+  const revokedRouteCheckout = await callApi(worker, env, "/api/v1/checkout/flows", {
+    method: "POST", body: { turnstileToken: "valid-revoked-route-checkout", memberInvite }
+  });
+  assert.equal(revokedRouteCheckout.status, 503);
+  assert.equal((await revokedRouteCheckout.json()).error, "checkout_unavailable");
   env.DELIVERY_EMPLOYEE_REFS = originalRoster;
   const normalCustodyItem = native.prepare("SELECT lot_id FROM order_items WHERE order_id = ? ORDER BY lot_id LIMIT 1").get(orderId);
   const normalReturn = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
@@ -2109,7 +2248,7 @@ test("unmaterialized paid exceptions converge through refund and dispute events 
         mode: "payment",
         status: "complete",
         livemode: false,
-        automatic_tax: { enabled: true, status: "complete" },
+        automatic_tax: { enabled: true, status: null },
         currency: "eur",
         amount_subtotal: 2500,
         amount_total: 2700,
@@ -2297,14 +2436,23 @@ test("maintenance preserves ambiguous provider sessions and readiness blocks on 
   const encodedKey = Buffer.alloc(32, 37).toString("base64");
   const env = lifecycleEnv(db, encodedKey);
   const seeded = await seedCreatedCheckout(native, encodedKey, now, "ambiguous123");
+  const recoveryExpiresAt = now + 45 * 60 * 1000;
+  const recoveryRequest = new URLSearchParams({
+    mode: "payment",
+    customer: seeded.customerRef,
+    client_reference_id: seeded.checkoutId,
+    "metadata[checkout_id]": seeded.checkoutId,
+    "metadata[flow_id]": seeded.flowId,
+    expires_at: String(Math.floor(recoveryExpiresAt / 1000))
+  }).toString();
   native.prepare(`
     UPDATE checkout_attempts
     SET status = 'creating', provider_session_id = NULL, provider_session_url = NULL,
       provider_payment_ref = NULL, provider_session_phase = 'session_ambiguous',
       provider_session_attempts = 1, provider_session_ambiguous = 1,
-      provider_last_error_code = 'stripe_network_error', updated_at = ?, expires_at = ?
+      provider_last_error_code = 'stripe_network_error', provider_session_request = ?, updated_at = ?, expires_at = ?
     WHERE id = ?
-  `).run(now - 10 * 60 * 1000, now - 60 * 1000, seeded.checkoutId);
+  `).run(recoveryRequest, now - 10 * 60 * 1000, recoveryExpiresAt, seeded.checkoutId);
   native.prepare("UPDATE checkout_flows SET status = 'active' WHERE id = ?").run(seeded.flowId);
   native.prepare("UPDATE inventory_reservations SET expires_at = ? WHERE checkout_id = ?").run(now - 1, seeded.checkoutId);
   const originalFetch = globalThis.fetch;
@@ -2312,11 +2460,23 @@ test("maintenance preserves ambiguous provider sessions and readiness blocks on 
     const target = String(url);
     if (target === env.EMAIL_PROVIDER_ENDPOINT) return Response.json({ queued: true });
     if (target.endsWith("/v1/checkout/sessions") && options.method === "POST") {
+      const form = new URLSearchParams(options.body);
       return Response.json({
         id: "cs_test_opsrecovery123",
         url: "https://checkout.stripe.com/c/pay/cs_test_opsrecovery123",
+        client_reference_id: seeded.checkoutId,
+        metadata: { checkout_id: seeded.checkoutId, flow_id: seeded.flowId },
+        customer: seeded.customerRef,
+        payment_status: "unpaid",
+        mode: "payment",
+        status: "open",
+        livemode: false,
+        automatic_tax: { enabled: true, status: null },
         currency: "usd",
-        expires_at: Math.floor((now + 10 * 60 * 1000) / 1000)
+        amount_subtotal: 2500,
+        amount_total: 2700,
+        total_details: { amount_discount: 0, amount_tax: 200 },
+        expires_at: Number(form.get("expires_at"))
       });
     }
     throw new Error(`Unexpected provider request: ${url}`);
@@ -2424,7 +2584,13 @@ test("an expired Stripe webhook recovers an accepted session and releases stock 
     WHERE id = ?
   `).run(seeded.checkoutId);
   native.prepare("UPDATE checkout_flows SET status = 'active' WHERE id = ?").run(seeded.flowId);
-  context.after(() => native.close());
+  const providerState = { emails: [] };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = expiryProviderFetch(providerState, seeded, "unpaid", { retrievedStatus: "expired" });
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
 
   const payload = JSON.stringify({
     id: "evt_failrecover123",
@@ -2444,6 +2610,38 @@ test("an expired Stripe webhook recovers an accepted session and releases stock 
   assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "expired");
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
   assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_failrecover123'").get().status, "processed");
+});
+
+test("an expired webhook preserves payment claims when Stripe authoritatively reports the Session paid", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 61).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "paidexpire123");
+  const providerState = { emails: [] };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = expiryProviderFetch(providerState, seeded, "paid");
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const payload = JSON.stringify({
+    id: "evt_paidexpire123",
+    type: "checkout.session.expired",
+    livemode: false,
+    data: { object: { id: seeded.sessionId } }
+  });
+  const pendingTasks = [];
+  const response = await signedStripeRequest(worker, env, payload, pendingTasks);
+  assert.equal(response.status, 200, await response.clone().text());
+  await Promise.all(pendingTasks);
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "paid_exception");
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "consumed");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
+  assert.equal(native.prepare("SELECT status FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).status, "paid_exception");
+  assert.equal(native.prepare("SELECT error_code FROM payment_events WHERE event_id = 'evt_paidexpire123'").get().error_code, "payment_confirmed_during_failure_reconciliation");
 });
 
 test("maintenance uses a singleton lease and skips an overlapping healthy run", async (context) => {
@@ -2557,7 +2755,7 @@ async function seedCreatedCheckout(database, encodedKey, now, suffix) {
   return { checkoutId, flowId, sessionId, customerRef: `cus_${suffix}` };
 }
 
-function expiryProviderFetch(state, seeded, paymentState, options = {}) {
+function expiryProviderFetch(state, seeded, paymentState, config = {}) {
   const session = (status, paymentStatus) => ({
     id: seeded.sessionId,
     client_reference_id: seeded.checkoutId,
@@ -2572,23 +2770,25 @@ function expiryProviderFetch(state, seeded, paymentState, options = {}) {
     automatic_tax: { enabled: true, status: "complete" },
     currency: "usd",
     amount_subtotal: 2500,
-    amount_total: options.omitAmountTotal ? undefined : 2700,
+    amount_total: config.omitAmountTotal ? undefined : 2700,
     total_details: { amount_discount: 0, amount_tax: 200 }
   });
-  return async (url, options = {}) => {
+  return async (url, requestOptions = {}) => {
     const target = String(url);
     if (target === "https://email.example.test/send") {
-      state.emails.push(JSON.parse(options.body));
+      state.emails.push(JSON.parse(requestOptions.body));
       return Response.json({ queued: true });
     }
-    if (target.endsWith(`/v1/checkout/sessions/${seeded.sessionId}`) && options.method === "GET") {
-      return Response.json(paymentState === "paid" ? session("complete", "paid") : session("open", "unpaid"));
+    if (target.endsWith(`/v1/checkout/sessions/${seeded.sessionId}`) && requestOptions.method === "GET") {
+      return Response.json(paymentState === "paid"
+        ? session("complete", "paid")
+        : session(config.retrievedStatus || "open", "unpaid"));
     }
-    if (target.endsWith(`/v1/checkout/sessions/${seeded.sessionId}/expire`) && options.method === "POST") {
+    if (target.endsWith(`/v1/checkout/sessions/${seeded.sessionId}/expire`) && requestOptions.method === "POST") {
       state.expired = true;
       return Response.json(session("expired", "unpaid"));
     }
-    throw new Error(`Unexpected provider request: ${options.method || "GET"} ${target}`);
+    throw new Error(`Unexpected provider request: ${requestOptions.method || "GET"} ${target}`);
   };
 }
 
@@ -2618,15 +2818,24 @@ function seedCommerce(database, now, { lotQuantity = 10 } = {}) {
   database.prepare(`
     INSERT INTO retail_locations VALUES ('location_1', 'Snus Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
   `).run(through, through, now, now);
+  seedLocationAuthorityEvidence(database, { locationId: "location_1", now, validThrough: through });
+  seedEmployeeEligibility(database, {
+    id: "employee_eligibility_employee_7",
+    employeeRef: "employee_7",
+    now,
+    validThrough: through
+  });
   database.prepare(`
     INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80302', 'Boulder', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
   `).run(now - 2 * 60 * 60 * 1000, through, now, now);
   database.prepare(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
     ) VALUES ('route_slot_1', 'zone_1', ?, ?, ?, 1, 'open', 'employee_7',
-      'route_evidence_1', 'checkout-route-slot-0001', ?, ?)
+      'route_evidence_1', 'checkout-route-slot-0001', ?, ?,
+      'employee_eligibility_employee_7', 'location_1_retail_license_v1', 'location_1_delivery_permit_v1')
   `).run(
     now + 2 * 24 * 60 * 60 * 1000,
     now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000,
@@ -2712,6 +2921,48 @@ function seedCommerce(database, now, { lotQuantity = 10 } = {}) {
     now,
     now
   );
+}
+
+function seedLocationAuthorityEvidence(database, { locationId, now, validThrough }) {
+  database.prepare(`
+    INSERT INTO retail_location_authority_reviews (
+      id, retail_location_id, authority_kind, authority_ref, evidence_ref,
+      reviewer_ref, reviewed_at, valid_from, valid_through, recorded_at
+    ) VALUES (?, ?, 'retail_license', 'license_ref', 'test-retail-license-record-v1',
+      'role:test-reviewer', ?, ?, ?, ?)
+  `).run(`${locationId}_retail_license_v1`, locationId, now, now - 60 * 60 * 1000, validThrough, now);
+  database.prepare(`
+    INSERT INTO retail_location_authority_reviews (
+      id, retail_location_id, authority_kind, authority_ref, evidence_ref,
+      reviewer_ref, reviewed_at, valid_from, valid_through, recorded_at
+    ) VALUES (?, ?, 'delivery_permit', 'permit_ref', 'test-delivery-permit-record-v1',
+      'role:test-reviewer', ?, ?, ?, ?)
+  `).run(`${locationId}_delivery_permit_v1`, locationId, now, now - 60 * 60 * 1000, validThrough, now);
+}
+
+function seedEmployeeEligibility(database, { id, employeeRef, now, validThrough }) {
+  database.prepare(`
+    INSERT INTO delivery_employee_eligibility_reviews (
+      id, employee_ref, role, age_21_verified_at, evidence_ref,
+      reviewer_ref, valid_from, valid_through, recorded_at
+    ) VALUES (?, ?, 'employee', ?, ?, 'role:test-reviewer', ?, ?, ?)
+  `).run(
+    id, employeeRef, now - 2 * 60 * 60 * 1000,
+    `test-age21-employment-${employeeRef}`,
+    now - 60 * 60 * 1000, validThrough, now
+  );
+}
+
+function mountainLocalDateTime(now, dayOffset, hour) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Denver",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(now + dayOffset * 24 * 60 * 60 * 1000)
+    .filter((part) => part.type !== "literal")
+    .map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}T${String(hour).padStart(2, "0")}:00:00`;
 }
 
 function recordInventoryReceipt(database, { lotId, supplierInvoiceRef, quantity, occurredAt }) {
@@ -2855,7 +3106,18 @@ function providerFetch(state, now) {
       return Response.json({
         id: "cs_test_checkout123",
         url: "https://checkout.stripe.com/c/pay/cs_test_checkout123",
+        client_reference_id: state.checkoutId,
+        metadata: { checkout_id: state.checkoutId, flow_id: state.flowId },
+        customer: "cus_checkout123",
+        payment_status: "unpaid",
+        mode: "payment",
+        status: "open",
+        livemode: false,
+        automatic_tax: { enabled: true, status: "complete" },
         currency: "usd",
+        amount_subtotal: 2500,
+        amount_total: 1720,
+        total_details: { amount_discount: 1000, amount_tax: 220 },
         expires_at: Number(form.get("expires_at"))
       });
     }

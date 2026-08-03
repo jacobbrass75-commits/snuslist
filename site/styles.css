@@ -98,6 +98,8 @@
     letter-spacing: -0.055em;
   }
 
+  .shop-mode-copy { max-width: 58ch; margin: 16px 0 0; color: rgb(7 17 14 / 66%); font-size: 0.82rem; line-height: 1.6; }
+
   .availability-pill {
     display: flex;
     align-items: center;
@@ -1365,6 +1367,7 @@
   }
 
   .text-button--dark { color: rgb(7 17 14 / 60%); }
+  .text-button:disabled { cursor: not-allowed; opacity: 0.42; }
 
   .modal {
     width: min(1180px, calc(100vw - 32px));
@@ -2441,9 +2444,14 @@
     .gate__actions .text-button { align-self: center; }
     .gate__stamp { margin-bottom: 28px; }
     .gate h1 { font-size: 3rem; }
+    .modal__intro { min-height: auto; padding: 48px 22px 28px; }
+    .modal__intro h2 { max-width: 12ch; font-size: clamp(2.35rem, 12vw, 3.2rem); }
+    .modal__intro > p:not(.kicker) { margin: 18px 0 22px; }
+    .signup-form { padding-top: 36px; }
     .form-grid--two,
     .form-grid--city { grid-template-columns: 1fr; }
-    .route-steps { grid-template-columns: 1fr; }
+    .route-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 24px; }
+    .route-steps li { min-height: 92px; padding: 12px 10px; align-items: flex-start; flex-direction: column; gap: 7px; font-size: 0.68rem; line-height: 1.35; }
     .catalog { grid-template-columns: 1fr; }
     .product-card { min-height: 350px; }
     .route-summary { padding: 24px 20px; }

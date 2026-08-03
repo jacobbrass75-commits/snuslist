@@ -79,7 +79,8 @@
       <div class="section-heading">
         <div>
           <p class="kicker">Current availability</p>
-          <h2 id="shop-title">Shop the verified drop.</h2>
+          <h2 id="shop-title">Check verified drop availability.</h2>
+          <p class="shop-mode-copy" id="shop-mode-copy">Private preview: no product is for sale, reservable, or chargeable from this page.</p>
         </div>
         <div class="shop-heading-actions">
           <p id="catalog-status" class="availability-pill" aria-live="polite">Checking the drop...</p>
@@ -91,12 +92,12 @@
         <div>
           <p class="kicker">Boulder delivery check</p>
           <h3>See whether your Boulder address is currently served.</h3>
-          <p>Enter a ZIP for an initial check. The full Boulder delivery address is verified securely during checkout, never on the waitlist.</p>
+          <p id="delivery-help">Enter a ZIP for an initial check. The full Boulder delivery address is verified securely during checkout, never on the waitlist.</p>
         </div>
         <form id="delivery-check-form" class="zip-form" novalidate>
           <label class="field field--compact">
             <span>Delivery ZIP</span>
-            <input name="postalCode" inputmode="numeric" autocomplete="postal-code" pattern="803[0-9]{2}" maxlength="5" required />
+            <input name="postalCode" inputmode="numeric" autocomplete="postal-code" pattern="803[0-9]{2}" maxlength="5" aria-describedby="delivery-help delivery-result" required />
           </label>
           <button class="button button--cream" type="submit">Check my ZIP</button>
           <p class="form-status" id="delivery-result" role="status"></p>
@@ -327,7 +328,7 @@
         <h2 id="age-title">Are you 21 or older?</h2>
         <p class="gate__lede">Snus Supply is intended only for adults 21+ who already use nicotine.</p>
         <label class="check-row">
-          <input id="age-confirm" name="ageConfirmed" type="checkbox" required />
+          <input id="age-confirm" name="ageConfirmed" type="checkbox" aria-describedby="age-error age-gate-note" required />
           <span>I confirm that I am at least 21 years old.</span>
         </label>
         <p class="form-error" id="age-error" role="alert"></p>
@@ -335,7 +336,7 @@
           <button class="button button--cream" type="submit">Enter site</button>
           <a class="text-button" id="leave-site" href="./under-21.html" rel="noreferrer">I am under 21</a>
         </div>
-        <p class="microcopy">This gate is not identity verification. Purchase requires a separate verified check.</p>
+        <p class="microcopy" id="age-gate-note">This gate is not identity verification. Purchase requires a separate verified check.</p>
       </form>
     </dialog>
 
@@ -412,7 +413,7 @@
       <aside class="route-summary route-summary--cart">
         <div class="route-summary__top">
           <div><p class="kicker">Cart</p><strong id="route-count">0 items</strong></div>
-          <button class="text-button text-button--dark" id="clear-route" type="button">Clear</button>
+          <button class="text-button text-button--dark" id="clear-route" type="button" disabled>Clear</button>
         </div>
         <div class="promo-note" id="route-offer" hidden><span>BOGO</span><p id="route-offer-copy"></p></div>
         <section class="monthly-choice" id="monthly-choice" hidden aria-labelledby="monthly-choice-title">
@@ -466,7 +467,7 @@
           </form>
           <div id="checkout-turnstile-container" class="turnstile-container" role="group" aria-label="Secure checkout verification" aria-describedby="checkout-note" tabindex="-1" hidden></div>
         </section>
-        <button class="button button--cream button--wide" id="checkout-button" type="submit" form="checkout-details-form" disabled>Checkout unavailable</button>
+        <button class="button button--cream button--wide" id="checkout-button" type="submit" form="checkout-details-form" aria-describedby="checkout-note" disabled>Checkout unavailable</button>
         <p class="checkout-note" id="checkout-note" aria-live="polite">Checkout remains off until every launch control is active.</p>
       </aside>
     </dialog>

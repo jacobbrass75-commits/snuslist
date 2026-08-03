@@ -747,7 +747,13 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   const scheduleResponse = await callApi(worker, env, `/api/v1/internal/deliveries/${renewalOrder.deliveryId}/transitions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
-    body: { action: "schedule", employeeRef: "driver-monthly-1", scheduledAt: Date.now() + 60 * 60 * 1000 }
+    body: {
+      action: "schedule",
+      employeeRef: "driver-monthly-1",
+      scheduledAt: Date.now() + 60 * 60 * 1000,
+      nonEventConfirmed: true,
+      nonEventEvidenceRef: "test-subscription-non-event-review-0001"
+    }
   });
   assert.equal(scheduleResponse.status, 200, await scheduleResponse.clone().text());
   assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(renewalOrder.deliveryId).status, "scheduled");
@@ -755,9 +761,12 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   native.prepare(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
     ) VALUES ('route_slot_2', 'zone_1', ?, ?, ?, 1, 'open', 'driver-monthly-1',
-      'route_evidence_2', 'subscription-route-slot-0002', ?, ?)
+      'route_evidence_2', 'subscription-route-slot-0002', ?, ?,
+      'subscription_employee_driver_monthly_1_v1', 'subscription_location_1_retail_license_v1',
+      'subscription_location_1_delivery_permit_v1')
   `).run(now + 3 * 24 * 60 * 60 * 1000, now + 3 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000, now + 2 * 24 * 60 * 60 * 1000, now, now);
   native.prepare(`
     INSERT INTO inventory_lots (
@@ -1156,6 +1165,13 @@ function seedSubscriptionCommerce(database, now) {
       delivery_permit_ref, delivery_permit_expires_at, created_at, updated_at
     ) VALUES ('location_1', 'Snus Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
   `).run(through, through, now, now);
+  seedSubscriptionLocationAuthorityEvidence(database, { locationId: "location_1", now, validThrough: through });
+  seedSubscriptionEmployeeEligibility(database, {
+    id: "subscription_employee_driver_monthly_1_v1",
+    employeeRef: "driver-monthly-1",
+    now,
+    validThrough: through
+  });
   database.prepare(`
     INSERT INTO delivery_zones (
       id, retail_location_id, postal_code, locality, zone_version, status,
@@ -1167,9 +1183,12 @@ function seedSubscriptionCommerce(database, now) {
   database.prepare(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
     ) VALUES ('route_slot_1', 'zone_1', ?, ?, ?, 2, 'open', 'driver-monthly-1',
-      'route_evidence_1', 'subscription-route-slot-0001', ?, ?)
+      'route_evidence_1', 'subscription-route-slot-0001', ?, ?,
+      'subscription_employee_driver_monthly_1_v1', 'subscription_location_1_retail_license_v1',
+      'subscription_location_1_delivery_permit_v1')
   `).run(now + 2 * 24 * 60 * 60 * 1000, now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000, now + 24 * 60 * 60 * 1000, now, now);
   const controls = [
     "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog", "product_media_rights",
@@ -1242,6 +1261,40 @@ function seedSubscriptionCommerce(database, now) {
       'operator:route-desk', ?, ?
     )
   `).run(now, now);
+}
+
+function seedSubscriptionLocationAuthorityEvidence(database, { locationId, now, validThrough }) {
+  database.prepare(`
+    INSERT INTO retail_location_authority_reviews (
+      id, retail_location_id, authority_kind, authority_ref, evidence_ref,
+      reviewer_ref, reviewed_at, valid_from, valid_through, recorded_at
+    ) VALUES (?, ?, 'retail_license', 'license_ref', 'test-subscription-retail-license-v1',
+      'role:test-reviewer', ?, ?, ?, ?)
+  `).run(`subscription_${locationId}_retail_license_v1`, locationId, now, now - 60 * 60 * 1000, validThrough, now);
+  database.prepare(`
+    INSERT INTO retail_location_authority_reviews (
+      id, retail_location_id, authority_kind, authority_ref, evidence_ref,
+      reviewer_ref, reviewed_at, valid_from, valid_through, recorded_at
+    ) VALUES (?, ?, 'delivery_permit', 'permit_ref', 'test-subscription-delivery-permit-v1',
+      'role:test-reviewer', ?, ?, ?, ?)
+  `).run(`subscription_${locationId}_delivery_permit_v1`, locationId, now, now - 60 * 60 * 1000, validThrough, now);
+}
+
+function seedSubscriptionEmployeeEligibility(database, { id, employeeRef, now, validThrough }) {
+  database.prepare(`
+    INSERT INTO delivery_employee_eligibility_reviews (
+      id, employee_ref, role, age_21_verified_at, evidence_ref,
+      reviewer_ref, valid_from, valid_through, recorded_at
+    ) VALUES (?, ?, 'employee', ?, ?, 'role:test-reviewer', ?, ?, ?)
+  `).run(
+    id,
+    employeeRef,
+    now - 2 * 60 * 60 * 1000,
+    `test-subscription-age21-employment-${employeeRef}`,
+    now - 60 * 60 * 1000,
+    validThrough,
+    now
+  );
 }
 
 function subscriptionProviderFetch(state, now) {
@@ -1332,7 +1385,18 @@ function subscriptionProviderFetch(state, now) {
       return Response.json({
         id: "cs_test_monthly123",
         url: "https://checkout.stripe.com/c/pay/cs_test_monthly123",
+        client_reference_id: state.checkoutId,
+        metadata: { checkout_id: state.checkoutId, flow_id: state.flowId },
+        customer: "cus_monthly123",
+        payment_status: "unpaid",
+        mode: "subscription",
+        status: "open",
+        livemode: false,
+        automatic_tax: { enabled: true, status: null },
         currency: "usd",
+        amount_subtotal: 2300,
+        amount_total: 2484,
+        total_details: { amount_discount: 0, amount_tax: 184 },
         expires_at: Number(state.checkoutForm.get("expires_at"))
       });
     }

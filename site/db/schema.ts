@@ -132,6 +132,93 @@ export const retailLocations = sqliteTable(
   ]
 );
 
+export const retailLocationAuthorityReviews = sqliteTable(
+  "retail_location_authority_reviews",
+  {
+    id: text("id").primaryKey(),
+    retailLocationId: text("retail_location_id").notNull().references(() => retailLocations.id, { onDelete: "restrict" }),
+    authorityKind: text("authority_kind").notNull(),
+    authorityRef: text("authority_ref").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    reviewerRef: text("reviewer_ref").notNull(),
+    reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }).notNull(),
+    validFrom: integer("valid_from", { mode: "timestamp_ms" }).notNull(),
+    validThrough: integer("valid_through", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    index("idx_location_authority_validity").on(table.retailLocationId, table.authorityKind, table.validFrom, table.validThrough),
+    check("ck_location_authority_kind", sql`${table.authorityKind} IN ('retail_license', 'delivery_permit')`),
+    check("ck_location_authority_ref", sql`length(trim(${table.authorityRef})) BETWEEN 4 AND 200`),
+    check("ck_location_authority_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`),
+    check("ck_location_authority_reviewer", sql`length(trim(${table.reviewerRef})) BETWEEN 4 AND 100`),
+    check("ck_location_authority_window", sql`${table.reviewedAt} > 0 AND ${table.validFrom} > 0 AND ${table.validThrough} > ${table.validFrom} AND ${table.recordedAt} >= ${table.reviewedAt}`)
+  ]
+);
+
+export const retailLocationAuthorityRevocations = sqliteTable(
+  "retail_location_authority_revocations",
+  {
+    id: text("id").primaryKey(),
+    authorityReviewId: text("authority_review_id").notNull().references(() => retailLocationAuthorityReviews.id, { onDelete: "restrict" }),
+    revokedAt: integer("revoked_at", { mode: "timestamp_ms" }).notNull(),
+    reasonCode: text("reason_code").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    recordedByRef: text("recorded_by_ref").notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_location_authority_revocation").on(table.authorityReviewId),
+    check("ck_location_authority_revocation_reason", sql`length(trim(${table.reasonCode})) BETWEEN 3 AND 80`),
+    check("ck_location_authority_revocation_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`),
+    check("ck_location_authority_revocation_actor", sql`length(trim(${table.recordedByRef})) BETWEEN 4 AND 100`),
+    check("ck_location_authority_revocation_time", sql`${table.revokedAt} > 0 AND ${table.recordedAt} >= ${table.revokedAt}`)
+  ]
+);
+
+export const deliveryEmployeeEligibilityReviews = sqliteTable(
+  "delivery_employee_eligibility_reviews",
+  {
+    id: text("id").primaryKey(),
+    employeeRef: text("employee_ref").notNull(),
+    role: text("role").notNull(),
+    age21VerifiedAt: integer("age_21_verified_at", { mode: "timestamp_ms" }).notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    reviewerRef: text("reviewer_ref").notNull(),
+    validFrom: integer("valid_from", { mode: "timestamp_ms" }).notNull(),
+    validThrough: integer("valid_through", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    index("idx_employee_eligibility_validity").on(table.employeeRef, table.validFrom, table.validThrough),
+    check("ck_employee_eligibility_ref", sql`length(trim(${table.employeeRef})) BETWEEN 2 AND 80`),
+    check("ck_employee_eligibility_role", sql`${table.role} IN ('owner', 'employee')`),
+    check("ck_employee_eligibility_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`),
+    check("ck_employee_eligibility_reviewer", sql`length(trim(${table.reviewerRef})) BETWEEN 4 AND 100`),
+    check("ck_employee_eligibility_window", sql`${table.age21VerifiedAt} > 0 AND ${table.validFrom} >= ${table.age21VerifiedAt} AND ${table.validThrough} > ${table.validFrom} AND ${table.recordedAt} >= ${table.age21VerifiedAt}`)
+  ]
+);
+
+export const deliveryEmployeeEligibilityRevocations = sqliteTable(
+  "delivery_employee_eligibility_revocations",
+  {
+    id: text("id").primaryKey(),
+    eligibilityReviewId: text("eligibility_review_id").notNull().references(() => deliveryEmployeeEligibilityReviews.id, { onDelete: "restrict" }),
+    revokedAt: integer("revoked_at", { mode: "timestamp_ms" }).notNull(),
+    reasonCode: text("reason_code").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    recordedByRef: text("recorded_by_ref").notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_employee_eligibility_revocation").on(table.eligibilityReviewId),
+    check("ck_employee_eligibility_revocation_reason", sql`length(trim(${table.reasonCode})) BETWEEN 3 AND 80`),
+    check("ck_employee_eligibility_revocation_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`),
+    check("ck_employee_eligibility_revocation_actor", sql`length(trim(${table.recordedByRef})) BETWEEN 4 AND 100`),
+    check("ck_employee_eligibility_revocation_time", sql`${table.revokedAt} > 0 AND ${table.recordedAt} >= ${table.revokedAt}`)
+  ]
+);
+
 export const deliveryZones = sqliteTable(
   "delivery_zones",
   {
@@ -169,6 +256,9 @@ export const deliveryRouteSlots = sqliteTable(
     stopCapacity: integer("stop_capacity").notNull(),
     status: text("status").notNull().default("draft"),
     assignedEmployeeRef: text("assigned_employee_ref").notNull(),
+    employeeEligibilityId: text("employee_eligibility_id").references(() => deliveryEmployeeEligibilityReviews.id, { onDelete: "restrict" }),
+    retailLicenseEvidenceId: text("retail_license_evidence_id").references(() => retailLocationAuthorityReviews.id, { onDelete: "restrict" }),
+    deliveryPermitEvidenceId: text("delivery_permit_evidence_id").references(() => retailLocationAuthorityReviews.id, { onDelete: "restrict" }),
     evidenceRef: text("evidence_ref").notNull(),
     idempotencyKey: text("idempotency_key").notNull(),
     ...timestamps
@@ -860,6 +950,7 @@ export const deliveries = sqliteTable(
     recipientAgeCheckedAt: integer("recipient_age_checked_at", { mode: "timestamp_ms" }),
     addressVerifiedAt: integer("address_verified_at", { mode: "timestamp_ms" }),
     idTypeChecked: text("id_type_checked"),
+    nonEventReviewId: text("non_event_review_id").references((): AnySQLiteColumn => deliveryNonEventReviews.id, { onDelete: "restrict" }),
     status: text("status").notNull().default("pending"),
     failedReason: text("failed_reason"),
     deliveryAddressCipher: text("delivery_address_cipher").notNull(),
@@ -873,6 +964,70 @@ export const deliveries = sqliteTable(
     uniqueIndex("uq_deliveries_invoice").on(table.invoiceNumber),
     index("idx_deliveries_status_scheduled").on(table.status, table.scheduledAt),
     check("ck_deliveries_status", sql`${table.status} IN ('pending', 'scheduled', 'out_for_delivery', 'delivered', 'failed', 'cancelled')`)
+  ]
+);
+
+export const deliveryNonEventReviews = sqliteTable(
+  "delivery_non_event_reviews",
+  {
+    id: text("id").primaryKey(),
+    deliveryId: text("delivery_id").notNull().references(() => deliveries.id, { onDelete: "restrict" }),
+    routeSlotId: text("route_slot_id").notNull().references(() => deliveryRouteSlots.id, { onDelete: "restrict" }),
+    decision: text("decision").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    addressEvidenceDigest: text("address_evidence_digest").notNull(),
+    reviewedByRef: text("reviewed_by_ref").notNull(),
+    reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }).notNull(),
+    validThrough: integer("valid_through", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    index("idx_non_event_delivery_review").on(table.deliveryId, table.routeSlotId, table.reviewedAt),
+    check("ck_non_event_decision", sql`${table.decision} IN ('non_event', 'event', 'unverified')`),
+    check("ck_non_event_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`),
+    check("ck_non_event_address_digest", sql`length(${table.addressEvidenceDigest}) = 64 AND ${table.addressEvidenceDigest} NOT GLOB '*[^a-f0-9]*'`),
+    check("ck_non_event_reviewer", sql`length(trim(${table.reviewedByRef})) BETWEEN 4 AND 100`),
+    check("ck_non_event_window", sql`${table.reviewedAt} > 0 AND ${table.validThrough} > ${table.reviewedAt} AND ${table.recordedAt} >= ${table.reviewedAt}`)
+  ]
+);
+
+export const deliveryComplianceSnapshots = sqliteTable(
+  "delivery_compliance_snapshots",
+  {
+    id: text("id").primaryKey(),
+    deliveryId: text("delivery_id").notNull().references(() => deliveries.id, { onDelete: "restrict" }),
+    orderId: text("order_id").notNull().references(() => orders.id, { onDelete: "restrict" }),
+    routeSlotId: text("route_slot_id").notNull().references(() => deliveryRouteSlots.id, { onDelete: "restrict" }),
+    originRetailLocationId: text("origin_retail_location_id").notNull().references(() => retailLocations.id, { onDelete: "restrict" }),
+    orderReceivedChannel: text("order_received_channel").notNull(),
+    orderReceivedAt: integer("order_received_at", { mode: "timestamp_ms" }).notNull(),
+    invoiceNumber: text("invoice_number").notNull(),
+    retailLicenseEvidenceId: text("retail_license_evidence_id").notNull().references(() => retailLocationAuthorityReviews.id, { onDelete: "restrict" }),
+    deliveryPermitEvidenceId: text("delivery_permit_evidence_id").notNull().references(() => retailLocationAuthorityReviews.id, { onDelete: "restrict" }),
+    employeeEligibilityId: text("employee_eligibility_id").notNull().references(() => deliveryEmployeeEligibilityReviews.id, { onDelete: "restrict" }),
+    scheduledNonEventReviewId: text("scheduled_non_event_review_id").notNull().references(() => deliveryNonEventReviews.id, { onDelete: "restrict" }),
+    handoffEmployeeRef: text("handoff_employee_ref").notNull(),
+    handoffNonEventConfirmedAt: integer("handoff_non_event_confirmed_at", { mode: "timestamp_ms" }).notNull(),
+    handoffNonEventEvidenceRef: text("handoff_non_event_evidence_ref").notNull(),
+    deliveredAt: integer("delivered_at", { mode: "timestamp_ms" }).notNull(),
+    idTypeChecked: text("id_type_checked").notNull(),
+    addressEvidenceDigest: text("address_evidence_digest").notNull(),
+    addressPiiKeyVersion: integer("address_pii_key_version").notNull(),
+    recordedByRef: text("recorded_by_ref").notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_delivery_compliance_snapshot").on(table.deliveryId),
+    uniqueIndex("uq_delivery_compliance_invoice").on(table.invoiceNumber),
+    index("idx_delivery_compliance_order").on(table.orderId, table.deliveredAt),
+    check("ck_delivery_compliance_channel", sql`${table.orderReceivedChannel} IN ('web_checkout', 'subscription_renewal')`),
+    check("ck_delivery_compliance_invoice", sql`length(trim(${table.invoiceNumber})) BETWEEN 4 AND 100`),
+    check("ck_delivery_compliance_employee", sql`length(trim(${table.handoffEmployeeRef})) BETWEEN 2 AND 80`),
+    check("ck_delivery_compliance_non_event_evidence", sql`length(trim(${table.handoffNonEventEvidenceRef})) BETWEEN 8 AND 200`),
+    check("ck_delivery_compliance_id_type", sql`${table.idTypeChecked} IN ('driver_license', 'state_id', 'passport', 'military_id')`),
+    check("ck_delivery_compliance_address_digest", sql`length(${table.addressEvidenceDigest}) = 64 AND ${table.addressEvidenceDigest} NOT GLOB '*[^a-f0-9]*'`),
+    check("ck_delivery_compliance_times", sql`${table.orderReceivedAt} > 0 AND ${table.deliveredAt} >= ${table.orderReceivedAt} AND ${table.handoffNonEventConfirmedAt} = ${table.deliveredAt} AND ${table.recordedAt} >= ${table.deliveredAt}`),
+    check("ck_delivery_compliance_pii_key", sql`${table.addressPiiKeyVersion} > 0`)
   ]
 );
 

@@ -215,9 +215,28 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     SELECT zone.id, slot.id AS route_slot_id, slot.starts_at, slot.ends_at, slot.cutoff_at
     FROM delivery_zones zone
     JOIN delivery_route_slots slot ON slot.zone_id = zone.id
+    JOIN retail_locations route_location ON route_location.id = zone.retail_location_id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+    JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
     WHERE zone.retail_location_id = ? AND zone.status = 'active' AND zone.effective_at <= ?
       AND (zone.expires_at IS NULL OR zone.expires_at > ?)
       AND slot.ends_at <= ? AND slot.assigned_employee_ref IN (${employeeRefs.map(() => "?").join(",")})
+      AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+      AND employee.age_21_verified_at <= slot.starts_at
+      AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+        WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+      AND license.retail_location_id = route_location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = route_location.license_ref
+      AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+      AND permit.retail_location_id = route_location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = route_location.delivery_permit_ref
+      AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
       AND (
         (? IS NOT NULL AND EXISTS (
           SELECT 1 FROM delivery_route_reservations reservation
@@ -420,14 +439,36 @@ export async function createDeliveryGrant(request, env) {
     `delivery-input:${flow.id}:${JSON.stringify(details)}`,
     env.CHECKOUT_HMAC_KEY
   );
+  const employeeRefs = deliveryEmployeeRefs(env);
   const reusableGrant = await env.DB.prepare(`
     SELECT grant.*, slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at
     FROM verification_grants grant
     JOIN delivery_route_slots slot ON slot.id = grant.route_slot_id
+    JOIN delivery_zones route_zone ON route_zone.id = slot.zone_id AND route_zone.id = grant.zone_id
+    JOIN retail_locations location ON location.id = route_zone.retail_location_id AND location.id = grant.retail_location_id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+    JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
     WHERE grant.flow_id = ? AND grant.kind = 'delivery' AND grant.status = 'verified'
       AND grant.input_digest = ? AND grant.expires_at > ?
+      AND slot.assigned_employee_ref IN (${employeeRefs.map(() => "?").join(",")})
+      AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+      AND employee.age_21_verified_at <= slot.starts_at
+      AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+        WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+      AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = location.license_ref
+      AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+      AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = location.delivery_permit_ref
+      AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
     ORDER BY grant.verified_at DESC, grant.rowid DESC LIMIT 1
-  `).bind(flow.id, inputDigest, now + SESSION_TTL_MS).first();
+  `).bind(flow.id, inputDigest, now + SESSION_TTL_MS, ...employeeRefs).first();
   if (reusableGrant) {
     const verifiedDelivery = JSON.parse(await decryptText(
       reusableGrant.payload_cipher,
@@ -490,13 +531,33 @@ export async function createDeliveryGrant(request, env) {
   const routeSlots = await env.DB.prepare(`
     SELECT slot.id, slot.starts_at, slot.ends_at, slot.cutoff_at, slot.assigned_employee_ref
     FROM delivery_route_slots slot
+    JOIN delivery_zones route_zone ON route_zone.id = slot.zone_id
+    JOIN retail_locations location ON location.id = route_zone.retail_location_id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+    JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
     WHERE slot.zone_id = ? AND slot.status = 'open'
       AND slot.cutoff_at >= ? AND slot.starts_at > ?
+      AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+      AND employee.age_21_verified_at <= slot.starts_at
+      AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+        WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+      AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = location.license_ref
+      AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+      AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = location.delivery_permit_ref
+      AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
       AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
         WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
     ORDER BY slot.starts_at LIMIT 12
   `).bind(zone.id, expiresAt + RESERVATION_GRACE_MS, expiresAt + RESERVATION_GRACE_MS).all();
-  const eligibleEmployees = new Set(deliveryEmployeeRefs(env));
+  const eligibleEmployees = new Set(employeeRefs);
   const routeSlot = (routeSlots.results || []).find((slot) => eligibleEmployees.has(slot.assigned_employee_ref));
   if (!routeSlot) throw httpError(409, "route_capacity_unavailable", "No attended Boulder route has capacity inside this checkout window. Try again later.");
   const payload = { ...details, address: normalized };
@@ -1056,6 +1117,9 @@ export async function createPaymentSession(request, env) {
       if (/route_capacity_unavailable/i.test(message)) {
         throw httpError(409, "route_capacity_unavailable", "That attended route just filled. Verify the delivery address again for another route.");
       }
+      if (/route_compliance_evidence_unavailable/i.test(message)) {
+        throw httpError(409, "route_compliance_evidence_unavailable", "That attended route's employee, retail-license, or delivery-permit evidence changed. Verify the delivery address again.");
+      }
       if (/uq_checkout_member_payable|checkout_attempts\.member_id/i.test(message)) {
         throw httpError(409, "member_checkout_active", "This membership already has a payment checkout in progress. Resume it or wait for payment reconciliation to finish.");
       }
@@ -1195,6 +1259,9 @@ export async function createPaymentSession(request, env) {
 function preparedSessionFromAttempt(attempt) {
   return {
     provider: "stripe",
+    checkoutId: attempt.id,
+    flowId: attempt.flow_id,
+    mode: attempt.mode,
     customerRef: attempt.provider_customer_ref,
     requestBody: attempt.provider_session_request,
     idempotencyKey: attempt.provider_session_idempotency_key,
@@ -3066,8 +3133,13 @@ function checkoutSessionIdentityMatches(session, checkoutId, env) {
 }
 
 async function closeFailedCheckout(event, env) {
-  const session = event.data.object;
-  let attempt = await env.DB.prepare("SELECT id, flow_id FROM checkout_attempts WHERE payment_provider = 'stripe' AND provider_session_id = ?")
+  const eventSession = event.data.object;
+  const session = await paymentAdapter(env).retrieveSession(eventSession.id);
+  if (providerString(session?.id) !== eventSession.id) throw codedError("failed_checkout_session_mismatch");
+  let attempt = await env.DB.prepare(`
+    SELECT id, flow_id, provider_customer_ref, mode
+    FROM checkout_attempts WHERE payment_provider = 'stripe' AND provider_session_id = ?
+  `)
     .bind(session.id).first();
   if (!attempt) {
     const checkoutId = session.metadata?.checkout_id || session.client_reference_id;
@@ -3077,19 +3149,27 @@ async function closeFailedCheckout(event, env) {
       typeof session.metadata?.flow_id === "string"
     ) {
       const candidate = await env.DB.prepare(`
-        SELECT id, flow_id, provider_session_id FROM checkout_attempts
+        SELECT id, flow_id, provider_session_id, provider_customer_ref, mode FROM checkout_attempts
         WHERE id = ? AND payment_provider = 'stripe' AND status IN ('creating', 'created')
       `).bind(checkoutId).first();
+      const sessionCustomer = providerString(session.customer);
       if (
         candidate && candidate.flow_id === session.metadata.flow_id &&
-        (!candidate.provider_session_id || candidate.provider_session_id === session.id)
+        (!candidate.provider_session_id || candidate.provider_session_id === session.id) &&
+        /^cus_[A-Za-z0-9]+$/.test(String(sessionCustomer || "")) &&
+        (!candidate.provider_customer_ref || candidate.provider_customer_ref === sessionCustomer) &&
+        session.mode === (candidate.mode === "subscription" ? "subscription" : "payment") &&
+        session.currency === "usd" &&
+        Boolean(session.livemode) === (env.PAYMENT_EXPECT_LIVEMODE === "true")
       ) {
         const recovered = await env.DB.prepare(`
           UPDATE checkout_attempts
-          SET provider_session_id = ?, provider_session_phase = 'session_created', provider_last_error_code = NULL, updated_at = ?
+          SET provider_session_id = ?, provider_customer_ref = COALESCE(provider_customer_ref, ?),
+            provider_session_phase = 'session_created', provider_last_error_code = NULL, updated_at = ?
           WHERE id = ? AND status IN ('creating', 'created') AND (provider_session_id IS NULL OR provider_session_id = ?)
-        `).bind(session.id, Date.now(), candidate.id, session.id).run();
-        if (Number(recovered.meta?.changes || 0) === 1) attempt = candidate;
+            AND (provider_customer_ref IS NULL OR provider_customer_ref = ?)
+        `).bind(session.id, sessionCustomer, Date.now(), candidate.id, session.id, sessionCustomer).run();
+        if (Number(recovered.meta?.changes || 0) === 1) attempt = { ...candidate, provider_customer_ref: sessionCustomer };
       }
     }
   }
@@ -3097,6 +3177,23 @@ async function closeFailedCheckout(event, env) {
     await env.DB.prepare("UPDATE payment_events SET status = 'ignored', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(Date.now(), event.id).run();
     return;
+  }
+  const sessionCustomer = providerString(session.customer);
+  if (
+    !checkoutSessionIdentityMatches(session, attempt.id, env) ||
+    session.metadata?.flow_id !== attempt.flow_id ||
+    !/^cus_[A-Za-z0-9]+$/.test(String(sessionCustomer || "")) ||
+    sessionCustomer !== attempt.provider_customer_ref ||
+    session.mode !== (attempt.mode === "subscription" ? "subscription" : "payment") ||
+    session.currency !== "usd"
+  ) throw codedError("failed_checkout_identity_mismatch");
+  if (session.payment_status === "paid") {
+    await markPaidException(attempt.id, event.id, "payment_confirmed_during_failure_reconciliation", env, session);
+    return;
+  }
+  const expectedStatus = event.type === "checkout.session.expired" ? "expired" : "complete";
+  if (session.payment_status !== "unpaid" || session.status !== expectedStatus) {
+    throw codedError("failed_checkout_not_terminal");
   }
   const now = Date.now();
   await env.DB.batch([
@@ -3696,13 +3793,34 @@ async function requireVerifiedGrants(flowId, env, grantValidThrough, operational
   if (age.provider !== env.AGE_VERIFICATION_PROVIDER || delivery.provider !== env.DELIVERY_VERIFICATION_PROVIDER) {
     throw httpError(428, "verification_provider_changed", "Verification settings changed. Verify again.");
   }
+  const employeeRefs = deliveryEmployeeRefs(env);
+  if (!employeeRefs.length) throw httpError(428, "delivery_grant_expired", "The delivery route changed. Verify the address again.");
   const zone = await env.DB.prepare(`
     SELECT zone.id FROM delivery_zones zone
     JOIN retail_locations location ON location.id = zone.retail_location_id
     JOIN delivery_route_slots slot ON slot.id = ? AND slot.zone_id = zone.id
+    JOIN delivery_employee_eligibility_reviews employee ON employee.id = slot.employee_eligibility_id
+    JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
+    JOIN retail_location_authority_reviews permit ON permit.id = slot.delivery_permit_evidence_id
     WHERE zone.id = ? AND zone.status = 'active' AND zone.effective_at <= ?
       AND (zone.expires_at IS NULL OR zone.expires_at > ?)
       AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
+      AND slot.assigned_employee_ref IN (${employeeRefs.map(() => "?").join(",")})
+      AND employee.employee_ref = slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+      AND employee.age_21_verified_at <= slot.starts_at
+      AND employee.valid_from <= slot.starts_at AND employee.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+        WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= slot.ends_at)
+      AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+      AND license.authority_ref = location.license_ref
+      AND license.valid_from <= slot.starts_at AND license.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= slot.ends_at)
+      AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+      AND permit.authority_ref = location.delivery_permit_ref
+      AND permit.valid_from <= slot.starts_at AND permit.valid_through > slot.ends_at
+      AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+        WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= slot.ends_at)
       AND (
         EXISTS (
           SELECT 1 FROM checkout_attempts checkout
@@ -3718,6 +3836,7 @@ async function requireVerifiedGrants(flowId, env, grantValidThrough, operational
       )
   `).bind(
     delivery.route_slot_id, delivery.zone_id, Date.now(), operationalThrough, operationalThrough, operationalThrough,
+    ...employeeRefs,
     flowId, grantValidThrough + RESERVATION_GRACE_MS, grantValidThrough + RESERVATION_GRACE_MS
   ).first();
   if (!zone) throw httpError(428, "delivery_grant_expired", "The delivery route changed. Verify the address again.");
@@ -3839,6 +3958,9 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
         AND route_reservation.slot_id = checkout.route_slot_id
       JOIN delivery_route_slots route_slot ON route_slot.id = checkout.route_slot_id
         AND route_slot.zone_id = zone.id
+      JOIN delivery_employee_eligibility_reviews employee ON employee.id = route_slot.employee_eligibility_id
+      JOIN retail_location_authority_reviews license ON license.id = route_slot.retail_license_evidence_id
+      JOIN retail_location_authority_reviews permit ON permit.id = route_slot.delivery_permit_evidence_id
       WHERE checkout.id = ? AND checkout.status = 'created'
         AND location.status = 'active'
         AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
@@ -3847,6 +3969,21 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
         AND route_reservation.status = 'held' AND route_reservation.hold_expires_at >= ?
         AND route_slot.status IN ('open', 'closed') AND route_slot.starts_at > ?
         AND route_slot.assigned_employee_ref IN (${employeeRefs.map(() => "?").join(",")})
+        AND employee.employee_ref = route_slot.assigned_employee_ref AND employee.role IN ('owner', 'employee')
+        AND employee.age_21_verified_at <= route_slot.starts_at
+        AND employee.valid_from <= route_slot.starts_at AND employee.valid_through > route_slot.ends_at
+        AND NOT EXISTS (SELECT 1 FROM delivery_employee_eligibility_revocations revoked
+          WHERE revoked.eligibility_review_id = employee.id AND revoked.revoked_at <= route_slot.ends_at)
+        AND license.retail_location_id = location.id AND license.authority_kind = 'retail_license'
+        AND license.authority_ref = location.license_ref
+        AND license.valid_from <= route_slot.starts_at AND license.valid_through > route_slot.ends_at
+        AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+          WHERE revoked.authority_review_id = license.id AND revoked.revoked_at <= route_slot.ends_at)
+        AND permit.retail_location_id = location.id AND permit.authority_kind = 'delivery_permit'
+        AND permit.authority_ref = location.delivery_permit_ref
+        AND permit.valid_from <= route_slot.starts_at AND permit.valid_through > route_slot.ends_at
+        AND NOT EXISTS (SELECT 1 FROM retail_location_authority_revocations revoked
+          WHERE revoked.authority_review_id = permit.id AND revoked.revoked_at <= route_slot.ends_at)
         AND EXISTS (SELECT 1 FROM checkout_lines WHERE checkout_id = checkout.id)
         AND NOT EXISTS (
           SELECT 1

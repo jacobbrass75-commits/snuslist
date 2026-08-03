@@ -274,6 +274,13 @@
       "when": 1785769000000,
       "tag": "0038_delivery_operating_controls",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1785770000000,
+      "tag": "0039_delivery_compliance_evidence",
+      "breakpoints": true
     }
   ]
 }

@@ -38,10 +38,10 @@ test("the hosted Drizzle journal covers every checked-in migration in order", ()
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 39);
+  assert.equal(migrations.length, 40);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 46);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 52);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.equal(database.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").get().commerce_paused, 1);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
@@ -58,8 +58,13 @@ test("all D1 migrations apply cleanly with integrity and foreign keys intact", (
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_waitlist_boulder_insert'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_delivery_handoff_retention_guard_update'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_delivery_operating_controls_before_transition'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_delivery_snapshot_required_before_handoff'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'view' AND name = 'current_catalog_authority'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'catalog_authority_reviews'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_employee_eligibility_reviews'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'retail_location_authority_reviews'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_non_event_reviews'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_compliance_snapshots'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'inventory_lot_receipts'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_slot_transitions'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_reassignments'").get()?.ok, 1);
@@ -343,7 +348,8 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0031_boulder_service_boundary.sql", "0032_evidenced_route_reassignment.sql",
     "0033_unmaterialized_exception_financials.sql", "0034_two_phase_order_status_reissue.sql",
     "0035_two_phase_subscription_manage_reissue.sql", "0036_delivery_handoff_retention.sql",
-    "0037_exact_product_authority_reviews.sql", "0038_delivery_operating_controls.sql"
+    "0037_exact_product_authority_reviews.sql", "0038_delivery_operating_controls.sql",
+    "0039_delivery_compliance_evidence.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at, active, authority_review_id
@@ -374,16 +380,24 @@ test("subscription migration preserves a historical order, item, and delivery wi
   database.exec(`
     INSERT INTO compliance_controls VALUES ('delivery_employee_eligibility', 1, 'CO', 'evidence_employee_eligibility', 1, 9999999999999, 1, 1);
     INSERT INTO compliance_controls VALUES ('non_event_delivery', 1, 'CO', 'evidence_non_event_delivery', 1, 9999999999999, 1, 1);
-    UPDATE deliveries SET status = 'out_for_delivery', updated_at = 4 WHERE id = 'delivery_record_history';
+  `);
+  assert.deepEqual({ ...database.prepare(`
+    SELECT route_slot_id, non_event_review_id FROM deliveries WHERE id = 'delivery_record_history'
+  `).get() }, { route_slot_id: null, non_event_review_id: null });
+  assert.throws(
+    () => database.exec("UPDATE deliveries SET status = 'out_for_delivery', updated_at = 4 WHERE id = 'delivery_record_history'"),
+    /delivery_compliance_evidence_unavailable/
+  );
+  database.exec(`
     UPDATE orders SET status = 'refunded', refunded_amount = total_amount, updated_at = 5 WHERE id = 'order_history';
     UPDATE deliveries SET status = 'cancelled', updated_at = 6 WHERE id = 'delivery_record_history';
   `);
   assert.equal(database.prepare("SELECT status FROM orders WHERE id = 'order_history'").get().status, "refunded");
   assert.equal(database.prepare("SELECT status FROM deliveries WHERE id = 'delivery_record_history'").get().status, "cancelled");
   assert.equal(database.prepare(`
-    SELECT actor_ref FROM audit_events
+    SELECT COUNT(*) AS count FROM audit_events
     WHERE object_ref = 'order_history' AND action = 'delivery.out_for_delivery'
-  `).get().actor_ref, "operator:route-desk");
+  `).get().count, 0);
   assert.equal(database.prepare(`
     SELECT actor_ref FROM audit_events
     WHERE object_ref = 'order_history' AND action = 'delivery.cancelled'
@@ -803,29 +817,64 @@ test("attended route slots enforce capacity, driver separation, and immutable ho
   const { native: database } = createMigratedD1();
   database.exec(`
     INSERT INTO retail_locations VALUES ('loc_route', 'Snus Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
+    INSERT INTO retail_location_authority_reviews (
+      id, retail_location_id, authority_kind, authority_ref, evidence_ref, reviewer_ref,
+      reviewed_at, valid_from, valid_through, recorded_at
+    ) VALUES ('route_license_v1', 'loc_route', 'retail_license', 'license_ref', 'test-license-evidence-v1', 'role:test-reviewer', 1, 1, 9999999999999, 1);
+    INSERT INTO retail_location_authority_reviews (
+      id, retail_location_id, authority_kind, authority_ref, evidence_ref, reviewer_ref,
+      reviewed_at, valid_from, valid_through, recorded_at
+    ) VALUES ('route_permit_v1', 'loc_route', 'delivery_permit', 'permit_ref', 'test-permit-evidence-v1', 'role:test-reviewer', 1, 1, 9999999999999, 1);
+    INSERT INTO delivery_employee_eligibility_reviews (
+      id, employee_ref, role, age_21_verified_at, evidence_ref, reviewer_ref,
+      valid_from, valid_through, recorded_at
+    ) VALUES ('route_employee_v1', 'driver_route_1', 'employee', 1, 'test-employee-evidence-v1', 'role:test-reviewer', 1, 9999999999999, 1);
     INSERT INTO delivery_zones VALUES ('zone_route', 'loc_route', '80302', 'Boulder', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL);
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
-    ) VALUES ('slot_route_1', 'zone_route', 1000, 2000, 500, 1, 'open', 'driver_route_1', 'evidence_route_1', 'route-slot-test-0001', 1, 1);
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
+    ) VALUES ('slot_route_1', 'zone_route', 1000, 2000, 500, 1, 'open', 'driver_route_1', 'evidence_route_1', 'route-slot-test-0001', 1, 1,
+      'route_employee_v1', 'route_license_v1', 'route_permit_v1');
   `);
   assert.throws(() => database.exec(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
       assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
-    ) VALUES ('slot_overlap', 'zone_route', 1500, 2500, 600, 1, 'open', 'driver_route_1', 'evidence_route_2', 'route-slot-test-0002', 1, 1)
+    ) VALUES ('slot_missing_evidence', 'zone_route', 4000, 5000, 3500, 1, 'open', 'driver_route_1', 'evidence_missing', 'route-slot-missing-evidence', 1, 1)
+  `), /route_compliance_evidence_unavailable/);
+  assert.throws(() => database.exec(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
+    ) VALUES ('slot_mismatched_evidence', 'zone_route', 4000, 5000, 3500, 1, 'open', 'driver_route_1',
+      'evidence_mismatched', 'route-slot-mismatched-evidence', 1, 1,
+      'route_employee_v1', 'route_permit_v1', 'route_license_v1')
+  `), /route_compliance_evidence_unavailable/);
+  assert.throws(() => database.exec(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
+    ) VALUES ('slot_overlap', 'zone_route', 1500, 2500, 600, 1, 'open', 'driver_route_1', 'evidence_route_2', 'route-slot-test-0002', 1, 1,
+      'route_employee_v1', 'route_license_v1', 'route_permit_v1')
   `), /route_driver_overlap/);
   assert.throws(() => database.exec(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
-    ) VALUES ('slot_closed_overlap', 'zone_route', 1500, 2500, 600, 1, 'closed', 'driver_route_1', 'evidence_route_closed', 'route-slot-test-closed', 1, 1)
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
+    ) VALUES ('slot_closed_overlap', 'zone_route', 1500, 2500, 600, 1, 'closed', 'driver_route_1', 'evidence_route_closed', 'route-slot-test-closed', 1, 1,
+      'route_employee_v1', 'route_license_v1', 'route_permit_v1')
   `), /route_driver_overlap/);
   database.exec(`
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
-      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
-    ) VALUES ('slot_adjacent', 'zone_route', 2000, 3000, 1500, 1, 'open', 'driver_route_1', 'evidence_route_3', 'route-slot-test-0003', 1, 1);
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at,
+      employee_eligibility_id, retail_license_evidence_id, delivery_permit_evidence_id
+    ) VALUES ('slot_adjacent', 'zone_route', 2000, 3000, 1500, 1, 'open', 'driver_route_1', 'evidence_route_3', 'route-slot-test-0003', 1, 1,
+      'route_employee_v1', 'route_license_v1', 'route_permit_v1');
   `);
 
   for (const suffix of ["one", "two"]) {

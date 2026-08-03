@@ -90,6 +90,9 @@ export async function prepareStripeSession(input, env, fetchImpl = fetch) {
 
   return {
     provider: "stripe",
+    checkoutId: input.checkoutId,
+    flowId: input.flowId,
+    mode: input.mode,
     customerRef: customer.id,
     requestBody: form.toString(),
     idempotencyKey: `${input.providerIdempotencyKey}:session`,
@@ -102,13 +105,25 @@ export async function prepareStripeSession(input, env, fetchImpl = fetch) {
 
 export async function dispatchStripeSession(input, env, fetchImpl = fetch) {
   if (
+    !/^[0-9a-f-]{36}$/i.test(String(input.checkoutId || "")) ||
+    !/^[0-9a-f-]{36}$/i.test(String(input.flowId || "")) ||
+    !["one_time", "subscription"].includes(input.mode) ||
     !/^cus_[A-Za-z0-9]+$/.test(String(input.customerRef || "")) ||
     !/^[A-Za-z0-9._:-]{16,240}:session$/.test(String(input.idempotencyKey || "")) ||
     typeof input.requestBody !== "string" || input.requestBody.length < 1 || input.requestBody.length > 20_000 ||
     !Number.isFinite(Number(input.requestedExpiresAt))
   ) throw providerError("stripe_invalid_prepared_session", "The saved payment session is invalid.");
   const form = new URLSearchParams(input.requestBody);
-  if (form.get("customer") !== input.customerRef || !form.get("client_reference_id") || !form.get("metadata[checkout_id]")) {
+  const expectedProviderMode = input.mode === "subscription" ? "subscription" : "payment";
+  const expectedExpiresAt = Math.floor(Number(input.requestedExpiresAt) / 1000);
+  if (
+    form.get("customer") !== input.customerRef ||
+    form.get("client_reference_id") !== input.checkoutId ||
+    form.get("metadata[checkout_id]") !== input.checkoutId ||
+    form.get("metadata[flow_id]") !== input.flowId ||
+    form.get("mode") !== expectedProviderMode ||
+    Number(form.get("expires_at")) !== expectedExpiresAt
+  ) {
     throw providerError("stripe_invalid_prepared_session", "The saved payment session is invalid.");
   }
   const session = await stripeRequest("/checkout/sessions", {
@@ -121,6 +136,35 @@ export async function dispatchStripeSession(input, env, fetchImpl = fetch) {
     throw providerError("stripe_invalid_session", "The payment provider returned an invalid checkout session.", true, true);
   }
 
+  const sessionCustomer = stripeObjectRef(session.customer);
+  const returnedExpiresAt = session.expires_at;
+  if (
+    session.client_reference_id !== input.checkoutId ||
+    session.metadata?.checkout_id !== input.checkoutId ||
+    session.metadata?.flow_id !== input.flowId ||
+    sessionCustomer !== input.customerRef ||
+    session.mode !== expectedProviderMode ||
+    session.status !== "open" || session.payment_status !== "unpaid" ||
+    typeof session.livemode !== "boolean" || session.livemode !== (env.PAYMENT_EXPECT_LIVEMODE === "true") ||
+    session.automatic_tax?.enabled !== true ||
+    session.currency !== "usd" || !Number.isSafeInteger(returnedExpiresAt) || returnedExpiresAt !== expectedExpiresAt
+  ) {
+    throw providerError("stripe_session_identity_mismatch", "The payment provider returned a checkout session that does not match this checkout.", true, true);
+  }
+
+  const amountSubtotal = nonnegativeInteger(session.amount_subtotal);
+  const amountDiscount = nonnegativeInteger(session.total_details?.amount_discount);
+  const amountTax = nonnegativeInteger(session.total_details?.amount_tax);
+  const amountTotal = nonnegativeInteger(session.amount_total);
+  const expectedSubtotal = Number(input.subtotalAmount) + Number(input.deliveryAmount);
+  if (
+    !Number.isSafeInteger(expectedSubtotal) || expectedSubtotal <= 0 ||
+    amountSubtotal !== expectedSubtotal || amountDiscount !== Number(input.discountAmount || 0) ||
+    amountTax === null || amountTotal !== expectedSubtotal - amountDiscount + amountTax
+  ) {
+    throw providerError("stripe_session_amount_mismatch", "The payment provider returned checkout totals that do not match this checkout.", true, true);
+  }
+
   return {
     provider: "stripe",
     sessionId: session.id,
@@ -130,10 +174,10 @@ export async function dispatchStripeSession(input, env, fetchImpl = fetch) {
     subscriptionRef: typeof session.subscription === "string" ? session.subscription : null,
     invoiceRef: typeof session.invoice === "string" ? session.invoice : null,
     subtotalAmount: input.subtotalAmount,
-    taxAmount: 0,
-    totalAmount: input.subtotalAmount - Number(input.discountAmount || 0) + input.deliveryAmount,
-    currency: session.currency || "usd",
-    expiresAt: Number(session.expires_at || Math.floor(input.requestedExpiresAt / 1000)) * 1000
+    taxAmount: amountTax,
+    totalAmount: amountTotal,
+    currency: session.currency,
+    expiresAt: returnedExpiresAt * 1000
   };
 }
 
@@ -414,6 +458,7 @@ async function createCustomer(input, env, fetchImpl) {
   form.set("shipping[name]", input.delivery.recipientName);
   form.set("shipping[phone]", input.delivery.phone);
   setAddress(form, "shipping[address]", address);
+  form.set("tax[validate_location]", "immediately");
   form.set("metadata[checkout_id]", input.checkoutId);
   form.set("metadata[flow_id]", input.flowId);
   const customer = await stripeRequest("/customers", {
@@ -511,4 +556,8 @@ function providerError(code, message, retryable = false, ambiguous = false) {
 
 function stripeObjectRef(value) {
   return typeof value === "string" ? value : value?.id;
+}
+
+function nonnegativeInteger(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }

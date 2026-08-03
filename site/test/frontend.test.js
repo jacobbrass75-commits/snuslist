@@ -7,6 +7,7 @@ import test from "node:test";
 import { buildPolicyManifest } from "../scripts/policy-digest.mjs";
 import { formatRouteWindow } from "../checkout-route-window.js";
 import { financialTerminalView, resolveCheckoutSession, resolveStatusAccess } from "../order-status-state.js";
+import { securityHeaders } from "../worker/lib.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const index = readFileSync(resolve(root, "index.html"), "utf8");
@@ -35,6 +36,21 @@ test("storefront metadata has durable absolute sharing references and app identi
   assert.ok(statSync(resolve(root, "public", "og-v2.jpg")).size < 500_000, "share image should stay below 500 KB");
   assert.equal(existsSync(resolve(root, "public", "og.jpg")), false, "retired research-photo social card must not ship");
   assert.equal(readFileSync(resolve(root, "public", "robots.txt"), "utf8"), "User-agent: *\nDisallow: /\n");
+  const staticHeaders = readFileSync(resolve(root, "public", "_headers"), "utf8");
+  assert.match(staticHeaders, /^\/\*$/m);
+  assert.match(staticHeaders, /^\s+Content-Security-Policy: .*frame-ancestors 'none'/m);
+  assert.match(staticHeaders, /^\s+Strict-Transport-Security: max-age=31536000; includeSubDomains$/m);
+  assert.match(staticHeaders, /^\s+X-Content-Type-Options: nosniff$/m);
+  assert.match(staticHeaders, /^\s+X-Frame-Options: DENY$/m);
+  assert.match(staticHeaders, /^\s+X-Robots-Tag: noindex, nofollow, noarchive$/m);
+  const staticHeaderMap = new Map(staticHeaders.split("\n").slice(1).filter(Boolean).map((line) => {
+    const normalized = line.trim();
+    const delimiter = normalized.indexOf(":");
+    return [normalized.slice(0, delimiter), normalized.slice(delimiter + 1).trim()];
+  }));
+  for (const [name, value] of Object.entries(securityHeaders())) {
+    assert.equal(staticHeaderMap.get(name), value, `${name} must not drift between API and static responses`);
+  }
 });
 
 test("customer-facing identity, Boulder map, and 100-person cap are explicit", () => {
@@ -135,6 +151,9 @@ test("conversion controls and accessible status updates fail closed", () => {
   assert.match(index, /data-open-list>Join The Snus List<\/a>/);
   assert.match(index, /Receive a private drop link/);
   assert.match(index, /valid link opens member checkout subject to current stock and an approved Boulder route/);
+  assert.match(index, /id="shop-mode-copy">Private preview: no product is for sale, reservable, or chargeable from this page\./);
+  assert.match(app, /state\.commerceAvailable \? "Shop the verified drop\." : "Preview verified drop availability\."/);
+  assert.match(app, /no order or charge was started/);
 
   assert.doesNotMatch(index, /id="catalog"[^>]*aria-live/);
   assert.doesNotMatch(index, /id="route-lines"[^>]*aria-live/);
@@ -156,10 +175,31 @@ test("conversion controls and accessible status updates fail closed", () => {
   assert.doesNotMatch(app, /toggleAttribute\("aria-current"/);
   assert.match(index, /id="turnstile-container"[^>]+aria-label="Secure signup verification"[^>]+tabindex="-1"/);
   assert.match(index, /id="checkout-turnstile-container"[^>]+aria-label="Secure checkout verification"[^>]+tabindex="-1"/);
+  assert.match(index, /id="delivery-help"/);
+  assert.match(index, /name="postalCode"[^>]+aria-describedby="delivery-help delivery-result"/);
+  assert.match(index, /id="age-confirm"[^>]+aria-describedby="age-error age-gate-note"/);
+  assert.match(index, /id="checkout-button"[^>]+aria-describedby="checkout-note"/);
   assert.match(app, /querySelector\("button, iframe"\) \|\| turnstileContainer/);
+  assert.match(styles, /\.modal__intro \{ min-height: auto; padding: 48px 22px 28px; \}/);
+  assert.match(styles, /\.route-steps \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); margin-top: 24px; \}/);
+  assert.match(styles, /\.route-steps li \{ min-height: 92px;/);
   assert.match(styles, /env\(safe-area-inset-top\)/);
   assert.match(styles, /env\(safe-area-inset-right\)/);
   assert.match(styles, /env\(safe-area-inset-bottom\)/);
+});
+
+test("checkout busy state freezes every cart mutation before asynchronous verification", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  assert.match(index, /id="clear-route"[^>]+disabled/);
+  assert.match(app, /const cartLocked = state\.checkout\.busy/);
+  assert.match(app, /if \(!quantityButton \|\| quantityButton\.disabled\) return/);
+  assert.match(app, /if \(event\.currentTarget\.disabled\) return/);
+  assert.match(app, /lines\.setAttribute\("aria-busy", String\(cartLocked\)\)/);
+  assert.match(app, /clearRoute\.disabled = count === 0 \|\| cartLocked/);
+  assert.match(app, /button\.disabled = state\.checkout\.busy \|\| !state\.commerceAvailable/);
+  assert.match(app, /state\.checkout\.busy \? "Checking cart\.\.\."/);
+  assert.match(app, /checkoutForm\.inert = state\.checkout\.busy/);
+  assert.ok((app.match(/disabled title="Checkout check in progress"/g) || []).length >= 3);
 });
 
 test("customer support has an API-independent public configuration fallback", () => {
@@ -484,7 +524,7 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(ops, /route-reassignments/);
   assert.match(ops, /original slot, reservation history, payment, and inventory records remain preserved/i);
   assert.match(ops, /route window missed without dispatch/i);
-  assert.match(ops, /INACTIVE DRIVER/);
+  assert.match(ops, /INVALID DRIVER \/ ROUTE EVIDENCE/);
   assert.match(ops, /openRosteredRoutes/);
   const operations = readFileSync(resolve(root, "worker", "operations.js"), "utf8");
   assert.match(operations, /Post-payment delivery recovery/);
@@ -499,6 +539,17 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(ops, /startsAtLocal: values\.get\("startsAt"\)/);
   assert.match(ops, /endsAtLocal: values\.get\("endsAt"\)/);
   assert.match(ops, /cutoffAtLocal: values\.get\("cutoffAt"\)/);
+  assert.match(opsHtml, /name="employeeEligibilityId"/);
+  assert.match(opsHtml, /name="retailLicenseEvidenceId"/);
+  assert.match(opsHtml, /name="deliveryPermitEvidenceId"/);
+  assert.match(ops, /employeeEligibilityId: values\.get\("employeeEligibilityId"\)/);
+  assert.match(ops, /retailLicenseEvidenceId: values\.get\("retailLicenseEvidenceId"\)/);
+  assert.match(ops, /deliveryPermitEvidenceId: values\.get\("deliveryPermitEvidenceId"\)/);
+  assert.match(ops, /confirmed: values\.get\("confirmed"\) === "on"/);
+  assert.match(ops, /name="nonEventEvidenceRef"/);
+  assert.match(ops, /nonEventConfirmed: values\.get\("nonEventConfirmed"\) === "on"/);
+  assert.match(ops, /name="handoffNonEventEvidenceRef"/);
+  assert.match(ops, /handoffNonEventConfirmed = values\.get\("handoffNonEventConfirmed"\) === "on"/);
   assert.match(ops, /const restoreQueueFocus = orderList\.contains\(document\.activeElement\)/);
   assert.match(ops, /replacement\?\.focus\(\{ preventScroll: true \}\)/);
   assert.match(ops, /timeZone: "America\/Denver"/);

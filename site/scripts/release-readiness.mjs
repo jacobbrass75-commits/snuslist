@@ -26,7 +26,11 @@ export function inspectStaticRelease(sources) {
   if (!twitterImage.startsWith(canonical) || !canonical) {
     add("social_origin_mismatch", "The social image must use the final canonical origin.");
   }
-  if (/noindex|nofollow/i.test(sources.index) || /^\s*Disallow:\s*\/\s*$/im.test(sources.robots)) {
+  if (
+    /noindex|nofollow/i.test(sources.index) ||
+    /^\s*Disallow:\s*\/\s*$/im.test(sources.robots) ||
+    /^\s*X-Robots-Tag:\s*[^\n]*(?:noindex|nofollow)/im.test(sources.staticHeaders || "")
+  ) {
     add("indexing_still_private", "Remove private-preview indexing blocks only after public launch is authorized.");
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail) || /example\.|replace|placeholder/i.test(supportEmail)) {
@@ -52,6 +56,7 @@ export function readStaticReleaseSources(root) {
     terms: readFileSync(resolve(root, "terms.html"), "utf8"),
     config: readFileSync(resolve(root, "config.js"), "utf8"),
     robots: readFileSync(resolve(root, "public", "robots.txt"), "utf8"),
+    staticHeaders: readFileSync(resolve(root, "public", "_headers"), "utf8"),
     catalog: JSON.parse(readFileSync(resolve(root, "public", "product-reference", "catalog.json"), "utf8"))
   };
 }

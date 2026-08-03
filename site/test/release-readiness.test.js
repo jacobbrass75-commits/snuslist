@@ -12,6 +12,7 @@ const readySources = {
   terms: '<main data-policy-status="final">Terms</main>',
   config: 'window.SNUS_CONFIG = { supportEmail: "help@snussupply.example" };',
   robots: "User-agent: *\nAllow: /\n",
+  staticHeaders: "/*\n  X-Content-Type-Options: nosniff\n",
   catalog: {
     usage: { commercialRights: "documented", federalMarketingAuthority: "documented" },
     products: [{ federalMarketingAuthority: "documented" }]
@@ -35,6 +36,7 @@ test("static release inspection reports every private-preview gate", () => {
     terms: '<main data-policy-status="draft">Draft terms</main>',
     config: 'window.SNUS_CONFIG = { supportEmail: "" };',
     robots: "User-agent: *\nDisallow: /\n",
+    staticHeaders: "/*\n  X-Robots-Tag: noindex, nofollow, noarchive\n",
     catalog: {
       usage: { commercialRights: "not_documented", federalMarketingAuthority: "not_documented" },
       products: [{ federalMarketingAuthority: "not_documented" }]

@@ -19,6 +19,7 @@ import {
 const env = {
   PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
   PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
+  PAYMENT_EXPECT_LIVEMODE: "false",
   STRIPE_DELIVERY_TAX_CODE: "txcd_99999999",
   PUBLIC_ORIGIN: "https://preview.example.com"
 };
@@ -48,12 +49,9 @@ test("Stripe adapter creates a customer and hosted session from server-owned inp
     calls.push({ url, options });
     if (url.endsWith("/prices/price_123ABC")) return Response.json(stripePrice("price_123ABC", 1299));
     if (url.endsWith("/customers")) return Response.json({ id: "cus_abc123" });
-    return Response.json({
-      id: "cs_test_abc123",
-      url: "https://checkout.stripe.com/c/pay/cs_test_abc123",
-      currency: "usd",
-      expires_at: 1_800_001_800
-    });
+    return Response.json(stripeCheckoutSession(new URLSearchParams(options.body), {
+      id: "cs_test_abc123", customerRef: "cus_abc123", amountSubtotal: 1799
+    }));
   };
 
   const session = await createStripeSession(input, env, fakeFetch);
@@ -63,6 +61,7 @@ test("Stripe adapter creates a customer and hosted session from server-owned inp
   assert.equal(calls[2].options.headers["Idempotency-Key"], `${input.providerIdempotencyKey}:session`);
   const customer = new URLSearchParams(calls[1].options.body);
   assert.equal(customer.get("shipping[address][postal_code]"), "80202");
+  assert.equal(customer.get("tax[validate_location]"), "immediately");
   assert.equal(customer.get("metadata[checkout_id]"), input.checkoutId);
   const checkout = new URLSearchParams(calls[2].options.body);
   assert.equal(checkout.get("automatic_tax[enabled]"), "true");
@@ -146,12 +145,9 @@ test("Stripe adapter applies only a server-owned automatic offer", async () => {
     }
     if (url.endsWith("/customers")) return Response.json({ id: "cus_abc123" });
     checkout = new URLSearchParams(options.body);
-    return Response.json({
-      id: "cs_test_bogo123",
-      url: "https://checkout.stripe.com/c/pay/cs_test_bogo123",
-      currency: "usd",
-      expires_at: 1_800_001_800
-    });
+    return Response.json(stripeCheckoutSession(checkout, {
+      id: "cs_test_bogo123", customerRef: "cus_abc123", amountSubtotal: 3098, amountDiscount: 1299
+    }));
   });
   assert.equal(checkout.get("discounts[0][coupon]"), "BOGO_RARE_MINT");
   assert.equal(session.totalAmount, 1799);
@@ -197,14 +193,10 @@ test("Stripe adapter creates monthly Checkout with recurring product and deliver
     if (url.endsWith("/prices/price_deliveryMonthly")) return Response.json(stripePrice("price_deliveryMonthly", 500, true, "prod_delivery"));
     if (url.endsWith("/customers")) return Response.json({ id: "cus_monthly123" });
     checkout = new URLSearchParams(options.body);
-    return Response.json({
-      id: "cs_test_monthly123",
-      url: "https://checkout.stripe.com/c/pay/cs_test_monthly123",
-      subscription: "sub_monthly123",
-      invoice: "in_monthly123",
-      currency: "usd",
-      expires_at: 1_800_001_800
-    });
+    return Response.json(stripeCheckoutSession(checkout, {
+      id: "cs_test_monthly123", customerRef: "cus_monthly123", amountSubtotal: 1799,
+      subscription: "sub_monthly123", invoice: "in_monthly123"
+    }));
   });
   assert.equal(checkout.get("mode"), "subscription");
   assert.equal(checkout.get("submit_type"), "subscribe");
@@ -230,12 +222,9 @@ test("Stripe adapter includes the configured recurring delivery Price for a zero
     if (url.endsWith("/prices/price_deliveryZero")) return Response.json(stripePrice("price_deliveryZero", 0, true, "prod_delivery"));
     if (url.endsWith("/customers")) return Response.json({ id: "cus_monthlyZero" });
     checkout = new URLSearchParams(options.body);
-    return Response.json({
-      id: "cs_test_monthlyZero",
-      url: "https://checkout.stripe.com/c/pay/cs_test_monthlyZero",
-      currency: "usd",
-      expires_at: 1_800_001_800
-    });
+    return Response.json(stripeCheckoutSession(checkout, {
+      id: "cs_test_monthlyZero", customerRef: "cus_monthlyZero", amountSubtotal: 1299
+    }));
   });
   assert.equal(checkout.get("line_items[1][price]"), "price_deliveryZero");
   assert.equal(checkout.get("line_items[1][quantity]"), "1");
@@ -310,6 +299,34 @@ test("Stripe adapter treats a malformed checkout-session success as ambiguous", 
     }),
     (error) => error.code === "stripe_invalid_session" && error.retryable === true && error.ambiguous === true
   );
+});
+
+test("Stripe adapter rejects identity, mode, and amount drift before returning a checkout redirect", async () => {
+  const cases = [
+    [{ customer: "cus_someoneElse" }, "stripe_session_identity_mismatch"],
+    [{ livemode: true }, "stripe_session_identity_mismatch"],
+    [{ currency: "eur" }, "stripe_session_identity_mismatch"],
+    [{ mode: "subscription" }, "stripe_session_identity_mismatch"],
+    [{ automatic_tax: { enabled: false, status: null } }, "stripe_session_identity_mismatch"],
+    [{ amount_total: 1800 }, "stripe_session_amount_mismatch"],
+    [{ amount_total: "1799" }, "stripe_session_amount_mismatch"],
+    [{ total_details: { amount_discount: 0, amount_tax: null } }, "stripe_session_amount_mismatch"],
+    [{ expires_at: String(Math.floor(input.expiresAt / 1000)) }, "stripe_session_identity_mismatch"]
+  ];
+  for (const [override, expectedCode] of cases) {
+    await assert.rejects(
+      () => createStripeSession(input, env, async (url, options) => {
+        if (url.endsWith("/prices/price_123ABC")) return Response.json(stripePrice("price_123ABC", 1299));
+        if (url.endsWith("/customers")) return Response.json({ id: "cus_abc123" });
+        const form = new URLSearchParams(options.body);
+        return Response.json({
+          ...stripeCheckoutSession(form, { id: "cs_test_drift123", customerRef: "cus_abc123", amountSubtotal: 1799 }),
+          ...override
+        });
+      }),
+      (error) => error.code === expectedCode && error.retryable === true && error.ambiguous === true
+    );
+  }
 });
 
 test("Stripe adapter rejects browser-like or unconfigured price references", async () => {
@@ -504,5 +521,36 @@ function stripePrice(id, unitAmount, recurring = false, product = "prod_rareMint
     recurring: recurring ? { interval: "month", interval_count: 1 } : null,
     unit_amount: unitAmount,
     product
+  };
+}
+
+function stripeCheckoutSession(form, {
+  id,
+  customerRef,
+  amountSubtotal,
+  amountDiscount = 0,
+  amountTax = 0,
+  ...extra
+}) {
+  return {
+    id,
+    url: `https://checkout.stripe.com/c/pay/${id}`,
+    client_reference_id: form.get("client_reference_id"),
+    metadata: {
+      checkout_id: form.get("metadata[checkout_id]"),
+      flow_id: form.get("metadata[flow_id]")
+    },
+    customer: customerRef,
+    payment_status: "unpaid",
+    mode: form.get("mode"),
+    status: "open",
+    livemode: false,
+    automatic_tax: { enabled: true, status: null },
+    currency: "usd",
+    amount_subtotal: amountSubtotal,
+    amount_total: amountSubtotal - amountDiscount + amountTax,
+    total_details: { amount_discount: amountDiscount, amount_tax: amountTax },
+    expires_at: Number(form.get("expires_at")),
+    ...extra
   };
 }

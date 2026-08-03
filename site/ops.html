@@ -68,6 +68,9 @@
             <div class="ops-campaign__fields">
               <label class="field"><span>Approved zone</span><select name="zoneId" required></select></label>
               <label class="field"><span>Driver reference</span><input name="employeeRef" maxlength="80" required /></label>
+              <label class="field"><span>Employee eligibility version</span><input name="employeeEligibilityId" minlength="4" maxlength="100" pattern="[A-Za-z0-9._:-]{4,100}" autocomplete="off" required /></label>
+              <label class="field"><span>Retail-license evidence version</span><input name="retailLicenseEvidenceId" minlength="4" maxlength="100" pattern="[A-Za-z0-9._:-]{4,100}" autocomplete="off" required /></label>
+              <label class="field"><span>Delivery-permit evidence version</span><input name="deliveryPermitEvidenceId" minlength="4" maxlength="100" pattern="[A-Za-z0-9._:-]{4,100}" autocomplete="off" required /></label>
               <label class="field"><span>Route starts (Mountain Time)</span><input name="startsAt" type="datetime-local" required /></label>
               <label class="field"><span>Route ends</span><input name="endsAt" type="datetime-local" required /></label>
               <label class="field"><span>Checkout cutoff</span><input name="cutoffAt" type="datetime-local" required /></label>
@@ -75,7 +78,7 @@
               <label class="field"><span>Route evidence reference</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="driver-roster-and-route-2026-..." required /></label>
               <label class="field"><span>Idempotency key</span><input name="idempotencyKey" minlength="12" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{11,99}" required /></label>
             </div>
-            <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I reviewed the driver, Boulder zone, capacity, cutoff, and operating evidence.</span></label>
+            <label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I reviewed the exact 21+ employee, retail-license, delivery-permit, Boulder-zone, capacity, cutoff, and route evidence versions.</span></label>
             <div class="ops-campaign__submit"><button class="button button--cream" type="submit">Open evidenced route</button><p id="ops-route-slot-status" role="status" aria-live="polite"></p></div>
           </form>
           <form id="ops-route-transition-form" class="ops-route-transition">
