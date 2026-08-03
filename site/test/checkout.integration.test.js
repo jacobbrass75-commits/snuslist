@@ -1044,7 +1044,73 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     SELECT COUNT(*) AS count FROM commerce_outbox
     WHERE subject_ref = ? AND kind = 'delivery_update'
   `).get(`${deliveryId}:route-reassigned:${routeMoveBody.idempotencyKey}`).count, 1);
-  routeSlotId = replacementRouteSlotId;
+  native.prepare("UPDATE delivery_route_slots SET status = 'in_progress', updated_at = ? WHERE id = ?")
+    .run(replacementStartsAt, replacementRouteSlotId);
+  const missedRouteObservedAt = replacementStartsAt + 3 * 60 * 60 * 1000 + 60 * 1000;
+  const recoveryRouteStartsAt = missedRouteObservedAt + 24 * 60 * 60 * 1000;
+  const recoveryRouteSlotId = "route_slot_missed_recovery_1";
+  native.prepare(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES (?, 'zone_1', ?, ?, ?, 1, 'open', 'employee_8',
+      'missed-route-recovery-evidence-0001', 'missed-route-recovery-slot-0001', ?, ?)
+  `).run(
+    recoveryRouteSlotId,
+    recoveryRouteStartsAt,
+    recoveryRouteStartsAt + 3 * 60 * 60 * 1000,
+    recoveryRouteStartsAt - 30 * 60 * 1000,
+    now,
+    now
+  );
+  Date.now = () => missedRouteObservedAt;
+  const missedRouteReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal(missedRouteReadiness.status, 200, await missedRouteReadiness.clone().text());
+  const missedRouteReport = await missedRouteReadiness.json();
+  assert.equal(missedRouteReport.checks.find((check) => check.id === "delivery_recovery").status, "blocked");
+  assert.equal(missedRouteReport.summary.deliveryRecoveryIssues, 1);
+  const missedRouteMoveBody = {
+    toSlotId: recoveryRouteSlotId,
+    reasonCode: "missed-undispatched-route",
+    evidenceRef: "missed-route-incident-0001",
+    idempotencyKey: "route-reassignment-missed-0001",
+    occurredAt: missedRouteObservedAt,
+    confirmed: true
+  };
+  const missedRouteMove = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/route-reassignments`, {
+    method: "POST", headers: operatorHeaders, body: missedRouteMoveBody
+  });
+  assert.equal(missedRouteMove.status, 201, await missedRouteMove.clone().text());
+  const missedRouteMoveResult = await missedRouteMove.json();
+  assert.deepEqual({
+    fromSlotId: missedRouteMoveResult.fromSlotId,
+    toSlotId: missedRouteMoveResult.toSlotId,
+    scheduledAt: missedRouteMoveResult.scheduledAt,
+    customerNotificationQueued: missedRouteMoveResult.customerNotificationQueued
+  }, {
+    fromSlotId: replacementRouteSlotId,
+    toSlotId: recoveryRouteSlotId,
+    scheduledAt: recoveryRouteStartsAt,
+    customerNotificationQueued: true
+  });
+  assert.deepEqual(native.prepare(`
+    SELECT slot_id, status FROM delivery_route_reservations WHERE delivery_id = ?
+    ORDER BY slot_id
+  `).all(deliveryId).map((row) => ({ ...row })), [
+    { slot_id: originalRouteSlotId, status: "cancelled" },
+    { slot_id: recoveryRouteSlotId, status: "confirmed" },
+    { slot_id: replacementRouteSlotId, status: "cancelled" }
+  ]);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM delivery_route_reassignments WHERE delivery_id = ?").get(deliveryId).count, 2);
+  assert.equal(native.prepare("SELECT status FROM delivery_route_slots WHERE id = ?").get(replacementRouteSlotId).status, "completed");
+  Date.now = () => now;
+  const recoveredReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal((await recoveredReadiness.json()).summary.deliveryRecoveryIssues, 0);
+  routeSlotId = recoveryRouteSlotId;
   const routeCloseBody = {
     action: "close",
     reasonCode: "booking-cutoff",
@@ -1080,13 +1146,13 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   assert.equal(earlyStart.status, 409);
   assert.equal((await earlyStart.json()).error, "route_dispatch_window_closed");
-  Date.now = () => replacementStartsAt - 45 * 60 * 1000;
+  Date.now = () => recoveryRouteStartsAt - 45 * 60 * 1000;
   const beforeCutoffStart = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST", headers: operatorHeaders, body: { action: "start", employeeRef: "employee_8" }
   });
   assert.equal(beforeCutoffStart.status, 409);
   assert.equal((await beforeCutoffStart.json()).error, "route_dispatch_not_ready");
-  Date.now = () => replacementStartsAt;
+  Date.now = () => recoveryRouteStartsAt;
   const start = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
@@ -1128,7 +1194,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     ORDER BY CASE status WHEN 'cancelled' THEN 0 ELSE 1 END, slot_id
   `).all(deliveryId).map((row) => ({ ...row })), [
     { slot_id: originalRouteSlotId, status: "cancelled" },
-    { slot_id: replacementRouteSlotId, status: "completed" }
+    { slot_id: replacementRouteSlotId, status: "cancelled" },
+    { slot_id: recoveryRouteSlotId, status: "completed" }
   ]);
   assert.equal(native.prepare("SELECT status FROM delivery_route_slots WHERE id = ?").get(originalRouteSlotId).status, "open");
   assert.equal(native.prepare("SELECT status FROM delivery_route_slots WHERE id = ?").get(routeSlotId).status, "completed");
@@ -1136,7 +1203,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     () => native.prepare("UPDATE delivery_route_reservations SET order_id = 'rewritten-order' WHERE delivery_id = ?").run(deliveryId),
     /route_reservation_identity_immutable/
   );
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'delivery.%'").get(orderId).count, 4);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'delivery.%'").get(orderId).count, 5);
   const routeAudit = native.prepare("SELECT actor_ref, metadata_json FROM audit_events WHERE object_ref = ? AND action = 'delivery.out_for_delivery'").get(orderId);
   assert.equal(routeAudit.actor_ref, "operator:route-desk");
   assert.equal(JSON.parse(routeAudit.metadata_json).assignedEmployeeRef, "employee_8");

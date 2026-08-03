@@ -480,6 +480,42 @@ export async function getOperationsReadiness(request, env) {
     now + 60 * 60 * 1000, now + 60 * 60 * 1000, now + OPERATING_HORIZON_MS,
     ...routeEmployeeBindings, now
   ).first();
+  const deliveryRecovery = await env.DB.prepare(`
+    SELECT
+      COALESCE(SUM(CASE
+        WHEN delivery.status IN ('pending', 'scheduled')
+          AND (slot.id IS NULL OR slot.ends_at <= ?)
+        THEN 1 ELSE 0 END), 0) AS missed_undispatched,
+      COALESCE(SUM(CASE
+        WHEN delivery.status = 'out_for_delivery' AND slot.ends_at <= ?
+        THEN 1 ELSE 0 END), 0) AS stale_in_flight,
+      COALESCE(SUM(CASE WHEN delivery.status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_attempts,
+      COALESCE(SUM(CASE
+        WHEN delivery.status IN ('pending', 'scheduled') AND NOT EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          WHERE reservation.delivery_id = delivery.id
+            AND reservation.order_id = delivery.order_id
+            AND reservation.slot_id = delivery.route_slot_id
+            AND reservation.status = 'confirmed'
+        )
+        THEN 1 ELSE 0 END), 0) AS missing_route_claims,
+      COALESCE(SUM(CASE
+        WHEN (delivery.status IN ('pending', 'scheduled') AND (slot.id IS NULL OR slot.ends_at <= ?))
+          OR (delivery.status = 'out_for_delivery' AND slot.ends_at <= ?)
+          OR delivery.status = 'failed'
+          OR (delivery.status IN ('pending', 'scheduled') AND NOT EXISTS (
+            SELECT 1 FROM delivery_route_reservations reservation
+            WHERE reservation.delivery_id = delivery.id
+              AND reservation.order_id = delivery.order_id
+              AND reservation.slot_id = delivery.route_slot_id
+              AND reservation.status = 'confirmed'
+          ))
+        THEN 1 ELSE 0 END), 0) AS issue_deliveries
+    FROM deliveries delivery
+    JOIN orders ON orders.id = delivery.order_id
+    LEFT JOIN delivery_route_slots slot ON slot.id = delivery.route_slot_id
+    WHERE orders.status IN ('paid_pending_review', 'scheduled', 'out_for_delivery', 'failed_delivery')
+  `).bind(now, now - 60 * 60 * 1000, now, now - 60 * 60 * 1000).first();
   const inventoryCustody = await env.DB.prepare(`
     SELECT
       (SELECT COUNT(*) FROM (
@@ -543,6 +579,7 @@ export async function getOperationsReadiness(request, env) {
     + Number(exceptions?.stale_renewal_attempts || 0)
     + Number(exceptions?.paid_unmaterialized_renewals || 0)
     + Number(exceptions?.renewal_holds_past_cutoff || 0);
+  const deliveryRecoveryIssues = Number(deliveryRecovery?.issue_deliveries || 0);
   const maintenanceHealthy = ["succeeded", "running"].includes(maintenance?.status)
     && Number(maintenance.last_success_at || 0) >= now - 15 * 60 * 1000
     && (maintenance.status !== "running" || Number(maintenance.started_at || 0) >= now - 15 * 60 * 1000);
@@ -609,6 +646,17 @@ export async function getOperationsReadiness(request, env) {
       `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
       "Open an evidenced Boulder route with an eligible driver and clear every capacity or hold exception before checkout."
     ),
+    readinessCheck(
+      "delivery_recovery",
+      "Post-payment delivery recovery",
+      deliveryRecoveryIssues ? "blocked" : "ready",
+      deliveryRecoveryIssues
+        ? `${Number(deliveryRecovery?.missed_undispatched || 0)} paid stop${Number(deliveryRecovery?.missed_undispatched || 0) === 1 ? " has" : "s have"} missed its route without dispatch; ${Number(deliveryRecovery?.stale_in_flight || 0)} stop${Number(deliveryRecovery?.stale_in_flight || 0) === 1 ? " is" : "s are"} still out for delivery more than one hour after the route; ${Number(deliveryRecovery?.failed_attempts || 0)} failed attempt${Number(deliveryRecovery?.failed_attempts || 0) === 1 ? " awaits" : "s await"} review; ${Number(deliveryRecovery?.missing_route_claims || 0)} paid stop${Number(deliveryRecovery?.missing_route_claims || 0) === 1 ? " lacks" : "s lack"} a confirmed capacity claim.`
+        : "Every active paid stop has current route capacity and no missed, stale, or failed delivery needs recovery.",
+      deliveryRecoveryIssues
+        ? "Pause new checkout if capacity is uncertain. Move an undispatched missed stop to an evidenced future route, finish or fail stale in-flight stops from driver evidence, and rebook failed attempts only after review."
+        : "Review this check before each route and after the final attended stop."
+    ),
     readinessCheck("product_media", "Product photography", (mediaExceptions.results || []).length ? "blocked" : "ready", (mediaExceptions.results || []).length ? `${mediaExceptions.results.length} active SKU${mediaExceptions.results.length === 1 ? " needs" : "s need"} current product-specific photo authorization.` : "Every active SKU has current product-specific photo authorization through the operating horizon.", (mediaExceptions.results || []).length ? "Review the affected SKU records before enabling checkout." : "Re-review each authorization before it expires."),
     readinessCheck("notifications", "Notification delivery", failedNotifications ? "blocked" : pendingNotifications ? "warning" : "ready", failedNotifications ? `${failedNotifications} notification${failedNotifications === 1 ? "" : "s"} exhausted delivery attempts.` : pendingNotifications ? `${pendingNotifications} notification${pendingNotifications === 1 ? "" : "s"} waiting to send.` : "No delayed or terminal notifications.", failedNotifications ? "Resolve terminal email failures before accepting more orders." : "Monitor during every live drop."),
     readinessCheck("paid_exceptions", "Payment exceptions", paidExceptions ? "blocked" : "ready", paidExceptions
@@ -653,6 +701,7 @@ export async function getOperationsReadiness(request, env) {
       staleCheckoutSessions,
       retryingCheckoutSessions,
       renewalRecoveryIssues,
+      deliveryRecoveryIssues,
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
     checks,
@@ -2328,8 +2377,8 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
   const statePairAllowed =
     (current.delivery_status === "pending" && current.order_status === "paid_pending_review") ||
     (current.delivery_status === "scheduled" && current.order_status === "scheduled");
-  if (!statePairAllowed || !["open", "closed"].includes(current.source_slot_status) || Number(current.source_starts_at) <= recordedAt) {
-    throw httpError(409, "route_reassignment_unavailable", "Only a paid, pre-dispatch delivery on a future route can be moved.");
+  if (!statePairAllowed || !["open", "closed", "in_progress"].includes(current.source_slot_status)) {
+    throw httpError(409, "route_reassignment_unavailable", "Only a paid, pre-dispatch delivery on an open, closed, or in-progress route can be moved.");
   }
   if (current.route_slot_id === toSlotId) {
     throw httpError(409, "route_reassignment_same_slot", "Choose a different replacement route slot.");
@@ -2453,7 +2502,16 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
       reasonCode,
       evidenceRef,
       scheduledAt: current.delivery_status === "scheduled" ? Number(target.starts_at) : null
-    }), recordedAt)
+    }), recordedAt),
+    env.DB.prepare(`
+      UPDATE delivery_route_slots SET status = 'completed', updated_at = ?
+      WHERE id = ? AND status = 'in_progress'
+        AND NOT EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          WHERE reservation.slot_id = delivery_route_slots.id
+            AND reservation.status IN ('held', 'confirmed')
+        )
+    `).bind(recordedAt, current.route_slot_id)
   ];
   if (outboxId && outboxSubjectRef && encryptedNotification) {
     statements.push(env.DB.prepare(`

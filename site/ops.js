@@ -891,7 +891,7 @@ function renderRouteReassignment(order) {
   const occurredAt = Date.now();
   return `<form class="ops-action" data-route-reassignment data-delivery-id="${escapeAttribute(delivery.id)}">
     <h3>Move paid route reservation</h3>
-    <p>Use only when the booked future route is unavailable before dispatch. The original slot, reservation history, payment, and inventory records remain preserved.</p>
+    <p>Use only when the booked route is unavailable before dispatch, including a route window missed without dispatch. The original slot, reservation history, payment, and inventory records remain preserved.</p>
     <input name="idempotencyKey" type="hidden" value="${escapeAttribute(`route-move-${delivery.id}-${occurredAt}`.toLowerCase())}" />
     <input name="occurredAt" type="hidden" value="${occurredAt}" />
     <div class="ops-action__fields">

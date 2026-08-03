@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -14,8 +14,8 @@ const index = readFileSync(resolve(root, "index.html"), "utf8");
 test("storefront metadata has durable absolute sharing references and app identity", () => {
   assert.match(index, /<link rel="canonical" href="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/" \/>/);
   assert.match(index, /<meta property="og:url" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/" \/>/);
-  assert.match(index, /<meta property="og:image" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/og-v2\.png" \/>/);
-  assert.match(index, /<meta property="og:image:type" content="image\/png" \/>/);
+  assert.match(index, /<meta property="og:image" content="https:\/\/snooze-supply-colorado\.jabis2cool\.chatgpt\.site\/og-v2\.jpg" \/>/);
+  assert.match(index, /<meta property="og:image:type" content="image\/jpeg" \/>/);
   assert.match(index, /<meta property="og:image:width" content="1731" \/>/);
   assert.match(index, /<meta property="og:image:height" content="909" \/>/);
   assert.match(index, /<meta name="twitter:image:alt"/);
@@ -29,9 +29,10 @@ test("storefront metadata has durable absolute sharing references and app identi
   assert.equal(manifest.theme_color, "#0b1714");
   assert.equal(manifest.icons[0].src, "/icon-192.png");
   assert.equal(manifest.icons[1].src, "/icon-512.png");
-  for (const asset of ["favicon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "og-v2.png"]) {
+  for (const asset of ["favicon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "og-v2.jpg"]) {
     assert.ok(existsSync(resolve(root, "public", asset)), `missing optimized identity asset ${asset}`);
   }
+  assert.ok(statSync(resolve(root, "public", "og-v2.jpg")).size < 500_000, "share image should stay below 500 KB");
   assert.equal(readFileSync(resolve(root, "public", "robots.txt"), "utf8"), "User-agent: *\nDisallow: /\n");
 });
 
@@ -346,6 +347,8 @@ test("post-delivery refunds and disputes preserve the completed delivery timelin
 test("story exits before the shop and closed list actions remain explainable", () => {
   const app = readFileSync(resolve(root, "app.js"), "utf8");
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
+  assert.match(index, /<a class="skip-link" href="#shop">/);
+  assert.match(index, /<section class="store-section" id="shop" aria-labelledby="shop-title" tabindex="-1">/);
   assert.match(story, /container\.classList\.toggle\("is-past", pastStory\)/);
   assert.match(story, /container\.inert = pastStory/);
   assert.match(story, /jumpTo\(index, true\)/);
@@ -369,6 +372,8 @@ test("checkout requires a private member capability and never restores a stale v
   const commerce = readFileSync(resolve(root, "worker", "commerce.js"), "utf8");
   assert.match(app, /Member invite required/);
   assert.match(app, /Valid drop link required/);
+  assert.match(app, /Buying requires your private drop link\./);
+  assert.match(app, /The Snus List is capped at 100 people\./);
   assert.match(app, /Drop preview · valid private drop link required/);
   assert.match(app, /event\.target\.matches\('\[name="recipientName"\][^']+\[name="postalCode"\]'\)/);
   assert.match(app, /deliveryInputDirty = true/);
@@ -450,6 +455,8 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(ops, /data-route-reassignment/);
   assert.match(ops, /route-reassignments/);
   assert.match(ops, /original slot, reservation history, payment, and inventory records remain preserved/i);
+  assert.match(ops, /route window missed without dispatch/i);
+  assert.match(readFileSync(resolve(root, "worker", "operations.js"), "utf8"), /Post-payment delivery recovery/);
   assert.match(ops, /Evidence reference/);
   assert.match(opsHtml, /id="ops-provider-probe"/);
   assert.match(ops, /provider-probes\/stripe-webhook/);

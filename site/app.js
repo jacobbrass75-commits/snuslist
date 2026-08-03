@@ -307,7 +307,17 @@ function renderCatalog(message = "", options = {}) {
     return;
   }
 
-  catalog.innerHTML = state.products.map((product) => `
+  const accessNotice = state.commerceAvailable && !hasMemberCheckoutAccess()
+    ? `<aside class="catalog-access-note" aria-label="Private member checkout">
+        <div>
+          <strong>Buying requires your private drop link.</strong>
+          <p>Confirmed members should open the link from their latest verified-drop email in this browser. Need access? The Snus List is capped at 100 people.</p>
+        </div>
+        <button class="button button--ink" type="button" data-open-list ${state.waitlistOpen ? "" : 'aria-disabled="true"'}>${state.waitlistOpen ? "Request one of 100 places" : "Check Snus List status"}</button>
+      </aside>`
+    : "";
+
+  catalog.innerHTML = accessNotice + state.products.map((product) => `
     <article class="product-card" style="--product-color:${safeColor(product.color)};--product-ink:#07110e">
       <div class="product-card__visual">
         <img class="product-card__image" src="${escapeAttribute(safeProductImage(product.imagePath))}" alt="${escapeAttribute(product.displayName)} product package" width="560" height="560" loading="lazy" decoding="async" />
