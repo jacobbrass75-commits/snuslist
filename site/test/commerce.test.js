@@ -27,6 +27,10 @@ function configuredEnv(overrides = {}) {
     CHECKOUT_HMAC_KEY: encodedKey,
     RATE_LIMIT_HMAC_KEY: encodedKey,
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
+    OPS_API_TOKEN: "operations-token-at-least-32-bytes",
+    EMAIL_PROVIDER_ENDPOINT: "https://email.example.com/send",
+    EMAIL_PROVIDER_TOKEN: "email-secret",
+    OPERATIONS_EMAIL: "operations@example.com",
     PUBLIC_ORIGIN: "https://preview.example.com",
     SOURCE_RETAIL_LOCATION_ID: "loc_1",
     DB: {

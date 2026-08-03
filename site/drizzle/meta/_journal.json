@@ -36,6 +36,20 @@
       "when": 1785722120842,
       "tag": "0004_unusual_lord_hawal",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1785723328259,
+      "tag": "0005_low_moondragon",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1785723671685,
+      "tag": "0006_square_spot",
+      "breakpoints": true
     }
   ]
 }

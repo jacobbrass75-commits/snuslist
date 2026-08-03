@@ -42,6 +42,7 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 - Keep controls, retail and delivery permits, catalog authority reviews, delivery zones, and lot expiry valid through the server's 14-day operating horizon; never schedule a delivery beyond that checked horizon.
 - The hosted age adapter must accept the server flow reference, opaque state, return/cancel URLs, and webhook URL. Its webhook must use `t=<unix>,v1=<hex HMAC-SHA256>` over `timestamp.raw_body`, echo the state, and return a non-PII provider reference, `over21`, verification time, and expiry.
 - The address adapter must authenticate server-to-server and return a non-PII reference, `verified`, normalized U.S. address fields, and expiry. Its normalization and deliverability behavior must be documented and tested against apartment, typo, P.O. box, boundary, and unsupported-address cases.
+- Issue a unique internal employee reference to every eligible driver. Test the route desk's pending → scheduled → out-for-delivery → delivered/failed transitions, mismatch rejection, rescheduling, and audit trail. Put the route desk behind an additional identity-aware access layer before public launch; its bearer credential is a second control, not a substitute for workforce authentication.
 
 Evidence maps to `age_verification` and `service_zone`.
 
@@ -49,6 +50,7 @@ Evidence maps to `age_verification` and `service_zone`.
 
 - Configure Turnstile, rate-limit secrets, encryption keys, key version, transactional email, public origin, and retention jobs.
 - Verify double opt-in, generic duplicate/full responses, one-click unsubscribe, deletion scheduling, capacity enforcement, key rotation, and incident access logs.
+- During PII-key rotation, retain each prior `PII_ENCRYPTION_KEY_V<n>` until its versioned waitlist, checkout, order, and outbox rows have been re-encrypted or deleted under the retention schedule.
 - Replace the draft Privacy Notice with the operator identity, contact channel, vendors, purposes, retention periods, rights, and jurisdiction-specific disclosures.
 - Keep both the database switch and `WAITLIST_ENABLED` off during migration. Exercise encrypted-outbox retry, stuck-send recovery, duplicate active signup, expired pending signup, and unsubscribe-token preservation before opening either switch.
 
@@ -61,10 +63,11 @@ BOGO and recurring orders are out of scope for the first launch. Leave them disa
 1. Back up D1, apply every reviewed migration to staging, and verify the migration guards before changing any live schema.
 2. Configure staging secrets and seed only verified test records.
 3. Run `npm audit`, `npm run verify`, migration integrity checks, and API negative-path tests.
-4. Complete sandbox end-to-end tests for the selected email, anti-bot, identity, delivery, tax, and payment providers.
-5. Review all policy pages and remove `noindex` only when the public operation is authorized.
-6. Configure the platform scheduled handler or an authenticated maintenance call at least every five minutes; verify stale reservations, flows, grants, pending signups, and email retries are processed.
-7. Document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED` immediately.
-8. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, and invoice-backed lots. Never seed fictional production inventory.
-9. Enable required D1 compliance controls with evidence and expiry dates.
-10. Enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, and delivery records.
+4. Run the migrated-database integration test through address and age grants, Stripe session creation, signed fulfillment, duplicate webhook handling, route-desk scheduling, attended handoff, and public order status.
+5. Complete sandbox end-to-end tests for the selected email, anti-bot, identity, delivery, tax, and payment providers.
+6. Review all policy pages and remove `noindex` only when the public operation is authorized.
+7. Configure the platform scheduled handler or an authenticated maintenance call at least every five minutes; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed.
+8. Document secret rotation and rollback, and identify the operator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED` immediately.
+9. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, and invoice-backed lots. Never seed fictional production inventory.
+10. Enable required D1 compliance controls with evidence and expiry dates.
+11. Enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, and delivery records.

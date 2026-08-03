@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex,nofollow,noarchive" />
+    <meta name="theme-color" content="#0b1714" />
+    <title>Route desk | Snooze Supply</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body class="ops-page">
+    <header class="ops-header">
+      <a class="ops-brand" href="./"><strong>SS</strong><span>Snooze Supply<br /><small>Route desk</small></span></a>
+      <div class="ops-header__actions">
+        <span class="ops-connection" id="ops-connection"><i></i> Locked</span>
+        <button class="text-button" id="ops-lock" type="button" hidden>Lock desk</button>
+      </div>
+    </header>
+
+    <main class="ops-shell">
+      <section class="ops-auth" id="ops-auth" aria-labelledby="ops-auth-title">
+        <p class="kicker">Restricted operations</p>
+        <h1 id="ops-auth-title">Open the route desk.</h1>
+        <p>Order, recipient, and handoff records are encrypted and available only with the operations credential. The credential stays in memory and is cleared when this page closes.</p>
+        <form id="ops-auth-form">
+          <label class="field"><span>Operations credential</span><input name="token" type="password" autocomplete="off" minlength="32" required /></label>
+          <button class="button button--cream" type="submit">Unlock securely</button>
+          <p class="form-error" id="ops-auth-error" role="alert"></p>
+        </form>
+      </section>
+
+      <section class="ops-dashboard" id="ops-dashboard" hidden>
+        <div class="ops-titlebar">
+          <div><p class="kicker">Live fulfillment</p><h1>Route desk</h1></div>
+          <div class="ops-toolbar">
+            <label class="field"><span>View</span><select id="ops-filter"><option value="active">Needs action</option><option value="delivered">Delivered</option><option value="exceptions">Exceptions</option><option value="all">All orders</option></select></label>
+            <button class="button button--cream" id="ops-refresh" type="button">Refresh</button>
+          </div>
+        </div>
+        <div class="ops-metrics" id="ops-metrics" aria-label="Current route metrics"></div>
+        <div class="ops-workspace">
+          <section class="ops-queue" aria-labelledby="ops-queue-title">
+            <div class="ops-panel-heading"><h2 id="ops-queue-title">Order queue</h2><span id="ops-updated"></span></div>
+            <div class="ops-order-list" id="ops-order-list" aria-live="polite"></div>
+          </section>
+          <section class="ops-detail" id="ops-detail" aria-live="polite">
+            <div class="ops-detail__empty"><span>SS / CO</span><h2>Select an order.</h2><p>Recipient details and handoff controls appear here.</p></div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./config.js"></script>
+    <script type="module" src="./ops.js"></script>
+  </body>
+</html>

@@ -6,6 +6,7 @@ import {
   hmac,
   httpError,
   jsonResponse,
+  piiKeyForVersion,
   randomToken,
   readJson,
   securityHeaders,
@@ -25,6 +26,8 @@ import {
   handleStripeWebhook,
   orderStatus
 } from "./commerce.js";
+import { getOperationsOrder, listOperationsOrders, transitionDelivery } from "./operations.js";
+import { processDueCommerceOutbox } from "./notifications.js";
 
 const GENERIC_WAITLIST_RESPONSE = {
   accepted: true,
@@ -67,7 +70,7 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/waitlist/unsubscribe`) return unsubscribeWaitlist(url, env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/delivery/eligibility`) return deliveryEligibility(request, env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/webhooks/age-verification`) return handleAgeWebhook(request, env);
-  if (request.method === "POST" && url.pathname === `${API_PREFIX}/webhooks/stripe`) return handleStripeWebhook(request, env);
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/webhooks/stripe`) return handleStripeWebhook(request, env, ctx);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/maintenance`) {
     if (!env.MAINTENANCE_TOKEN) throw httpError(503, "maintenance_unconfigured", "Maintenance unavailable.");
     const supplied = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
@@ -75,6 +78,21 @@ async function routeApi(request, env, ctx, url) {
     if (!supplied || suppliedHash !== expectedHash) throw httpError(401, "maintenance_unauthorized", "Unauthorized.");
     await runMaintenance(env);
     return jsonResponse({ ok: true });
+  }
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/orders`) {
+    await enforceRateLimit(request, env, "operations", 120, 15 * 60 * 1000);
+    return listOperationsOrders(request, env, url);
+  }
+  const operationsOrderMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/orders/([0-9a-f-]{36})$`, "i"));
+  if (request.method === "GET" && operationsOrderMatch) {
+    await enforceRateLimit(request, env, "operations", 120, 15 * 60 * 1000);
+    return getOperationsOrder(request, env, operationsOrderMatch[1]);
+  }
+  const deliveryTransitionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/deliveries/([0-9a-f-]{36})/transitions$`, "i"));
+  if (request.method === "POST" && deliveryTransitionMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 120, 15 * 60 * 1000);
+    return transitionDelivery(request, env, deliveryTransitionMatch[1]);
   }
 
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/flows`) {
@@ -265,7 +283,7 @@ async function joinWaitlist(request, env, ctx) {
     const outboxId = crypto.randomUUID();
     const encryptedPayload = await encryptText(
       JSON.stringify({ email: data.email, firstName: data.firstName, confirmationUrl, unsubscribeUrl }),
-      env.PII_ENCRYPTION_KEY,
+      piiKeyForVersion(env, row.pii_key_version),
       `waitlist-outbox:${outboxId}`
     );
     await env.DB.batch([
@@ -396,7 +414,7 @@ async function processWaitlistOutbox(env, outboxId) {
     UPDATE waitlist_outbox
     SET status = 'sending', attempts = attempts + 1
     WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < 12
-    RETURNING id, payload_cipher, payload_iv, attempts
+    RETURNING id, payload_cipher, payload_iv, pii_key_version, attempts
   `).bind(outboxId, now).first();
   if (!row) return;
   try {
@@ -433,9 +451,12 @@ async function runMaintenance(env) {
     env.DB.prepare("UPDATE checkout_attempts SET status = 'expired', updated_at = ? WHERE status IN ('creating', 'created') AND expires_at <= ?").bind(now, now),
     env.DB.prepare("UPDATE checkout_flows SET status = 'expired', last_seen_at = ? WHERE status IN ('active', 'checkout_created') AND expires_at <= ?").bind(now, now),
     env.DB.prepare("UPDATE verification_grants SET status = 'expired' WHERE status IN ('pending', 'verified') AND expires_at <= ?").bind(now),
+    env.DB.prepare("UPDATE verification_grants SET payload_cipher = NULL, payload_iv = NULL WHERE kind = 'delivery' AND status IN ('failed', 'expired') AND payload_cipher IS NOT NULL"),
     env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'pending' AND confirmation_expires_at <= ?").bind(now),
     env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'unsubscribed' AND retention_delete_at <= ?").bind(now),
     env.DB.prepare("UPDATE waitlist_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
+    env.DB.prepare("UPDATE commerce_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
+    env.DB.prepare("DELETE FROM commerce_outbox WHERE status IN ('sent', 'failed') AND created_at <= ?").bind(now - 400 * 24 * 60 * 60 * 1000),
     env.DB.prepare("DELETE FROM rate_limits WHERE updated_at < ?").bind(now - 24 * 60 * 60 * 1000)
   ]);
   const due = await env.DB.prepare(`
@@ -444,6 +465,7 @@ async function runMaintenance(env) {
     ORDER BY next_attempt_at LIMIT 25
   `).bind(now).all();
   for (const row of due.results || []) await processWaitlistOutbox(env, row.id);
+  await processDueCommerceOutbox(env, 25);
 }
 
 function boundedErrorCode(value) {

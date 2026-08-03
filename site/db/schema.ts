@@ -382,6 +382,31 @@ export const paymentEvents = sqliteTable(
   ]
 );
 
+export const commerceOutbox = sqliteTable(
+  "commerce_outbox",
+  {
+    id: text("id").primaryKey(),
+    subjectRef: text("subject_ref").notNull(),
+    kind: text("kind").notNull(),
+    payloadCipher: text("payload_cipher").notNull(),
+    payloadIv: text("payload_iv").notNull(),
+    piiKeyVersion: integer("pii_key_version").notNull(),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: integer("next_attempt_at", { mode: "timestamp_ms" }).notNull(),
+    lastErrorCode: text("last_error_code"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    sentAt: integer("sent_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    uniqueIndex("uq_commerce_outbox_subject_kind").on(table.subjectRef, table.kind),
+    index("idx_commerce_outbox_status_attempt").on(table.status, table.nextAttemptAt),
+    check("ck_commerce_outbox_kind", sql`${table.kind} IN ('order_confirmation', 'operator_new_order', 'operator_paid_exception')`),
+    check("ck_commerce_outbox_status", sql`${table.status} IN ('pending', 'sending', 'sent', 'failed')`),
+    check("ck_commerce_outbox_attempts", sql`${table.attempts} BETWEEN 0 AND 12`)
+  ]
+);
+
 export const fulfillmentClaims = sqliteTable(
   "fulfillment_claims",
   {
@@ -400,6 +425,8 @@ export const orders = sqliteTable(
     checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id),
     paymentProvider: text("payment_provider").notNull(),
     providerPaymentRef: text("provider_payment_ref").notNull(),
+    recipientNameCipher: text("recipient_name_cipher"),
+    recipientNameIv: text("recipient_name_iv"),
     customerEmailCipher: text("customer_email_cipher"),
     customerEmailIv: text("customer_email_iv"),
     customerPhoneCipher: text("customer_phone_cipher"),
@@ -459,6 +486,8 @@ export const deliveries = sqliteTable(
     assignedEmployeeRef: text("assigned_employee_ref"),
     scheduledAt: integer("scheduled_at", { mode: "timestamp_ms" }),
     deliveredAt: integer("delivered_at", { mode: "timestamp_ms" }),
+    recipientAgeCheckedAt: integer("recipient_age_checked_at", { mode: "timestamp_ms" }),
+    addressVerifiedAt: integer("address_verified_at", { mode: "timestamp_ms" }),
     idTypeChecked: text("id_type_checked"),
     status: text("status").notNull().default("pending"),
     failedReason: text("failed_reason"),

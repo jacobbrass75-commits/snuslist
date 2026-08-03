@@ -214,6 +214,14 @@ export async function decryptText(cipher, iv, encodedKey, additionalData = "") {
   return new TextDecoder().decode(plain);
 }
 
+export function piiKeyForVersion(env, version) {
+  const requested = Number(version);
+  const current = Number(env.PII_KEY_VERSION || 1);
+  const encodedKey = requested === current ? env.PII_ENCRYPTION_KEY : env[`PII_ENCRYPTION_KEY_V${requested}`];
+  if (!Number.isInteger(requested) || requested < 1 || !encodedKey) throw new Error(`PII key version ${requested || "unknown"} is unavailable`);
+  return encodedKey;
+}
+
 export function toBase64Url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);

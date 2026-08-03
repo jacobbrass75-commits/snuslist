@@ -1,33 +1,20 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
-import { DatabaseSync } from "node:sqlite";
-
-function migratedDatabase() {
-  const database = new DatabaseSync(":memory:");
-  const directory = join(import.meta.dirname, "..", "drizzle");
-  const migrations = readdirSync(directory).filter((name) => /^\d{4}_.+\.sql$/.test(name)).sort();
-  for (const migration of migrations) {
-    const sql = readFileSync(join(directory, migration), "utf8").replaceAll("--> statement-breakpoint", "");
-    database.exec(sql);
-  }
-  return { database, migrations };
-}
+import { createMigratedD1 } from "./helpers/d1.js";
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
-  const { database, migrations } = migratedDatabase();
-  assert.equal(migrations.length, 5);
+  const { native: database, migrations } = createMigratedD1();
+  assert.equal(migrations.length, 7);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 25);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 26);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
   database.close();
 });
 
 test("inventory reservations are atomic, reversible, and fulfillment-guarded", () => {
-  const { database } = migratedDatabase();
+  const { native: database } = createMigratedD1();
   database.exec(`
     INSERT INTO retail_locations VALUES ('loc_1', 'Snooze Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
     INSERT INTO delivery_zones VALUES ('zone_1', 'loc_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1);

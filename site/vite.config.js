@@ -10,7 +10,8 @@ export default defineConfig({
         legal: resolve(import.meta.dirname, "legal.html"),
         privacy: resolve(import.meta.dirname, "privacy.html"),
         terms: resolve(import.meta.dirname, "terms.html"),
-        orderConfirmation: resolve(import.meta.dirname, "order-confirmation.html")
+        orderConfirmation: resolve(import.meta.dirname, "order-confirmation.html"),
+        operations: resolve(import.meta.dirname, "ops.html")
       }
     }
   }

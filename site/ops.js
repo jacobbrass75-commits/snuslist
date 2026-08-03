@@ -1,0 +1,279 @@
+const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
+
+const state = { token: "", orders: [], selectedOrderId: null, busy: false };
+const auth = document.getElementById("ops-auth");
+const dashboard = document.getElementById("ops-dashboard");
+const authForm = document.getElementById("ops-auth-form");
+const authError = document.getElementById("ops-auth-error");
+const orderList = document.getElementById("ops-order-list");
+const detailPanel = document.getElementById("ops-detail");
+
+authForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = String(new FormData(authForm).get("token") || "");
+  if (token.length < 32) {
+    authError.textContent = "Enter the complete operations credential.";
+    return;
+  }
+  state.token = token;
+  authError.textContent = "";
+  try {
+    await loadOrders();
+    authForm.reset();
+    auth.hidden = true;
+    dashboard.hidden = false;
+    document.getElementById("ops-lock").hidden = false;
+    setConnection(true);
+  } catch (error) {
+    state.token = "";
+    authError.textContent = error.userMessage || "The route desk could not be unlocked.";
+  }
+});
+
+document.getElementById("ops-lock").addEventListener("click", lockDesk);
+document.getElementById("ops-refresh").addEventListener("click", loadOrders);
+document.getElementById("ops-filter").addEventListener("change", loadOrders);
+orderList.addEventListener("click", (event) => {
+  const trigger = event.target.closest("[data-order-id]");
+  if (trigger) loadOrder(trigger.dataset.orderId);
+});
+detailPanel.addEventListener("submit", handleTransition);
+
+async function loadOrders() {
+  if (state.busy || !state.token) return;
+  setBusy(true);
+  try {
+    const query = statusQuery(document.getElementById("ops-filter").value);
+    const payload = await opsFetch(`/internal/orders${query}`);
+    state.orders = payload.orders || [];
+    renderOrders();
+    renderMetrics();
+    document.getElementById("ops-updated").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+    if (state.selectedOrderId && state.orders.some((order) => order.id === state.selectedOrderId)) await loadOrder(state.selectedOrderId);
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    orderList.innerHTML = `<p class="ops-empty">${escapeHtml(error.userMessage || "The order queue is temporarily unavailable.")}</p>`;
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function loadOrder(orderId) {
+  state.selectedOrderId = orderId;
+  renderOrders();
+  detailPanel.innerHTML = '<div class="ops-loading">Decrypting the selected order...</div>';
+  try {
+    const order = await opsFetch(`/internal/orders/${encodeURIComponent(orderId)}`);
+    renderDetail(order);
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    detailPanel.innerHTML = `<p class="ops-empty">${escapeHtml(error.userMessage || "The order could not be loaded.")}</p>`;
+  }
+}
+
+function renderOrders() {
+  if (!state.orders.length) {
+    orderList.innerHTML = '<p class="ops-empty">No orders match this view.</p>';
+    return;
+  }
+  orderList.innerHTML = state.orders.map((order) => `
+    <button class="ops-order ${order.id === state.selectedOrderId ? "is-selected" : ""}" type="button" data-order-id="${escapeAttribute(order.id)}">
+      <span class="ops-order__top"><strong>${escapeHtml(order.reference)}</strong><em class="ops-status ops-status--${escapeAttribute(order.deliveryStatus)}">${escapeHtml(statusLabel(order.deliveryStatus))}</em></span>
+      <span class="ops-order__meta">${escapeHtml(order.serviceZip)} · ${Number(order.itemCount)} ${Number(order.itemCount) === 1 ? "item" : "items"} · ${formatMoney(order.totalAmount, order.currency)}</span>
+      <span class="ops-order__time">${order.scheduledAt ? `Scheduled ${formatDateTime(order.scheduledAt)}` : `Received ${formatDateTime(order.createdAt)}`}</span>
+    </button>
+  `).join("");
+}
+
+function renderMetrics() {
+  const counts = Object.fromEntries(["pending", "scheduled", "out_for_delivery", "failed"].map((status) => [status, state.orders.filter((order) => order.deliveryStatus === status).length]));
+  document.getElementById("ops-metrics").innerHTML = [
+    ["Awaiting review", counts.pending], ["Scheduled", counts.scheduled], ["On route", counts.out_for_delivery], ["Needs resolution", counts.failed]
+  ].map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join("");
+}
+
+function renderDetail(order) {
+  const address = order.address || {};
+  detailPanel.innerHTML = `
+    <div class="ops-detail__head">
+      <div><p class="kicker">${escapeHtml(order.delivery.invoiceNumber)}</p><h2>${escapeHtml(order.reference)}</h2></div>
+      <em class="ops-status ops-status--${escapeAttribute(order.delivery.status)}">${escapeHtml(statusLabel(order.delivery.status))}</em>
+    </div>
+    <div class="ops-detail__grid">
+      <section><h3>Recipient</h3><p><strong>${escapeHtml(order.recipient.name || "Not available")}</strong><br /><a href="mailto:${escapeAttribute(order.recipient.email || "")}">${escapeHtml(order.recipient.email || "")}</a><br /><a href="tel:${escapeAttribute(order.recipient.phone || "")}">${escapeHtml(formatPhone(order.recipient.phone))}</a></p></section>
+      <section><h3>Verified address</h3><p>${escapeHtml(address.line1 || "")}${address.line2 ? `<br />${escapeHtml(address.line2)}` : ""}<br />${escapeHtml(address.city || "")}, CO ${escapeHtml(address.postalCode || "")}</p></section>
+      <section><h3>Route</h3><p>${escapeHtml(order.route.locality || "")}${order.route.deliveryDay ? `<br />Typical route: ${escapeHtml(order.route.deliveryDay)}` : ""}${order.delivery.scheduledAt ? `<br /><strong>${escapeHtml(formatDateTime(order.delivery.scheduledAt))}</strong>` : ""}</p></section>
+      <section><h3>Assignment</h3><p>${escapeHtml(order.delivery.assignedEmployeeRef || "Not assigned")}${order.delivery.failedReason ? `<br />Reason: ${escapeHtml(statusLabel(order.delivery.failedReason))}` : ""}</p></section>
+    </div>
+    <div class="ops-items">
+      <h3>Manifest</h3>
+      ${order.items.map((item) => `<div><span>${escapeHtml(item.product_name)} × ${Number(item.quantity)}<small>Lot ${escapeHtml(item.lot_id)}</small></span><strong>${formatMoney(Number(item.unit_amount) * Number(item.quantity), order.totals.currency)}</strong></div>`).join("")}
+      <div><span>Delivery</span><strong>${formatMoney(order.totals.deliveryAmount, order.totals.currency)}</strong></div>
+      <div><span>Tax</span><strong>${formatMoney(order.totals.taxAmount, order.totals.currency)}</strong></div>
+      <div class="ops-items__total"><span>Total paid</span><strong>${formatMoney(order.totals.totalAmount, order.totals.currency)}</strong></div>
+    </div>
+    ${renderActions(order)}
+    <div class="ops-history"><h3>Audit trail</h3>${order.events.map((event) => `<div><span>${escapeHtml(statusLabel(event.action))}</span><time>${escapeHtml(formatDateTime(event.occurredAt))}</time></div>`).join("") || "<p>No events recorded.</p>"}</div>
+  `;
+}
+
+function renderActions(order) {
+  const delivery = order.delivery;
+  if (["pending", "failed"].includes(delivery.status)) {
+    const defaultTime = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    defaultTime.setMinutes(0, 0, 0);
+    return `<form class="ops-action" data-delivery-id="${escapeAttribute(delivery.id)}" data-action="schedule">
+      <h3>${delivery.status === "failed" ? "Reschedule delivery" : "Schedule delivery"}</h3>
+      <div class="ops-action__fields">
+        <label class="field"><span>Employee reference</span><input name="employeeRef" value="${escapeAttribute(delivery.assignedEmployeeRef || "")}" maxlength="80" required /></label>
+        <label class="field"><span>Delivery time</span><input name="scheduledAt" type="datetime-local" value="${toLocalInput(defaultTime)}" required /></label>
+      </div><button class="button button--ink" type="submit">Confirm schedule</button><p class="form-error" role="alert"></p>
+    </form>`;
+  }
+  if (delivery.status === "scheduled") {
+    return `<form class="ops-action" data-delivery-id="${escapeAttribute(delivery.id)}" data-action="start">
+      <h3>Begin attended route</h3><p>Confirm the assigned employee has the manifest and will check the recipient, address, and government ID.</p>
+      <input name="employeeRef" type="hidden" value="${escapeAttribute(delivery.assignedEmployeeRef)}" />
+      <button class="button button--ink" type="submit">Mark out for delivery</button><p class="form-error" role="alert"></p>
+    </form>`;
+  }
+  if (delivery.status === "out_for_delivery") {
+    return `<div class="ops-action-grid">
+      <form class="ops-action" data-delivery-id="${escapeAttribute(delivery.id)}" data-action="delivered">
+        <h3>Complete handoff</h3><input name="employeeRef" type="hidden" value="${escapeAttribute(delivery.assignedEmployeeRef)}" />
+        <label class="field"><span>Accepted ID type</span><select name="idTypeChecked" required><option value="">Choose ID</option><option value="driver_license">Driver license</option><option value="state_id">State ID</option><option value="passport">Passport</option><option value="military_id">Military ID</option></select></label>
+        <label class="check-row check-row--light"><input name="recipientAgeConfirmed" type="checkbox" required /><span>The verified recipient is 21+ and matches the ID.</span></label>
+        <label class="check-row check-row--light"><input name="addressConfirmed" type="checkbox" required /><span>The handoff address matches the verified order.</span></label>
+        <button class="button button--ink" type="submit">Record delivery</button><p class="form-error" role="alert"></p>
+      </form>
+      <form class="ops-action ops-action--warning" data-delivery-id="${escapeAttribute(delivery.id)}" data-action="failed">
+        <h3>Refuse handoff</h3><input name="employeeRef" type="hidden" value="${escapeAttribute(delivery.assignedEmployeeRef)}" />
+        <label class="field"><span>Reason</span><select name="failureReason" required><option value="">Choose reason</option><option value="recipient_unavailable">Recipient unavailable</option><option value="id_failed">ID check failed</option><option value="address_mismatch">Address mismatch</option><option value="safety_refusal">Safety refusal</option><option value="other">Other</option></select></label>
+        <button class="button button--ink" type="submit">Record failed delivery</button><p class="form-error" role="alert"></p>
+      </form>
+    </div>`;
+  }
+  return `<div class="ops-action ops-action--complete"><h3>${delivery.status === "delivered" ? "Handoff complete" : "No route action available"}</h3><p>${delivery.deliveredAt ? `Delivered ${escapeHtml(formatDateTime(delivery.deliveredAt))}.` : "This record is closed or requires payment reconciliation."}</p></div>`;
+}
+
+async function handleTransition(event) {
+  const form = event.target.closest("form[data-action]");
+  if (!form) return;
+  event.preventDefault();
+  const error = form.querySelector(".form-error");
+  error.textContent = "";
+  if (!form.checkValidity()) {
+    form.reportValidity();
+    return;
+  }
+  if (state.busy) return;
+  setBusy(true);
+  const values = new FormData(form);
+  const action = form.dataset.action;
+  const payload = { action, employeeRef: values.get("employeeRef") };
+  if (action === "schedule") payload.scheduledAt = new Date(values.get("scheduledAt")).getTime();
+  if (action === "delivered") {
+    payload.idTypeChecked = values.get("idTypeChecked");
+    payload.recipientAgeConfirmed = values.get("recipientAgeConfirmed") === "on";
+    payload.addressConfirmed = values.get("addressConfirmed") === "on";
+  }
+  if (action === "failed") payload.failureReason = values.get("failureReason");
+  try {
+    await opsFetch(`/internal/deliveries/${encodeURIComponent(form.dataset.deliveryId)}/transitions`, { method: "POST", body: JSON.stringify(payload) });
+    await loadOrdersAfterMutation(state.selectedOrderId);
+  } catch (requestError) {
+    if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
+    error.textContent = requestError.userMessage || "The delivery record was not updated.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function loadOrdersAfterMutation(orderId) {
+  state.busy = false;
+  await loadOrders();
+  if (orderId) await loadOrder(orderId);
+}
+
+async function opsFetch(path, options = {}) {
+  const response = await fetch(`${config.apiBase}${path}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    ...options,
+    headers: { Accept: "application/json", Authorization: `Bearer ${state.token}`, ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) }
+  });
+  let payload = {};
+  try { payload = await response.json(); } catch { /* Use generic error. */ }
+  if (!response.ok) {
+    const error = new Error(payload.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    error.userMessage = payload.message;
+    throw error;
+  }
+  return payload;
+}
+
+function statusQuery(filter) {
+  const statuses = {
+    delivered: ["delivered"],
+    exceptions: ["paid_exception", "failed_delivery", "refunded", "disputed"],
+    all: ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "delivered", "failed_delivery", "cancelled", "refunded", "disputed"]
+  }[filter];
+  if (!statuses) return "";
+  const query = new URLSearchParams();
+  statuses.forEach((status) => query.append("status", status));
+  return `?${query}`;
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  document.querySelectorAll(".ops-dashboard button, .ops-dashboard input, .ops-dashboard select").forEach((element) => { element.disabled = busy; });
+}
+
+function setConnection(connected) {
+  const connection = document.getElementById("ops-connection");
+  connection.classList.toggle("is-online", connected);
+  connection.lastChild.textContent = connected ? " Connected" : " Locked";
+}
+
+function lockDesk(message = "") {
+  state.token = "";
+  state.orders = [];
+  state.selectedOrderId = null;
+  dashboard.hidden = true;
+  auth.hidden = false;
+  document.getElementById("ops-lock").hidden = true;
+  authError.textContent = message;
+  setConnection(false);
+  authForm.querySelector("input").focus();
+}
+
+function statusLabel(value) {
+  return String(value || "").replace(/^delivery\./, "").replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function formatMoney(amount, currency = "usd") {
+  return new Intl.NumberFormat("en-US", { style: "currency", currency: String(currency).toUpperCase() }).format((Number(amount) || 0) / 100);
+}
+
+function formatDateTime(value) {
+  return new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(new Date(Number(value)));
+}
+
+function formatPhone(value) {
+  const digits = String(value || "").replace(/\D/g, "").replace(/^1/, "");
+  return digits.length === 10 ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : String(value || "");
+}
+
+function toLocalInput(date) {
+  const shifted = new Date(date.getTime() - date.getTimezoneOffset() * 60 * 1000);
+  return shifted.toISOString().slice(0, 16);
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[character]);
+}
+
+function escapeAttribute(value) {
+  return escapeHtml(value).replace(/`/g, "&#096;");
+}

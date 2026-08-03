@@ -5,6 +5,7 @@ import {
   encryptText,
   hmac,
   hmacText,
+  piiKeyForVersion,
   securityHeaders,
   validateCart,
   validateDeliveryDetails,
@@ -80,6 +81,13 @@ test("PII encryption binds ciphertext to its record context", async () => {
   const encrypted = await encryptText("80202", key, "flow:grant:delivery");
   assert.equal(await decryptText(encrypted.cipher, encrypted.iv, key, "flow:grant:delivery"), "80202");
   await assert.rejects(() => decryptText(encrypted.cipher, encrypted.iv, key, "other-record"));
+});
+
+test("PII key lookup preserves decryptability across rotations", () => {
+  const env = { PII_KEY_VERSION: "2", PII_ENCRYPTION_KEY: "current", PII_ENCRYPTION_KEY_V1: "previous" };
+  assert.equal(piiKeyForVersion(env, 2), "current");
+  assert.equal(piiKeyForVersion(env, 1), "previous");
+  assert.throws(() => piiKeyForVersion(env, 3), /unavailable/);
 });
 
 test("timed signatures enforce payload, secret, and replay window", async () => {

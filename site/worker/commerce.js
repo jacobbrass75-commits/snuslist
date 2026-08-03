@@ -6,6 +6,7 @@ import {
   hmac,
   httpError,
   jsonResponse,
+  piiKeyForVersion,
   randomToken,
   readJson,
   readRawBody,
@@ -15,6 +16,7 @@ import {
   verifyTimedSignature
 } from "./lib.js";
 import { paymentAdapter } from "./payments/index.js";
+import { processCommerceOutbox } from "./notifications.js";
 
 const FLOW_COOKIE = "__Host-snooze_flow";
 const FLOW_TTL_MS = 90 * 60 * 1000;
@@ -30,7 +32,8 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     "STRIPE_DELIVERY_TAX_CODE",
     "AGE_VERIFICATION_PROVIDER", "AGE_VERIFICATION_PROVIDER_ENDPOINT", "AGE_VERIFICATION_PROVIDER_SECRET", "AGE_VERIFICATION_WEBHOOK_SECRET",
     "DELIVERY_VERIFICATION_PROVIDER", "DELIVERY_VERIFICATION_PROVIDER_ENDPOINT", "DELIVERY_VERIFICATION_PROVIDER_SECRET",
-    "PII_ENCRYPTION_KEY", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "PUBLIC_ORIGIN", "SOURCE_RETAIL_LOCATION_ID"
+    "PII_ENCRYPTION_KEY", "CHECKOUT_HMAC_KEY", "RATE_LIMIT_HMAC_KEY", "MAINTENANCE_TOKEN", "OPS_API_TOKEN",
+    "EMAIL_PROVIDER_ENDPOINT", "EMAIL_PROVIDER_TOKEN", "OPERATIONS_EMAIL", "PUBLIC_ORIGIN", "SOURCE_RETAIL_LOCATION_ID"
   ];
   if (env.LIVE_CHECKOUT_ENABLED !== "true") return { available: false, reason: "kill_switch" };
   if (requiredEnv.some((key) => !env[key])) return { available: false, reason: "adapter_configuration" };
@@ -44,8 +47,11 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     !isHttpsUrl(env.PUBLIC_ORIGIN) ||
     !isHttpsUrl(env.AGE_VERIFICATION_PROVIDER_ENDPOINT) ||
     !isHttpsUrl(env.DELIVERY_VERIFICATION_PROVIDER_ENDPOINT) ||
+    !isHttpsUrl(env.EMAIL_PROVIDER_ENDPOINT) ||
+    !isEmail(env.OPERATIONS_EMAIL) ||
     String(env.AGE_VERIFICATION_WEBHOOK_SECRET).length < 32 ||
-    String(env.MAINTENANCE_TOKEN).length < 32
+    String(env.MAINTENANCE_TOKEN).length < 32 ||
+    String(env.OPS_API_TOKEN).length < 32
   ) return { available: false, reason: "adapter_configuration" };
   try {
     await Promise.all([
@@ -273,7 +279,7 @@ export async function createPaymentSession(request, env) {
   const delivery = JSON.parse(await decryptText(
     grants.delivery.payload_cipher,
     grants.delivery.payload_iv,
-    env.PII_ENCRYPTION_KEY,
+    piiKeyForVersion(env, grants.delivery.payload_key_version),
     grantAad(flow.id, grants.delivery.id, "delivery")
   ));
   const deliveryAmount = Number(grants.delivery.delivery_fee_amount || 0);
@@ -393,7 +399,7 @@ export async function createPaymentSession(request, env) {
   return jsonResponse({ url: session.url, expiresAt: session.expiresAt }, 201);
 }
 
-export async function handleStripeWebhook(request, env) {
+export async function handleStripeWebhook(request, env, ctx) {
   if (!env.PAYMENT_WEBHOOK_SECRET) throw httpError(503, "webhook_unconfigured", "Webhook unavailable.");
   const rawBody = await readRawBody(request);
   if (!await verifyTimedSignature(rawBody, request.headers.get("Stripe-Signature"), env.PAYMENT_WEBHOOK_SECRET)) {
@@ -431,8 +437,9 @@ export async function handleStripeWebhook(request, env) {
   if (!claim) return jsonResponse({ received: true });
 
   try {
+    let outboxIds = [];
     if (["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event.type)) {
-      await fulfillStripeCheckout(event, env);
+      outboxIds = await fulfillStripeCheckout(event, env);
     } else if (["checkout.session.expired", "checkout.session.async_payment_failed"].includes(event.type)) {
       await closeFailedCheckout(event, env);
     } else if (event.type === "charge.refunded") {
@@ -443,6 +450,7 @@ export async function handleStripeWebhook(request, env) {
       await env.DB.prepare("UPDATE payment_events SET status = 'ignored', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
         .bind(Date.now(), event.id).run();
     }
+    if (outboxIds.length) ctx?.waitUntil(Promise.all(outboxIds.map((id) => processCommerceOutbox(env, id))));
     return jsonResponse({ received: true });
   } catch (error) {
     await env.DB.prepare("UPDATE payment_events SET status = 'failed', error_code = ? WHERE provider = 'stripe' AND event_id = ?")
@@ -503,6 +511,7 @@ async function fulfillStripeCheckout(event, env) {
   const attempt = await env.DB.prepare(`
     SELECT checkout.*, age.provider_ref AS age_provider_ref,
       delivery.payload_cipher AS delivery_payload_cipher, delivery.payload_iv AS delivery_payload_iv,
+      delivery.payload_key_version AS delivery_payload_key_version,
       delivery.zone_id AS grant_zone_id
     FROM checkout_attempts checkout
     JOIN verification_grants age ON age.id = checkout.age_grant_id
@@ -521,8 +530,7 @@ async function fulfillStripeCheckout(event, env) {
     Boolean(session.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true") ||
     !/^pi_[A-Za-z0-9]+$/.test(paymentRef)
   ) {
-    await markPaidException(attempt.id, event.id, "payment_identity_mismatch", env);
-    return;
+    return markPaidException(attempt.id, event.id, "payment_identity_mismatch", env);
   }
   const sessionSubtotal = Number(session.amount_subtotal || 0);
   const discountAmount = Number(session.total_details?.amount_discount || 0);
@@ -534,22 +542,72 @@ async function fulfillStripeCheckout(event, env) {
     discountAmount > attempt.subtotal_amount ||
     totalAmount !== attempt.subtotal_amount - discountAmount + attempt.delivery_amount + taxAmount
   ) {
-    await markPaidException(attempt.id, event.id, "payment_amount_mismatch", env);
-    return;
+    return markPaidException(attempt.id, event.id, "payment_amount_mismatch", env);
   }
 
   const delivery = JSON.parse(await decryptText(
     attempt.delivery_payload_cipher,
     attempt.delivery_payload_iv,
-    env.PII_ENCRYPTION_KEY,
+    piiKeyForVersion(env, attempt.delivery_payload_key_version),
     grantAad(attempt.flow_id, attempt.delivery_grant_id, "delivery")
   ));
   const orderId = crypto.randomUUID();
   const now = Date.now();
-  const [emailEncrypted, phoneEncrypted, addressEncrypted] = await Promise.all([
-    encryptText(session.customer_details?.email || delivery.email, env.PII_ENCRYPTION_KEY, `order:${orderId}:email`),
+  const customerEmail = session.customer_details?.email || delivery.email;
+  const manifest = await env.DB.prepare(`
+    SELECT line.sku, sku.display_name, line.quantity, line.unit_amount
+    FROM checkout_lines line JOIN catalog_skus sku ON sku.sku = line.sku
+    WHERE line.checkout_id = ? ORDER BY sku.display_name
+  `).bind(attempt.id).all();
+  const orderReference = publicOrderReference(orderId);
+  const operationsUrl = `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`;
+  const confirmationOutboxId = crypto.randomUUID();
+  const operatorOutboxId = crypto.randomUUID();
+  const confirmationPayload = {
+    template: "snooze-order-confirmation",
+    email: customerEmail,
+    recipientName: delivery.recipientName,
+    orderReference,
+    items: (manifest.results || []).map((line) => ({
+      sku: line.sku,
+      name: line.display_name,
+      quantity: Number(line.quantity),
+      unitAmount: Number(line.unit_amount)
+    })),
+    totals: {
+      subtotalAmount: attempt.subtotal_amount,
+      discountAmount,
+      deliveryAmount: attempt.delivery_amount,
+      taxAmount,
+      totalAmount,
+      currency: "usd"
+    },
+    message: "Payment is confirmed. Delivery is not scheduled until the route team completes its review."
+  };
+  const operatorPayload = {
+    template: "snooze-operator-new-order",
+    email: env.OPERATIONS_EMAIL,
+    orderReference,
+    serviceZip: delivery.address.postalCode,
+    itemCount: (manifest.results || []).reduce((sum, line) => sum + Number(line.quantity), 0),
+    totalAmount,
+    currency: "usd",
+    operationsUrl
+  };
+  const [
+    recipientNameEncrypted,
+    emailEncrypted,
+    phoneEncrypted,
+    addressEncrypted,
+    confirmationEncrypted,
+    operatorEncrypted
+  ] = await Promise.all([
+    encryptText(delivery.recipientName, env.PII_ENCRYPTION_KEY, `order:${orderId}:recipient-name`),
+    encryptText(customerEmail, env.PII_ENCRYPTION_KEY, `order:${orderId}:email`),
     encryptText(delivery.phone, env.PII_ENCRYPTION_KEY, `order:${orderId}:phone`),
-    encryptText(JSON.stringify(delivery.address), env.PII_ENCRYPTION_KEY, `order:${orderId}:address`)
+    encryptText(JSON.stringify(delivery.address), env.PII_ENCRYPTION_KEY, `order:${orderId}:address`),
+    encryptText(JSON.stringify(confirmationPayload), env.PII_ENCRYPTION_KEY, `commerce-outbox:${confirmationOutboxId}`),
+    encryptText(JSON.stringify(operatorPayload), env.PII_ENCRYPTION_KEY, `commerce-outbox:${operatorOutboxId}`)
   ]);
   const invoiceNumber = `SS-${orderId.replace(/-/g, "").slice(0, 12).toUpperCase()}`;
   try {
@@ -561,13 +619,15 @@ async function fulfillStripeCheckout(event, env) {
       env.DB.prepare(`
         INSERT INTO orders (
           id, checkout_id, payment_provider, provider_payment_ref, customer_email_cipher, customer_email_iv,
-          customer_phone_cipher, customer_phone_iv, delivery_address_cipher, delivery_address_iv, pii_key_version,
+          recipient_name_cipher, recipient_name_iv, customer_phone_cipher, customer_phone_iv,
+          delivery_address_cipher, delivery_address_iv, pii_key_version,
           service_zip, age_verification_ref, source_retail_location_id, status,
           subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
           privacy_policy_version, terms_version, created_at, updated_at, retention_delete_at
-        ) VALUES (?, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_pending_review', ?, ?, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid_pending_review', ?, ?, ?, ?, ?, 'usd', ?, ?, ?, ?, ?)
       `).bind(
-        orderId, attempt.id, paymentRef, emailEncrypted.cipher, emailEncrypted.iv, phoneEncrypted.cipher, phoneEncrypted.iv,
+        orderId, attempt.id, paymentRef, emailEncrypted.cipher, emailEncrypted.iv,
+        recipientNameEncrypted.cipher, recipientNameEncrypted.iv, phoneEncrypted.cipher, phoneEncrypted.iv,
         addressEncrypted.cipher, addressEncrypted.iv, Number(env.PII_KEY_VERSION || 1), delivery.address.postalCode,
         attempt.age_provider_ref, attempt.retail_location_id, attempt.subtotal_amount, discountAmount, attempt.delivery_amount,
         taxAmount, totalAmount, attempt.privacy_policy_version, attempt.terms_version, now, now, now + RETENTION_MS
@@ -592,7 +652,7 @@ async function fulfillStripeCheckout(event, env) {
       ),
       env.DB.prepare("UPDATE inventory_reservations SET status = 'consumed', consumed_at = ? WHERE checkout_id = ? AND status = 'reserved'")
         .bind(now, attempt.id),
-      env.DB.prepare("UPDATE verification_grants SET status = 'consumed', consumed_at = ? WHERE id IN (?, ?) AND status = 'verified'")
+      env.DB.prepare("UPDATE verification_grants SET status = 'consumed', consumed_at = ?, payload_cipher = NULL, payload_iv = NULL WHERE id IN (?, ?) AND status = 'verified'")
         .bind(now, attempt.age_grant_id, attempt.delivery_grant_id),
       env.DB.prepare("UPDATE checkout_attempts SET status = 'paid', updated_at = ? WHERE id = ? AND status = 'created'")
         .bind(now, attempt.id),
@@ -601,21 +661,49 @@ async function fulfillStripeCheckout(event, env) {
       env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = NULL WHERE provider = 'stripe' AND event_id = ?")
         .bind(attempt.id, now, event.id),
       env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, 'payment:webhook', 'order.created', 'order', ?, ?, ?)")
-        .bind(crypto.randomUUID(), orderId, JSON.stringify({ checkoutId: attempt.id, eventId: event.id }), now)
+        .bind(crypto.randomUUID(), orderId, JSON.stringify({ checkoutId: attempt.id, eventId: event.id }), now),
+      env.DB.prepare(`
+        INSERT INTO commerce_outbox (
+          id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+          status, attempts, next_attempt_at, created_at
+        ) VALUES (?, ?, 'order_confirmation', ?, ?, ?, 'pending', 0, ?, ?)
+      `).bind(
+        confirmationOutboxId, orderId, confirmationEncrypted.cipher, confirmationEncrypted.iv,
+        Number(env.PII_KEY_VERSION || 1), now, now
+      ),
+      env.DB.prepare(`
+        INSERT INTO commerce_outbox (
+          id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+          status, attempts, next_attempt_at, created_at
+        ) VALUES (?, ?, 'operator_new_order', ?, ?, ?, 'pending', 0, ?, ?)
+      `).bind(
+        operatorOutboxId, orderId, operatorEncrypted.cipher, operatorEncrypted.iv,
+        Number(env.PII_KEY_VERSION || 1), now, now
+      )
     ]);
+    return [confirmationOutboxId, operatorOutboxId];
   } catch (error) {
     const existing = await env.DB.prepare("SELECT id FROM orders WHERE checkout_id = ?").bind(attempt.id).first();
     if (existing) {
       await env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
         .bind(attempt.id, Date.now(), event.id).run();
-      return;
+      return [];
     }
-    await markPaidException(attempt.id, event.id, boundedCode(error?.message || "fulfillment_failed"), env);
+    return markPaidException(attempt.id, event.id, boundedCode(error?.message || "fulfillment_failed"), env);
   }
 }
 
 async function markPaidException(checkoutId, eventId, code, env) {
   const now = Date.now();
+  const outboxId = crypto.randomUUID();
+  const payload = await encryptText(JSON.stringify({
+    template: "snooze-operator-paid-exception",
+    email: env.OPERATIONS_EMAIL,
+    checkoutReference: publicOrderReference(checkoutId),
+    eventId,
+    code: boundedCode(code),
+    operationsUrl: `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`
+  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
   await env.DB.batch([
     env.DB.prepare("UPDATE checkout_attempts SET status = 'paid_exception', updated_at = ? WHERE id = ? AND status IN ('creating', 'created')")
       .bind(now, checkoutId),
@@ -635,8 +723,18 @@ async function markPaidException(checkoutId, eventId, code, env) {
     env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ?, error_code = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(checkoutId, now, boundedCode(code), eventId),
     env.DB.prepare("INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at) VALUES (?, 'payment:webhook', 'checkout.paid_exception', 'checkout', ?, ?, ?)")
-      .bind(crypto.randomUUID(), checkoutId, JSON.stringify({ eventId, code: boundedCode(code) }), now)
+      .bind(crypto.randomUUID(), checkoutId, JSON.stringify({ eventId, code: boundedCode(code) }), now),
+    env.DB.prepare(`
+      INSERT INTO commerce_outbox (
+        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+        status, attempts, next_attempt_at, created_at
+      ) VALUES (?, ?, 'operator_paid_exception', ?, ?, ?, 'pending', 0, ?, ?)
+      ON CONFLICT(subject_ref, kind) DO NOTHING
+    `).bind(outboxId, checkoutId, payload.cipher, payload.iv, Number(env.PII_KEY_VERSION || 1), now, now)
   ]);
+  const stored = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
+    .bind(checkoutId).first();
+  return stored ? [stored.id] : [];
 }
 
 async function closeFailedCheckout(event, env) {
@@ -862,6 +960,11 @@ function isHttpsUrl(value) {
   } catch {
     return false;
   }
+}
+
+function isEmail(value) {
+  const email = String(value || "").trim();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 function numberOr(value, fallback) {
