@@ -211,6 +211,39 @@ export const deliveryRouteSlotTransitions = sqliteTable(
   ]
 );
 
+export const catalogAuthorityReviews = sqliteTable(
+  "catalog_authority_reviews",
+  {
+    id: text("id").primaryKey(),
+    sku: text("sku").notNull(),
+    status: text("status").notNull(),
+    pathway: text("pathway").notNull(),
+    productClass: text("product_class").notNull(),
+    brand: text("brand").notNull(),
+    exactProductIdentity: text("exact_product_identity").notNull(),
+    flavor: text("flavor").notNull(),
+    format: text("format").notNull(),
+    strengthMg: integer("strength_mg").notNull(),
+    pouchesPerCan: integer("pouches_per_can").notNull(),
+    officialRecordUrl: text("official_record_url").notNull(),
+    officialRecordRef: text("official_record_ref").notNull(),
+    evidenceDigest: text("evidence_digest").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    reviewerRef: text("reviewer_ref").notNull(),
+    checkedAt: integer("checked_at", { mode: "timestamp_ms" }).notNull(),
+    nextReviewAt: integer("next_review_at", { mode: "timestamp_ms" }).notNull(),
+    supersedesReviewId: text("supersedes_review_id"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    index("idx_catalog_authority_sku_review").on(table.sku, table.status, table.nextReviewAt),
+    check("ck_catalog_authority_status", sql`${table.status} IN ('confirmed', 'not_confirmed', 'withdrawn', 'superseded')`),
+    check("ck_catalog_authority_pathway", sql`${table.pathway} IN ('pmta_marketing_granted_order', 'substantial_equivalence_order', 'exemption_order', 'preexisting_status', 'other_counsel_reviewed')`),
+    check("ck_catalog_authority_product_class", sql`${table.productClass} IN ('nicotine_pouch', 'snus')`),
+    check("ck_catalog_authority_review_window", sql`${table.checkedAt} > 0 AND ${table.nextReviewAt} > ${table.checkedAt}`)
+  ]
+);
+
 export const catalogSkus = sqliteTable(
   "catalog_skus",
   {
@@ -228,6 +261,7 @@ export const catalogSkus = sqliteTable(
     marketingAuthorityRef: text("marketing_authority_ref").notNull(),
     authorityCheckedAt: integer("authority_checked_at", { mode: "timestamp_ms" }).notNull(),
     authorityReviewExpiresAt: integer("authority_review_expires_at", { mode: "timestamp_ms" }).notNull(),
+    authorityReviewId: text("authority_review_id").references(() => catalogAuthorityReviews.id, { onDelete: "restrict" }),
     distributorSku: text("distributor_sku").notNull(),
     taxClass: text("tax_class").notNull(),
     ...timestamps,
@@ -237,6 +271,7 @@ export const catalogSkus = sqliteTable(
   (table) => [
     uniqueIndex("uq_catalog_distributor_sku").on(table.distributorSku),
     index("idx_catalog_active_review").on(table.active, table.authorityReviewExpiresAt),
+    index("idx_catalog_active_authority_review").on(table.active, table.authorityReviewId, table.authorityReviewExpiresAt),
     index("idx_catalog_active_media_review").on(table.active, table.productMediaReviewExpiresAt),
     check("ck_catalog_strength", sql`${table.strengthMg} > 0`),
     check("ck_catalog_pouch_count", sql`${table.pouchesPerCan} > 0`),

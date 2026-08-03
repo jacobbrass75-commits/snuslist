@@ -417,6 +417,25 @@ test("required nicotine warning and policy approval gate are present", () => {
   assert.doesNotMatch(index, /\bmild\b/i);
 });
 
+test("draft launch pages turn blockers into an owner handoff without weakening preview locks", () => {
+  const legal = readFileSync(resolve(root, "legal.html"), "utf8");
+  const privacy = readFileSync(resolve(root, "privacy.html"), "utf8");
+  const terms = readFileSync(resolve(root, "terms.html"), "utf8");
+  const config = readFileSync(resolve(root, "config.js"), "utf8");
+  const styles = readFileSync(resolve(root, "styles.css"), "utf8");
+
+  assert.match(legal, /id="owner-launch-sequence"/);
+  assert.match(legal, /Retailer availability alone is not federal authorization evidence\./);
+  assert.match(legal, /if evidence is missing, expired, uncertain, or does not match the deployed operation, keep signup and checkout off\./);
+  assert.match(privacy, /data-policy-status="draft" data-policy-version="preview-2026-08-03"/);
+  assert.match(terms, /data-policy-status="draft" data-policy-version="preview-2026-08-03"/);
+  assert.match(privacy, /identified-gap checklist, not a claim that the final notice is legally complete/);
+  assert.match(terms, /identified-gap checklist, not a claim that the final terms are legally complete/);
+  assert.match(config, /shipped to every browser: use only a public, monitored mailbox/);
+  assert.match(config, /supportEmail:\s*""/);
+  assert.match(styles, /\.owner-record \{ display: grid/);
+});
+
 test("route desk renders SKU-specific product-media blockers safely", () => {
   const opsHtml = readFileSync(resolve(root, "ops.html"), "utf8");
   const ops = readFileSync(resolve(root, "ops.js"), "utf8");
@@ -546,7 +565,7 @@ test("policy release metadata fingerprints the exact coordinated draft bundle", 
   assert.match(release.sha256, /^[a-f0-9]{64}$/);
   assert.equal(release.evidenceRef, `policy-sha256:${release.sha256}`);
   assert.deepEqual(release.documents.map(({ kind, status, version }) => ({ kind, status, version })), [
-    { kind: "privacy", status: "draft", version: "preview-2026-08-02" },
-    { kind: "terms", status: "draft", version: "preview-2026-08-02" }
+    { kind: "privacy", status: "draft", version: "preview-2026-08-03" },
+    { kind: "terms", status: "draft", version: "preview-2026-08-03" }
   ]);
 });

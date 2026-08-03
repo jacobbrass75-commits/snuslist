@@ -14,6 +14,7 @@ Complete this card for each release. Blank fields are a stop condition. The auth
 | Per-SKU commercial product-media authorization |  |  |  |  |
 | Tax configuration |  |  |  |  |
 | Identity and address providers |  |  |  |  |
+| 21+ owner/employee delivery roster and no-event procedure |  |  |  |  |
 | Email, maintenance, and on-call operations |  |  |  |  |
 | Final Snus-branded customer domain and social metadata |  |  |  |  |
 | Final privacy, sales, promotion, and renewal terms |  |  |  |  |
@@ -49,7 +50,7 @@ The private build intentionally ships `noindex,nofollow`, a response-level `X-Ro
 - Match each exact SKU to the FDA's current [authorized nicotine-pouch list](https://www.fda.gov/tobacco-products/market-and-distribute-tobacco-product/nicotine-pouch-products-authorized-fda) or other exact, counsel-reviewed federal marketing authority, and record the product identity, order/reference, source URL, review date, reviewer, and expiry. A foreign retailer listing, distributor invoice, import availability, brand-level authorization, or similarly named U.S. product is not authority for the exact SKU.
 - Prohibit catalog activation when evidence is missing, expired, or does not match the physical product.
 
-Evidence maps to `exact_sku_catalog`; catalog rows and inventory lots remain inactive until reviewed.
+Evidence maps to `exact_sku_catalog`; catalog rows and inventory lots remain inactive until reviewed. Every active row must point to one immutable `catalog_authority_reviews` record whose product class, brand, flavor, format, strength, pouch count, evidence reference, checked date, and next-review date match that exact SKU. Migration `0037_exact_product_authority_reviews.sql` deactivates every legacy row rather than guessing a federal record. Checkout, the storefront, renewal, inventory receiving, and readiness all join the matched authority view.
 
 Commercial product-photo rights map separately to the portfolio control `product_media_rights` and the per-SKU `catalog_skus.product_media_ref` / `product_media_review_expires_at` fields. For every active SKU, the immutable evidence record must identify the internal and distributor SKU, exact local asset path and SHA-256 digest, grantor or rights holder, permitted usage/channel/territory, review owner, review date, and expiry or revocation terms. The research-only SnusMe manifest proves provenance and exact source bytes; attribution and provenance are not permission and cannot satisfy either rights control.
 
@@ -85,7 +86,7 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 - Bind each short-lived age grant and delivery-zone grant to an HttpOnly checkout-flow cookie.
 - Collect the street address only during the verified checkout flow, encrypt it at rest, and never trust a browser-supplied zone result.
 - Deliver only by an owner or employee age 21+ working for the licensed operator; no shipping, third-party couriers, events, or unattended drops. Receive and originate the order at the licensed retail location, and require the recipient's valid government-issued photo ID again at handoff, as required by Colorado's current [Rule 7-1200](https://sbg.colorado.gov/sites/sbg/files/documents/2026_Colorado_Tobacco_Rules_eff.01.2026.pdf).
-- At handoff, record order received time, invoice/order number, delivery time, ID type checked, verified delivery address, employee, and result. Retain the Rule 7-1200 delivery record for at least one year; the application currently schedules encrypted order and delivery records for 400-day retention, which must stay aligned with the final privacy schedule and any litigation, recall, tax, or license holds.
+- At handoff, record order received time, invoice/order number, delivery time, ID type checked, verified delivery address, employee, and result. Retain the Rule 7-1200 delivery record for at least one year; the application extends both encrypted order and delivery retention clocks to at least 400 days after a successful handoff and refuses early redaction while either clock remains current. This schedule must stay aligned with the final privacy notice and any litigation, recall, tax, or license holds.
 - Keep controls, retail and delivery permits, catalog authority reviews, delivery zones, and lot expiry valid through the server's 14-day operating horizon; never schedule a delivery beyond that checked horizon.
 - The hosted age adapter must accept the server flow reference, opaque state, return/cancel URLs, and webhook URL. Its webhook must use `t=<unix>,v1=<hex HMAC-SHA256>` over `timestamp.raw_body`, echo the state, and return a non-PII provider reference, `over21`, verification time, and expiry.
 - The address adapter must authenticate server-to-server and return a non-PII reference, `verified`, normalized U.S. address fields, and expiry. Its normalization and deliverability behavior must be documented and tested against apartment, typo, P.O. box, boundary, and unsupported-address cases.
@@ -94,7 +95,7 @@ Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emer
 
 Open an evidenced route slot before checkout: exact Boulder zone, start, end, cutoff, eligible driver, and attended-stop capacity. Checkout claims one database-enforced hold, and a full route rejects the purchase before Stripe. Close a route to stop new bookings while preserving confirmed stops; cancel only an empty route, with separate evidence, because cancellation is terminal. Dispatch is blocked before cutoff, outside the one-hour start window, while any hold remains, while a confirmed stop is unscheduled, or after the assigned driver leaves the active roster. The final delivered or failed stop completes the route automatically, and a pre-delivery full refund or dispute releases its confirmed capacity. A failed attempt must claim new capacity. Treat **Post-payment delivery recovery** as launch-blocking: reconcile every paid stop that missed its route, remains in flight more than one hour after the route, failed delivery, or lacks its confirmed claim before accepting more capacity. Do not edit any route window that has booking history.
 
-Evidence maps to `age_verification` and `service_zone`.
+Evidence maps to `age_verification`, `service_zone`, `delivery_employee_eligibility`, and `non_event_delivery`. The last two controls must identify the reviewed 21+ owner/employee roster and no-event classification/refusal procedure; environment-variable roster strings alone are not evidence and per-person workforce authentication remains required before public launch.
 
 ## 5. Waitlist and privacy
 
@@ -140,4 +141,5 @@ Promotions and recurring orders are implemented behind separate launch controls.
 10. Document secret rotation and rollback, identify the route-desk operators who can engage the durable checkout pause immediately, and identify the deployment administrator who can disable `LIVE_CHECKOUT_ENABLED` and `WAITLIST_ENABLED`.
 11. Seed one licensed retail location, exact active delivery zones, fixed provider prices, exact catalog records, invoice-backed lots, and evidenced attended route slots. Never seed fictional production inventory or capacity.
 12. Enable required D1 compliance controls with evidence and expiry dates.
-13. After the owner go/no-go, record restart approval, clear the durable checkout pause through the controlled database procedure, enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, route-capacity, and delivery records.
+13. Capture authenticated readiness and the deployed policy release, complete the private packet in `docs/production-evidence.example.json`, and run the command in `docs/production-evidence.md` against the exact clean build. A passing result means the recorded references are technically consistent; it is not legal approval and it changes no switch.
+14. After the owner go/no-go, record restart approval, clear the durable checkout pause through the controlled database procedure, enable the environment kill switch last, monitor the first transactions manually, and reconcile payment, order, inventory, route-capacity, and delivery records.

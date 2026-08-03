@@ -1173,7 +1173,8 @@ function seedSubscriptionCommerce(database, now) {
   `).run(now + 2 * 24 * 60 * 60 * 1000, now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000, now + 24 * 60 * 60 * 1000, now, now);
   const controls = [
     "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog", "product_media_rights",
-    "tax_configuration", "age_verification", "service_zone", "notification_delivery", "subscription_approval"
+    "tax_configuration", "age_verification", "service_zone", "notification_delivery", "delivery_employee_eligibility", "non_event_delivery",
+    "subscription_approval"
   ];
   const insertControl = database.prepare(`
     INSERT INTO compliance_controls (
@@ -1196,10 +1197,23 @@ function seedSubscriptionCommerce(database, now) {
       product_media_ref, product_media_review_expires_at
     ) VALUES (
       'SKU-1', '77 Watermelon Ice Strong', '77', 'Poland', 'nicotine_pouch', 'Watermelon', 'Slim',
-      10.4, 20, 12, 1, 'authority_ref', ?, ?, '773020', 'txcd_123', ?, ?,
+      10.4, 20, 12, 0, 'authority_ref', ?, ?, '773020', 'txcd_123', ?, ?,
       'media_rights_77_watermelon', ?
     )
   `).run(now, through, now, now, through);
+  database.prepare(`
+    INSERT INTO catalog_authority_reviews (
+      id, sku, status, pathway, product_class, brand, exact_product_identity, flavor, format,
+      strength_mg, pouches_per_can, official_record_url, official_record_ref, evidence_digest,
+      evidence_ref, reviewer_ref, checked_at, next_review_at, supersedes_review_id, created_at
+    ) VALUES (
+      'authority_review_SKU-1', 'SKU-1', 'confirmed', 'other_counsel_reviewed', 'nicotine_pouch', '77',
+      '77 Watermelon Ice Strong test authority fixture', 'Watermelon', 'Slim', 10.4, 20,
+      'https://www.fda.gov/test-fixture', 'TEST-ONLY-SKU-1', ?, 'authority_ref', 'role:test-reviewer',
+      ?, ?, NULL, ?
+    )
+  `).run("a".repeat(64), now, through, now);
+  database.prepare("UPDATE catalog_skus SET authority_review_id = 'authority_review_SKU-1', active = 1 WHERE sku = 'SKU-1'").run();
   database.prepare(`
     INSERT INTO catalog_prices (
       sku, provider, mode, price_ref, unit_amount, currency, tax_rate_ref, active, created_at, updated_at

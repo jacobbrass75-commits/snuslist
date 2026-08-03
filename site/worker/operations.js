@@ -18,6 +18,7 @@ import {
   providerConfigurationDigest,
   stripeWebhookProbeConfigurationIssues
 } from "./provider-readiness.js";
+import { POLICY_RELEASE } from "./policy-release.js";
 
 const ACTIVE_ORDER_STATUSES = ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "failed_delivery"];
 const ALL_ORDER_STATUSES = new Set([
@@ -26,6 +27,7 @@ const ALL_ORDER_STATUSES = new Set([
 const ID_TYPES = new Set(["driver_license", "state_id", "passport", "military_id"]);
 const FAILURE_REASONS = new Set(["recipient_unavailable", "id_failed", "address_mismatch", "safety_refusal", "other"]);
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
+const DELIVERY_RECORD_RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
 const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const SUBSCRIPTION_MANAGE_TOKEN_TTL_MS = 400 * 24 * 60 * 60 * 1000;
 
@@ -206,10 +208,11 @@ export async function getOperationsReadiness(request, env) {
     .map((value) => value.trim()).filter((value) => /^[A-Za-z0-9._:-]{2,80}$/.test(value));
   const routeEmployeeBindings = routeEmployeeRefs.length ? routeEmployeeRefs : ["__no_active_driver__"];
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
-  const [commerce, commercePreflight, providerProbe, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries, paidExceptionCheckouts] = await Promise.all([
+  const [commerce, commercePreflight, providerProbe, providerConfigDigest, settings, controls, catalogState, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries, paidExceptionCheckouts] = await Promise.all([
     getCommerceState(env, now),
     getCommerceState(previewEnv, now, now, null, { ignoreOperatorPause: true }),
     getStripeWebhookProbeState(env, now),
+    providerConfigurationDigest(env),
     env.DB.prepare(`
       SELECT waitlist_open, waitlist_capacity, commerce_paused, privacy_policy_version, terms_version, subscription_terms_version,
         (SELECT COUNT(*) FROM waitlist_members WHERE status = 'pending') AS waitlist_pending,
@@ -221,13 +224,27 @@ export async function getOperationsReadiness(request, env) {
       FROM site_settings WHERE id = 1
     `).first(),
     env.DB.prepare(`
-      SELECT control, approved, evidence_ref, approved_at, expires_at
+      SELECT control, approved, jurisdiction, evidence_ref, approved_at, last_reviewed_at, expires_at
       FROM compliance_controls WHERE control IN (${REQUIRED_COMMERCE_CONTROLS.map(() => "?").join(",")})
       ORDER BY control
     `).bind(...REQUIRED_COMMERCE_CONTROLS).all(),
     env.DB.prepare(`
+      SELECT sku.sku, sku.display_name, sku.brand, sku.country_of_manufacture, sku.product_class,
+        sku.flavor, sku.format, sku.strength_mg, sku.pouches_per_can, sku.max_quantity,
+        sku.marketing_authority_ref, sku.authority_checked_at, sku.authority_review_expires_at,
+        sku.authority_review_id, authority.official_record_ref, authority.official_record_url,
+        authority.evidence_digest AS authority_evidence_digest, sku.distributor_sku, sku.tax_class,
+        sku.product_media_ref, sku.product_media_review_expires_at
+      FROM catalog_skus sku
+      LEFT JOIN current_catalog_authority authority
+        ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
+      WHERE sku.active = 1
+      ORDER BY sku.sku
+    `).all(),
+    env.DB.prepare(`
       SELECT COUNT(DISTINCT sku.sku) AS sku_count, COALESCE(SUM(lot.quantity_available), 0) AS units
       FROM catalog_skus sku
+      JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
       JOIN catalog_prices price ON price.sku = sku.sku AND price.provider = ? AND price.mode = 'one_time'
         AND price.active = 1 AND price.currency = 'usd' AND price.unit_amount > 0
       JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
@@ -564,6 +581,36 @@ export async function getOperationsReadiness(request, env) {
         )) AS unreceipted_lots
   `).bind(now - 24 * 60 * 60 * 1000, now).first();
   const paymentMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : "unconfigured";
+  const employeeRosterDigest = await sha256(JSON.stringify({
+    schemaVersion: 1,
+    employeeRefs: [...routeEmployeeRefs].sort()
+  }));
+  const catalogStateDigest = await sha256(JSON.stringify({
+    schemaVersion: 1,
+    skus: (catalogState.results || []).map((row) => ({
+      sku: row.sku,
+      displayName: row.display_name,
+      brand: row.brand,
+      countryOfManufacture: row.country_of_manufacture,
+      productClass: row.product_class,
+      flavor: row.flavor,
+      format: row.format,
+      strengthMg: Number(row.strength_mg),
+      pouchesPerCan: Number(row.pouches_per_can),
+      maxQuantity: Number(row.max_quantity),
+      marketingAuthorityRef: row.marketing_authority_ref,
+      authorityCheckedAt: Number(row.authority_checked_at),
+      authorityReviewExpiresAt: Number(row.authority_review_expires_at),
+      authorityReviewId: row.authority_review_id,
+      authorityOfficialRecordRef: row.official_record_ref,
+      authorityOfficialRecordUrl: row.official_record_url,
+      authorityEvidenceDigest: row.authority_evidence_digest,
+      distributorSku: row.distributor_sku,
+      taxClass: row.tax_class,
+      productMediaRef: row.product_media_ref,
+      productMediaReviewExpiresAt: Number(row.product_media_review_expires_at)
+    }))
+  }));
   const webhookRotation = webhookRotationReadiness(env, now);
   const configuredControls = new Map((controls.results || []).map((row) => [row.control, row]));
   const missingControls = REQUIRED_COMMERCE_CONTROLS.filter((control) => {
@@ -714,6 +761,36 @@ export async function getOperationsReadiness(request, env) {
       ineligibleBookedRoutes: Number(routeCapacity?.ineligible_booked_routes || 0),
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
+    releaseBinding: {
+      publicOrigin: String(env.PUBLIC_ORIGIN || "").trim(),
+      supportEmail: String(env.SUPPORT_EMAIL || "").trim(),
+      businessName: String(env.BUSINESS_NAME || "").trim(),
+      sourceRetailLocationId: String(env.SOURCE_RETAIL_LOCATION_ID || "").trim(),
+      paymentMode,
+      providerConfigDigest,
+      employeeRosterDigest,
+      catalogStateDigest,
+      policySha256: POLICY_RELEASE.sha256,
+      policyEvidenceRef: configuredPolicyEvidenceRef(env),
+      policyStatus: POLICY_RELEASE.status,
+      switches: {
+        waitlistEnabled: env.WAITLIST_ENABLED === "true",
+        liveCheckoutEnabled: env.LIVE_CHECKOUT_ENABLED === "true",
+        promotionsEnabled: env.PROMOTIONS_ENABLED === "true",
+        subscriptionsEnabled: env.SUBSCRIPTIONS_ENABLED === "true",
+        allowTestCheckout: env.ALLOW_TEST_CHECKOUT === "true",
+        commercePaused: settings?.commerce_paused !== 0
+      }
+    },
+    controlEvidence: (controls.results || []).map((row) => ({
+      control: row.control,
+      approved: row.approved === 1,
+      jurisdiction: row.jurisdiction,
+      evidenceRef: row.evidence_ref,
+      approvedAt: Number(row.approved_at),
+      lastReviewedAt: Number(row.last_reviewed_at),
+      expiresAt: row.expires_at == null ? null : Number(row.expires_at)
+    })),
     checks,
     providerProbe: {
       ready: providerProbe.ready,
@@ -1484,10 +1561,11 @@ export async function listInventoryLots(request, env, url) {
     ORDER BY CASE WHEN lot.expires_at IS NULL THEN 1 ELSE 0 END, lot.expires_at, sku.display_name, lot.lot_code
     LIMIT 250
   `).bind(includeEmpty ? 1 : 0).all(), env.DB.prepare(`
-    SELECT sku, display_name, distributor_sku
-    FROM catalog_skus
-    WHERE active = 1 AND authority_review_expires_at > ? AND length(trim(marketing_authority_ref)) >= 8
-    ORDER BY display_name, sku
+    SELECT sku.sku, sku.display_name, sku.distributor_sku
+    FROM catalog_skus sku
+    JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
+    WHERE sku.active = 1 AND sku.authority_review_expires_at > ? AND length(trim(sku.marketing_authority_ref)) >= 8
+    ORDER BY sku.display_name, sku.sku
   `).bind(now).all()]);
   return jsonResponse({
     generatedAt: now,
@@ -1562,9 +1640,10 @@ export async function receiveInventoryLot(request, env) {
     return jsonResponse({ recorded: false, duplicate: true, receiptId: existing.id, lotId: existing.lot_id, recordedAt: existing.recorded_at });
   }
   const catalog = await env.DB.prepare(`
-    SELECT sku FROM catalog_skus
-    WHERE sku = ? AND active = 1 AND authority_review_expires_at > ?
-      AND length(trim(marketing_authority_ref)) >= 8 AND length(trim(distributor_sku)) > 0
+    SELECT sku.sku FROM catalog_skus sku
+    JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
+    WHERE sku.sku = ? AND sku.active = 1 AND sku.authority_review_expires_at > ?
+      AND length(trim(sku.marketing_authority_ref)) >= 8 AND length(trim(sku.distributor_sku)) > 0
   `).bind(sku, recordedAt).first();
   if (!catalog) throw httpError(409, "inventory_catalog_unavailable", "That SKU is not an active, currently reviewed catalog item.");
   const lotId = crypto.randomUUID();
@@ -2412,9 +2491,9 @@ export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
       AND location.status = 'active' AND location.license_expires_at > slot.ends_at
       AND location.delivery_permit_expires_at > slot.ends_at
       AND (SELECT COUNT(*) FROM compliance_controls control
-        WHERE control.control IN ('state_retail_license', 'delivery_permit', 'service_zone')
+        WHERE control.control IN ('state_retail_license', 'delivery_permit', 'service_zone', 'delivery_employee_eligibility', 'non_event_delivery')
           AND control.approved = 1 AND control.approved_at <= slot.starts_at
-          AND (control.expires_at IS NULL OR control.expires_at > slot.ends_at)) = 3
+          AND (control.expires_at IS NULL OR control.expires_at > slot.ends_at)) = 5
       AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
         WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
   `).bind(
@@ -2739,10 +2818,16 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     statement = env.DB.prepare(`
       UPDATE deliveries
       SET status = 'delivered', delivered_at = ?, id_type_checked = ?, recipient_age_checked_at = ?,
-        address_verified_at = ?, failed_reason = NULL, updated_at = ?
+        address_verified_at = ?, failed_reason = NULL,
+        retention_delete_at = MAX(retention_delete_at, ?), updated_at = ?
       WHERE id = ? AND status = 'out_for_delivery'
         AND EXISTS (SELECT 1 FROM orders WHERE orders.id = deliveries.order_id AND orders.status = 'out_for_delivery')
-    `).bind(now, idType, now, now, now, deliveryId);
+    `).bind(now, idType, now, now, now + DELIVERY_RECORD_RETENTION_MS, now, deliveryId);
+    afterTransition.push(env.DB.prepare(`
+      UPDATE orders
+      SET retention_delete_at = MAX(retention_delete_at, ?), updated_at = MAX(updated_at, ?)
+      WHERE id = ?
+    `).bind(now + DELIVERY_RECORD_RETENTION_MS, now, delivery.order_id));
     afterTransition.push(env.DB.prepare(`
       UPDATE delivery_route_reservations SET status = 'completed', updated_at = ?
       WHERE delivery_id = ? AND slot_id = ? AND status = 'confirmed'
@@ -2946,11 +3031,11 @@ async function requireDeliveryAuthorization(delivery, env, at) {
   }
   const controls = await env.DB.prepare(`
     SELECT COUNT(*) AS count FROM compliance_controls
-    WHERE control IN ('state_retail_license', 'delivery_permit', 'service_zone')
+    WHERE control IN ('state_retail_license', 'delivery_permit', 'service_zone', 'delivery_employee_eligibility', 'non_event_delivery')
       AND approved = 1 AND approved_at <= ? AND (expires_at IS NULL OR expires_at > ?)
   `).bind(at, at).first();
-  if (Number(controls?.count) !== 3) {
-    throw httpError(409, "delivery_controls_inactive", "A required delivery control is not active for that time.");
+  if (Number(controls?.count) !== 5) {
+    throw httpError(409, "delivery_controls_inactive", "Licensing, employee-eligibility, non-event, or service-zone evidence is not active for that time.");
   }
 }
 

@@ -1802,9 +1802,16 @@
   .legal-shell section { display: grid; grid-template-columns: 220px 1fr; gap: 34px; padding: 34px 0; border-top: 1px solid var(--line); }
   .legal-shell section h2 { margin: 0; font: 400 1.6rem/1 var(--display); }
   .legal-shell section p,
-  .legal-shell section ul { margin: 0; color: rgb(241 238 229 / 66%); font-size: 0.9rem; line-height: 1.7; }
-  .legal-shell section ul { padding-left: 18px; }
+  .legal-shell section ul,
+  .legal-shell section ol { margin: 0; color: rgb(241 238 229 / 66%); font-size: 0.9rem; line-height: 1.7; }
+  .legal-shell section ul,
+  .legal-shell section ol { padding-left: 18px; }
   .legal-shell section li + li { margin-top: 9px; }
+  .owner-record { display: grid; min-width: 0; gap: 16px; }
+  .owner-record strong { color: var(--cream); }
+  .legal-shell .launch-owner-guide { margin: 18px 0; padding: 34px 22px; background: rgb(200 213 138 / 6%); border: 1px solid rgb(200 213 138 / 28%); }
+  .launch-owner-guide h2 { color: var(--chartreuse); }
+  .owner-stop { padding: 14px 16px; border-left: 3px solid var(--copper); background: rgb(201 121 75 / 10%); }
   .legal-foot { margin: 60px 0 0; padding: 20px; color: rgb(241 238 229 / 55%); background: rgb(241 238 229 / 4%); border: 1px solid var(--line); font-size: 0.76rem; line-height: 1.6; }
 }
 

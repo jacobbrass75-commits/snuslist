@@ -60,7 +60,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
       authority_checked_at, authority_review_expires_at, distributor_sku, tax_class,
       created_at, updated_at, product_media_ref, product_media_review_expires_at
     ) VALUES (
-      'SKU-BAD', 'Unevidenced Mint', 'Unknown Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
+      'SKU-BAD', 'Unevidenced Mint', 'Unknown Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 0,
       '', ?, ?, '', 'txcd_123', ?, ?, NULL, NULL
     )
   `).run(now, now + 45 * 24 * 60 * 60 * 1000, now, now);
@@ -285,6 +285,16 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(readiness.summary.paymentMode, "test");
   assert.equal(readiness.summary.blockerCount, 0);
   assert.ok(readiness.checks.some((check) => check.id === "inventory" && check.status === "ready"));
+  assert.equal(readiness.releaseBinding.publicOrigin, env.PUBLIC_ORIGIN);
+  assert.equal(readiness.releaseBinding.supportEmail, env.SUPPORT_EMAIL);
+  assert.equal(readiness.releaseBinding.sourceRetailLocationId, env.SOURCE_RETAIL_LOCATION_ID);
+  assert.equal(readiness.releaseBinding.paymentMode, "test");
+  assert.match(readiness.releaseBinding.providerConfigDigest, /^[a-f0-9]{64}$/);
+  assert.match(readiness.releaseBinding.employeeRosterDigest, /^[a-f0-9]{64}$/);
+  assert.match(readiness.releaseBinding.catalogStateDigest, /^[a-f0-9]{64}$/);
+  assert.equal(readiness.releaseBinding.switches.commercePaused, false);
+  assert.equal(readiness.controlEvidence.length, 12);
+  assert.ok(readiness.controlEvidence.every((control) => control.approved && control.evidenceRef));
   const pauseResponse = await callApi(worker, env, "/api/v1/internal/commerce/pause", {
     method: "POST",
     headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
@@ -1207,6 +1217,13 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   Date.now = originalDateNow;
   assert.equal(native.prepare("SELECT status FROM orders WHERE id = ?").get(orderId).status, "delivered");
   assert.equal(native.prepare("SELECT id_type_checked FROM deliveries WHERE id = ?").get(deliveryId).id_type_checked, "driver_license");
+  const minimumHandoffRetention = recoveryRouteStartsAt + 400 * 24 * 60 * 60 * 1000;
+  assert.ok(native.prepare("SELECT retention_delete_at FROM deliveries WHERE id = ?").get(deliveryId).retention_delete_at >= minimumHandoffRetention);
+  assert.ok(native.prepare("SELECT retention_delete_at FROM orders WHERE id = ?").get(orderId).retention_delete_at >= minimumHandoffRetention);
+  assert.throws(
+    () => native.prepare("UPDATE deliveries SET retention_delete_at = ? WHERE id = ?").run(minimumHandoffRetention - 1, deliveryId),
+    /delivery_handoff_retention_too_short/
+  );
   assert.deepEqual(native.prepare(`
     SELECT slot_id, status FROM delivery_route_reservations WHERE delivery_id = ?
     ORDER BY CASE status WHEN 'cancelled' THEN 0 ELSE 1 END, slot_id
@@ -1642,8 +1659,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(preservedFullRefund.refunded_amount, 1720);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.refund_snapshot_ignored'").get(orderId).count, 1);
 
-  native.prepare("UPDATE orders SET retention_delete_at = ? WHERE id = ?").run(Date.now() - 1, orderId);
-  native.prepare("UPDATE deliveries SET retention_delete_at = ? WHERE id = ?").run(Date.now() - 1, deliveryId);
+  const expiredRetentionAt = Date.now() - 1;
+  native.prepare("UPDATE deliveries SET delivered_at = ?, retention_delete_at = ? WHERE id = ?")
+    .run(expiredRetentionAt - 400 * 24 * 60 * 60 * 1000, expiredRetentionAt, deliveryId);
+  native.prepare("UPDATE orders SET retention_delete_at = ? WHERE id = ?").run(expiredRetentionAt, orderId);
   const retentionMaintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
     method: "POST",
     headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
@@ -2617,7 +2636,8 @@ function seedCommerce(database, now, { lotQuantity = 10 } = {}) {
   );
   const controls = [
     "final_policies", "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog", "product_media_rights",
-    "tax_configuration", "age_verification", "service_zone", "notification_delivery", "promotion_approval", "subscription_approval"
+    "tax_configuration", "age_verification", "service_zone", "notification_delivery", "delivery_employee_eligibility", "non_event_delivery",
+    "promotion_approval", "subscription_approval"
   ];
   const insertControl = database.prepare(`
     INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
@@ -2638,10 +2658,23 @@ function seedCommerce(database, now, { lotQuantity = 10 } = {}) {
       authority_checked_at, authority_review_expires_at, distributor_sku, tax_class,
       created_at, updated_at, product_media_ref, product_media_review_expires_at
     ) VALUES (
-      'SKU-1', '77 Watermelon Ice Strong', '77', 'Poland', 'nicotine_pouch', 'Watermelon', 'Slim', 10.4, 20, 12, 1,
+      'SKU-1', '77 Watermelon Ice Strong', '77', 'Poland', 'nicotine_pouch', 'Watermelon', 'Slim', 10.4, 20, 12, 0,
       'authority_ref', ?, ?, '773020', 'txcd_123', ?, ?, 'media_rights_77_watermelon', ?
     )
   `).run(now, through, now, now, through);
+  database.prepare(`
+    INSERT INTO catalog_authority_reviews (
+      id, sku, status, pathway, product_class, brand, exact_product_identity, flavor, format,
+      strength_mg, pouches_per_can, official_record_url, official_record_ref, evidence_digest,
+      evidence_ref, reviewer_ref, checked_at, next_review_at, supersedes_review_id, created_at
+    ) VALUES (
+      'authority_review_SKU-1', 'SKU-1', 'confirmed', 'other_counsel_reviewed', 'nicotine_pouch', '77',
+      '77 Watermelon Ice Strong test authority fixture', 'Watermelon', 'Slim', 10.4, 20,
+      'https://www.fda.gov/test-fixture', 'TEST-ONLY-SKU-1', ?, 'authority_ref', 'role:test-reviewer',
+      ?, ?, NULL, ?
+    )
+  `).run("a".repeat(64), now, through, now);
+  database.prepare("UPDATE catalog_skus SET authority_review_id = 'authority_review_SKU-1', active = 1 WHERE sku = 'SKU-1'").run();
   database.prepare(`
     INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'one_time', 'price_123ABC', 1000, 'usd', NULL, 1, ?, ?)
   `).run(now, now);

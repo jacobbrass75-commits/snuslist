@@ -241,6 +241,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   const saleable = await env.DB.prepare(`
     SELECT sku.sku
     FROM catalog_skus sku
+    JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
     JOIN catalog_prices price ON price.sku = sku.sku
       AND price.provider = ? AND price.mode = 'one_time' AND price.active = 1
       AND price.currency = 'usd' AND price.unit_amount > 0
@@ -303,6 +304,7 @@ export async function getSubscriptionState(env, commerce, now = Date.now(), vali
   const pricing = await env.DB.prepare(`
     SELECT sku.sku
     FROM catalog_skus sku
+    JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
     JOIN catalog_prices price ON price.sku = sku.sku
       AND price.provider = ? AND price.mode = 'subscription' AND price.active = 1
       AND price.currency = 'usd' AND price.unit_amount > 0
@@ -3748,7 +3750,7 @@ async function assertPersistedCartAuthorization(checkoutId, env, validThrough) {
   const state = await env.DB.prepare(`
     SELECT COUNT(*) AS line_count,
       COALESCE(SUM(CASE WHEN
-        sku.sku IS NULL OR sku.active != 1 OR sku.authority_review_expires_at <= ?
+        sku.sku IS NULL OR authority.sku IS NULL OR sku.active != 1 OR sku.authority_review_expires_at <= ?
         OR sku.product_media_review_expires_at IS NULL OR sku.product_media_review_expires_at <= ?
         OR length(trim(COALESCE(sku.marketing_authority_ref, ''))) = 0
         OR length(trim(COALESCE(sku.product_media_ref, ''))) < 8
@@ -3756,6 +3758,7 @@ async function assertPersistedCartAuthorization(checkoutId, env, validThrough) {
         THEN 1 ELSE 0 END), 0) AS invalid_count
     FROM checkout_lines line
     LEFT JOIN catalog_skus sku ON sku.sku = line.sku
+    LEFT JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
     WHERE line.checkout_id = ?
   `).bind(validThrough, validThrough, checkoutId).first();
   if (Number(state?.line_count || 0) < 1 || Number(state?.invalid_count || 0) > 0) {
@@ -3769,6 +3772,7 @@ async function loadServerCart(items, mode, env, validThrough) {
     SELECT sku.sku, sku.display_name, sku.max_quantity, sku.authority_review_expires_at,
       price.unit_amount, price.currency, price.price_ref
     FROM catalog_skus sku
+    JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
     JOIN catalog_prices price ON price.sku = sku.sku
     WHERE sku.sku IN (${placeholders}) AND sku.active = 1 AND sku.authority_review_expires_at > ?
       AND sku.product_media_review_expires_at > ?
@@ -3848,8 +3852,9 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
           SELECT 1
           FROM checkout_lines line
           LEFT JOIN catalog_skus sku ON sku.sku = line.sku
+          LEFT JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
           WHERE line.checkout_id = checkout.id AND (
-            sku.sku IS NULL OR sku.active != 1 OR sku.authority_review_expires_at <= ?
+            sku.sku IS NULL OR authority.sku IS NULL OR sku.active != 1 OR sku.authority_review_expires_at <= ?
             OR sku.product_media_review_expires_at IS NULL OR sku.product_media_review_expires_at <= ?
             OR length(trim(sku.marketing_authority_ref)) = 0
             OR length(trim(COALESCE(sku.product_media_ref, ''))) < 8

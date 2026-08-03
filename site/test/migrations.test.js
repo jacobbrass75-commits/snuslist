@@ -38,10 +38,10 @@ test("the hosted Drizzle journal covers every checked-in migration in order", ()
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 36);
+  assert.equal(migrations.length, 39);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 45);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 46);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.equal(database.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").get().commerce_paused, 1);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
@@ -56,6 +56,10 @@ test("all D1 migrations apply cleanly with integrity and foreign keys intact", (
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_member_active'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_delivery_zone_boulder_insert'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_waitlist_boulder_insert'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_delivery_handoff_retention_guard_update'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_delivery_operating_controls_before_transition'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'view' AND name = 'current_catalog_authority'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'catalog_authority_reviews'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'inventory_lot_receipts'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_slot_transitions'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_reassignments'").get()?.ok, 1);
@@ -338,12 +342,13 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0029_private_member_checkout.sql", "0030_bound_member_consent_and_grants.sql",
     "0031_boulder_service_boundary.sql", "0032_evidenced_route_reassignment.sql",
     "0033_unmaterialized_exception_financials.sql", "0034_two_phase_order_status_reissue.sql",
-    "0035_two_phase_subscription_manage_reissue.sql"
+    "0035_two_phase_subscription_manage_reissue.sql", "0036_delivery_handoff_retention.sql",
+    "0037_exact_product_authority_reviews.sql", "0038_delivery_operating_controls.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
-    SELECT product_media_ref, product_media_review_expires_at
+    SELECT product_media_ref, product_media_review_expires_at, active, authority_review_id
     FROM catalog_skus WHERE sku = 'SKU-HISTORY'
-  `).get() }, { product_media_ref: null, product_media_review_expires_at: null });
+  `).get() }, { product_media_ref: null, product_media_review_expires_at: null, active: 0, authority_review_id: null });
   assert.deepEqual({ ...database.prepare(`
     SELECT checkout_id, subscription_id, provider_invoice_ref, status, total_amount FROM orders WHERE id = 'order_history'
   `).get() }, {
@@ -367,6 +372,8 @@ test("subscription migration preserves a historical order, item, and delivery wi
     assignedEmployeeRef: "driver-history"
   });
   database.exec(`
+    INSERT INTO compliance_controls VALUES ('delivery_employee_eligibility', 1, 'CO', 'evidence_employee_eligibility', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('non_event_delivery', 1, 'CO', 'evidence_non_event_delivery', 1, 9999999999999, 1, 1);
     UPDATE deliveries SET status = 'out_for_delivery', updated_at = 4 WHERE id = 'delivery_record_history';
     UPDATE orders SET status = 'refunded', refunded_amount = total_amount, updated_at = 5 WHERE id = 'order_history';
     UPDATE deliveries SET status = 'cancelled', updated_at = 6 WHERE id = 'delivery_record_history';
@@ -609,6 +616,43 @@ test("checkout invariant migration refuses populated legacy rows that cannot be 
   database.close();
 });
 
+test("active catalog SKUs require one immutable exact-product authority review", () => {
+  const { native: database } = createMigratedD1();
+  const insertSku = database.prepare(`
+    INSERT INTO catalog_skus (
+      sku, display_name, brand, country_of_manufacture, product_class, flavor, format,
+      strength_mg, pouches_per_can, max_quantity, active, marketing_authority_ref,
+      authority_checked_at, authority_review_expires_at, distributor_sku, tax_class,
+      created_at, updated_at, product_media_ref, product_media_review_expires_at
+    ) VALUES (
+      'SKU-AUTH', 'Exact Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim',
+      6, 20, 12, ?, 'authority:exact-mint', 1, 9999999999999, 'DIST-AUTH', 'txcd_123',
+      1, 1, 'media:exact-mint', 9999999999999
+    )
+  `);
+  assert.throws(() => insertSku.run(1), /catalog_exact_authority_review_required/);
+  insertSku.run(0);
+  database.exec(`
+    INSERT INTO catalog_authority_reviews (
+      id, sku, status, pathway, product_class, brand, exact_product_identity, flavor, format,
+      strength_mg, pouches_per_can, official_record_url, official_record_ref, evidence_digest,
+      evidence_ref, reviewer_ref, checked_at, next_review_at, supersedes_review_id, created_at
+    ) VALUES (
+      'review_exact_mint', 'SKU-AUTH', 'confirmed', 'pmta_marketing_granted_order',
+      'nicotine_pouch', 'Verified Brand', 'Exact Mint 6 mg 20-count', 'Mint', 'Slim', 6, 20,
+      'https://www.fda.gov/official-record', 'FDA-TEST-RECORD',
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'authority:exact-mint', 'role:test-reviewer', 1, 9999999999999, NULL, 1
+    );
+    UPDATE catalog_skus SET authority_review_id = 'review_exact_mint', active = 1 WHERE sku = 'SKU-AUTH';
+  `);
+  assert.equal(database.prepare("SELECT active FROM catalog_skus WHERE sku = 'SKU-AUTH'").get().active, 1);
+  assert.throws(() => database.prepare("UPDATE catalog_skus SET flavor = 'Other' WHERE sku = 'SKU-AUTH'").run(), /catalog_exact_authority_review_required/);
+  assert.throws(() => database.prepare("UPDATE catalog_authority_reviews SET status = 'withdrawn' WHERE id = 'review_exact_mint'").run(), /catalog_authority_review_immutable/);
+  assert.throws(() => database.prepare("DELETE FROM catalog_authority_reviews WHERE id = 'review_exact_mint'").run(), /catalog_authority_review_delete_forbidden/);
+  database.close();
+});
+
 test("inventory reservations are atomic, reversible, and fulfillment-guarded", () => {
   const { native: database } = createMigratedD1();
   database.exec(`
@@ -620,10 +664,21 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
       authority_checked_at, authority_review_expires_at, distributor_sku, tax_class,
       created_at, updated_at, product_media_ref, product_media_review_expires_at
     ) VALUES (
-      'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
+      'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 0,
       'authority_ref', 1, 9999999999999, 'distributor_sku', 'txcd_123', 1, 1,
       'media_ref_verified', 9999999999999
     );
+    INSERT INTO catalog_authority_reviews (
+      id, sku, status, pathway, product_class, brand, exact_product_identity, flavor, format,
+      strength_mg, pouches_per_can, official_record_url, official_record_ref, evidence_digest,
+      evidence_ref, reviewer_ref, checked_at, next_review_at, supersedes_review_id, created_at
+    ) VALUES (
+      'authority_review_1', 'SKU-1', 'confirmed', 'other_counsel_reviewed', 'nicotine_pouch', 'Verified Brand',
+      'Rare Mint exact test identity', 'Mint', 'Slim', 6, 20, 'https://www.fda.gov/test-fixture',
+      'TEST-ONLY-SKU-1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'authority_ref', 'role:test-reviewer', 1, 9999999999999, NULL, 1
+    );
+    UPDATE catalog_skus SET authority_review_id = 'authority_review_1', active = 1 WHERE sku = 'SKU-1';
     INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'one_time', 'price_123ABC', 1000, 'usd', NULL, 1, 1, 1);
     INSERT INTO compliance_controls VALUES ('processor_approval', 1, 'CO', 'evidence_processor', 1, 9999999999999, 1, 1);
     INSERT INTO compliance_controls VALUES ('state_retail_license', 1, 'CO', 'evidence_license', 1, 9999999999999, 1, 1);
@@ -632,6 +687,8 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
     INSERT INTO compliance_controls VALUES ('tax_configuration', 1, 'CO', 'evidence_tax', 1, 9999999999999, 1, 1);
     INSERT INTO compliance_controls VALUES ('age_verification', 1, 'CO', 'evidence_age', 1, 9999999999999, 1, 1);
     INSERT INTO compliance_controls VALUES ('service_zone', 1, 'CO', 'evidence_zone', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('delivery_employee_eligibility', 1, 'CO', 'evidence_employee_eligibility', 1, 9999999999999, 1, 1);
+    INSERT INTO compliance_controls VALUES ('non_event_delivery', 1, 'CO', 'evidence_non_event_delivery', 1, 9999999999999, 1, 1);
     INSERT INTO checkout_flows (id, member_id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
     VALUES ('11111111-1111-4111-8111-111111111111', NULL, 'cookie_hash_1', 'active', 1, 1, 9999999999999);
     INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, verified_at, expires_at)

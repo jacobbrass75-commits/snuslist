@@ -314,6 +314,7 @@ async function storefront(request, env) {
         COALESCE(owned.quantity, 0)
       ), 0) AS available_quantity
     FROM catalog_skus s
+    JOIN current_catalog_authority authority ON authority.sku = s.sku AND authority.review_id = s.authority_review_id
     JOIN catalog_prices p ON p.sku = s.sku AND p.provider = ? AND p.mode = 'one_time' AND p.active = 1
     LEFT JOIN catalog_prices recurring ON recurring.sku = s.sku AND recurring.provider = p.provider
       AND recurring.mode = 'subscription' AND recurring.active = 1
@@ -983,11 +984,12 @@ async function redactExpiredCommercePii(env, now) {
     FROM orders JOIN deliveries ON deliveries.order_id = orders.id
     WHERE orders.status IN ('delivered', 'cancelled', 'refunded', 'disputed')
       AND orders.retention_delete_at <= ?
+      AND deliveries.retention_delete_at <= ?
       AND NOT EXISTS (
         SELECT 1 FROM audit_events WHERE object_type = 'order' AND object_ref = orders.id AND action = 'order.pii_redacted'
       )
     ORDER BY orders.retention_delete_at LIMIT 25
-  `).bind(now).all();
+  `).bind(now, now).all();
   for (const row of orders.results || []) {
     const tombstone = await encryptText(JSON.stringify({ redacted: true }), key, `order:${row.order_id}:address`);
     const redactedUntil = 253402300799999;
@@ -998,11 +1000,12 @@ async function redactExpiredCommercePii(env, now) {
           customer_phone_cipher = NULL, customer_phone_iv = NULL,
           delivery_address_cipher = ?, delivery_address_iv = ?, pii_key_version = ?, retention_delete_at = ?, updated_at = ?
         WHERE id = ? AND status IN ('delivered', 'cancelled', 'refunded', 'disputed') AND retention_delete_at <= ?
-      `).bind(tombstone.cipher, tombstone.iv, keyVersion, redactedUntil, now, row.order_id, now),
+          AND EXISTS (SELECT 1 FROM deliveries WHERE deliveries.order_id = orders.id AND deliveries.retention_delete_at <= ?)
+      `).bind(tombstone.cipher, tombstone.iv, keyVersion, redactedUntil, now, row.order_id, now, now),
       env.DB.prepare(`
         UPDATE deliveries SET delivery_address_cipher = ?, delivery_address_iv = ?, pii_key_version = ?, retention_delete_at = ?, updated_at = ?
-        WHERE id = ? AND order_id = ?
-      `).bind(tombstone.cipher, tombstone.iv, keyVersion, redactedUntil, now, row.delivery_id, row.order_id),
+        WHERE id = ? AND order_id = ? AND retention_delete_at <= ?
+      `).bind(tombstone.cipher, tombstone.iv, keyVersion, redactedUntil, now, row.delivery_id, row.order_id, now),
       env.DB.prepare(`
         INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
         VALUES (?, 'system:maintenance', 'order.pii_redacted', 'order', ?, '{}', ?)

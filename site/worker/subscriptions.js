@@ -291,6 +291,7 @@ async function loadRenewalHoldPlan(subscription, invoice, env) {
         price.unit_amount AS current_unit_amount, price.price_ref AS current_price_ref
       FROM subscription_items item
       JOIN catalog_skus sku ON sku.sku = item.sku AND sku.active = 1
+      JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
       JOIN catalog_prices price ON price.sku = item.sku AND price.provider = 'stripe' AND price.mode = 'subscription' AND price.active = 1
       WHERE item.subscription_id = ? ORDER BY item.sku
     `).bind(subscription.id).all(),

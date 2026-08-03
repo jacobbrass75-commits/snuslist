@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "rel_YYYYMMDD_001",
+  "scope": "one_time_checkout",
+  "generatedAt": 0,
+  "validUntil": 0,
+  "source": {
+    "gitCommit": "",
+    "artifactSha256": "",
+    "policySha256": "",
+    "policyEvidenceRef": "",
+    "catalogSha256": ""
+  },
+  "deployment": {
+    "publicOrigin": "",
+    "supportEmail": "",
+    "businessName": "",
+    "sourceRetailLocationId": "",
+    "paymentMode": "live",
+    "providerConfigDigest": "",
+    "employeeRosterDigest": "",
+    "catalogStateDigest": "",
+    "switches": {
+      "waitlistEnabled": false,
+      "liveCheckoutEnabled": false,
+      "promotionsEnabled": false,
+      "subscriptionsEnabled": false,
+      "allowTestCheckout": false,
+      "commercePaused": true
+    }
+  },
+  "controls": [],
+  "ownerDecision": {
+    "status": "no_go",
+    "ownerRef": "",
+    "decidedAt": 0,
+    "evidenceRef": ""
+  }
+}

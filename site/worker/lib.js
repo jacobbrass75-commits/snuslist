@@ -15,7 +15,9 @@ export const REQUIRED_COMMERCE_CONTROLS = [
   "tax_configuration",
   "age_verification",
   "service_zone",
-  "notification_delivery"
+  "notification_delivery",
+  "delivery_employee_eligibility",
+  "non_event_delivery"
 ];
 export const SUBSCRIPTION_CONTROL = "subscription_approval";
 
