@@ -82,6 +82,17 @@ test("required nicotine warning and policy approval gate are present", () => {
   assert.doesNotMatch(index, /\bmild\b/i);
 });
 
+test("route desk renders SKU-specific product-media blockers safely", () => {
+  const opsHtml = readFileSync(resolve(root, "ops.html"), "utf8");
+  const ops = readFileSync(resolve(root, "ops.js"), "utf8");
+  assert.match(opsHtml, /id="ops-product-media"/);
+  assert.match(ops, /productMediaExceptions/);
+  assert.match(ops, /escapeHtml\(item\.displayName\)/);
+  assert.match(ops, /escapeHtml\(item\.sku\)/);
+  assert.match(ops, /escapeHtml\(item\.evidenceRef\)/);
+  assert.match(ops, /Deactivate or renew/);
+});
+
 test("every displayed pouch uses an exact cited product package image", () => {
   const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
   const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");

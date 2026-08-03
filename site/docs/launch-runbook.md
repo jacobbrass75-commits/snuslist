@@ -11,6 +11,7 @@ Complete this card for each release. Blank fields are a stop condition. The auth
 | Colorado retail and delivery authority |  |  |  |  |
 | Processor approval for nicotine and local delivery |  |  |  |  |
 | Exact catalog, supplier invoices, lots, and authority review |  |  |  |  |
+| Per-SKU commercial product-media authorization |  |  |  |  |
 | Tax configuration |  |  |  |  |
 | Identity and address providers |  |  |  |  |
 | Email, maintenance, and on-call operations |  |  |  |  |
@@ -46,7 +47,11 @@ The private build intentionally ships `noindex,nofollow` and a disallow-all `rob
 
 Evidence maps to `exact_sku_catalog`; catalog rows and inventory lots remain inactive until reviewed.
 
-Commercial product-photo rights map separately to `product_media_rights`. Its dated evidence must identify each active SKU and authorized asset or license record. The research-only SnusMe manifest is provenance evidence, not permission, and cannot satisfy this control.
+Commercial product-photo rights map separately to the portfolio control `product_media_rights` and the per-SKU `catalog_skus.product_media_ref` / `product_media_review_expires_at` fields. For every active SKU, the immutable evidence record must identify the internal and distributor SKU, exact local asset path and SHA-256 digest, grantor or rights holder, permitted usage/channel/territory, review owner, review date, and expiry or revocation terms. The research-only SnusMe manifest proves provenance and exact source bytes; attribution and provenance are not permission and cannot satisfy either rights control.
+
+Null, incomplete, expired, revoked, or operating-horizon-short media evidence is a stop condition. The storefront, checkout, fulfillment, subscription renewal, database allocation triggers, and route-desk preflight all reject that SKU. The migration intentionally leaves existing rows null and therefore unsaleable until an operator records product-specific permission.
+
+For a new grant, renewal, image replacement, or revocation: deactivate the SKU first; update the exact authorized asset and its immutable evidence record; record both per-SKU fields atomically; run the product-source audit and verify `/ops.html`; then reactivate only after owner review. For emergency removal, disable both the SKU and `LIVE_CHECKOUT_ENABLED` until the customer catalog and every promotional copy of the asset have been purged and rebuilt.
 
 ## 3. Payments
 

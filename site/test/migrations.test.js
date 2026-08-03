@@ -26,7 +26,7 @@ test("table rebuild migrations use D1-supported deferred foreign keys", () => {
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 19);
+  assert.equal(migrations.length, 20);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 30);
@@ -68,7 +68,9 @@ test("provider recovery migration quarantines every unresolved legacy creating c
       provider_customer_ref = 'cus_legacyKnown123'
     WHERE id = 'checkout_legacy_known_session'
   `);
-  assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), ["0018_checkout_provider_recovery.sql"]);
+  assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), [
+    "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql"
+  ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
       provider_last_error_code, provider_session_request
@@ -89,6 +91,40 @@ test("provider recovery migration quarantines every unresolved legacy creating c
     SELECT status, provider_session_phase FROM checkout_attempts
     WHERE id = 'checkout_legacy_known_session'
   `).get() }, { status: "created", provider_session_phase: "session_created" });
+  database.close();
+});
+
+test("catalog product-media authorization is paired and legacy rows fail closed", () => {
+  const { native: database } = createMigratedD1();
+  database.exec(`
+    INSERT INTO catalog_skus (
+      sku, display_name, brand, country_of_manufacture, product_class, flavor, format,
+      strength_mg, pouches_per_can, max_quantity, active, marketing_authority_ref,
+      authority_checked_at, authority_review_expires_at, distributor_sku, tax_class, created_at, updated_at
+    ) VALUES (
+      'SKU-MEDIA', 'Media Test', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim',
+      6, 20, 12, 0, 'authority_ref', 1, 9999999999999, 'media-distributor-sku', 'txcd_123', 1, 1
+    );
+  `);
+  assert.deepEqual({ ...database.prepare(`
+    SELECT product_media_ref, product_media_review_expires_at FROM catalog_skus WHERE sku = 'SKU-MEDIA'
+  `).get() }, { product_media_ref: null, product_media_review_expires_at: null });
+  assert.throws(
+    () => database.exec("UPDATE catalog_skus SET product_media_ref = 'evidence_ref' WHERE sku = 'SKU-MEDIA'"),
+    /CHECK constraint failed/
+  );
+  assert.throws(
+    () => database.exec("UPDATE catalog_skus SET product_media_review_expires_at = 9999999999999 WHERE sku = 'SKU-MEDIA'"),
+    /CHECK constraint failed/
+  );
+  database.exec(`
+    UPDATE catalog_skus
+    SET product_media_ref = 'evidence_ref', product_media_review_expires_at = 9999999999999
+    WHERE sku = 'SKU-MEDIA'
+  `);
+  assert.equal(database.prepare(`
+    SELECT product_media_ref FROM catalog_skus WHERE sku = 'SKU-MEDIA'
+  `).get().product_media_ref, "evidence_ref");
   database.close();
 });
 
@@ -154,8 +190,13 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0008_glossy_electro.sql", "0009_uneven_grandmaster.sql", "0010_checkout_attempt_invariants.sql",
     "0011_brainy_madame_hydra.sql", "0012_conscious_mandroid.sql", "0013_worried_strong_guy.sql",
     "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql",
-    "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql"
+    "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql",
+    "0019_catalog_product_media_authorization.sql"
   ]);
+  assert.deepEqual({ ...database.prepare(`
+    SELECT product_media_ref, product_media_review_expires_at
+    FROM catalog_skus WHERE sku = 'SKU-HISTORY'
+  `).get() }, { product_media_ref: null, product_media_review_expires_at: null });
   assert.deepEqual({ ...database.prepare(`
     SELECT checkout_id, subscription_id, provider_invoice_ref, status, total_amount FROM orders WHERE id = 'order_history'
   `).get() }, {
@@ -363,9 +404,15 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   database.exec(`
     INSERT INTO retail_locations VALUES ('loc_1', 'Snooze Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
     INSERT INTO delivery_zones VALUES ('zone_1', 'loc_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL);
-    INSERT INTO catalog_skus VALUES (
+    INSERT INTO catalog_skus (
+      sku, display_name, brand, country_of_manufacture, product_class, flavor, format,
+      strength_mg, pouches_per_can, max_quantity, active, marketing_authority_ref,
+      authority_checked_at, authority_review_expires_at, distributor_sku, tax_class,
+      created_at, updated_at, product_media_ref, product_media_review_expires_at
+    ) VALUES (
       'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
-      'authority_ref', 1, 9999999999999, 'distributor_sku', 'txcd_123', 1, 1
+      'authority_ref', 1, 9999999999999, 'distributor_sku', 'txcd_123', 1, 1,
+      'media_ref_verified', 9999999999999
     );
     INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'one_time', 'price_123ABC', 1000, 'usd', NULL, 1, 1, 1);
     INSERT INTO compliance_controls VALUES ('processor_approval', 1, 'CO', 'evidence_processor', 1, 9999999999999, 1, 1);
@@ -405,6 +452,20 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
   assert.throws(() => database.exec("UPDATE inventory_reservations SET status = 'reserved' WHERE id = 'reservation_1'"), /inventory_reservation_transition_invalid/);
   database.exec("DELETE FROM inventory_reservations WHERE id = 'reservation_1'");
+  database.exec(`
+    UPDATE catalog_skus
+    SET product_media_ref = NULL, product_media_review_expires_at = NULL
+    WHERE sku = 'SKU-1'
+  `);
+  assert.throws(
+    () => database.exec("INSERT INTO inventory_reservations VALUES ('reservation_media_blocked', 'checkout_1', 'lot_1', 1, 'reserved', 1, 9999999999999, NULL, NULL)"),
+    /inventory_unavailable/
+  );
+  database.exec(`
+    UPDATE catalog_skus
+    SET product_media_ref = 'media_ref_verified', product_media_review_expires_at = 9999999999999
+    WHERE sku = 'SKU-1'
+  `);
   database.exec("INSERT INTO inventory_reservations VALUES ('reservation_3', 'checkout_1', 'lot_1', 3, 'reserved', 1, 9999999999999, NULL, NULL)");
   database.exec("INSERT INTO fulfillment_claims VALUES ('checkout_1', 'evt_abc123', 'pi_abc123', 2)");
   assert.throws(() => database.exec("UPDATE inventory_reservations SET status = 'released' WHERE id = 'reservation_3'"), /inventory_fulfillment_locked/);

@@ -176,12 +176,14 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     )
       AND (lot.expires_at IS NULL OR lot.expires_at > ?)
     WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
+      AND sku.product_media_review_expires_at > ?
       AND length(trim(sku.marketing_authority_ref)) > 0
+      AND length(trim(sku.product_media_ref)) >= 8
       AND length(trim(sku.distributor_sku)) > 0
       AND length(trim(lot.supplier_invoice_ref)) > 0
       AND length(trim(lot.lot_code)) > 0
     LIMIT 1
-  `).bind(env.PAYMENT_PROVIDER, reservedCheckoutId, reservedCheckoutId, operationalThrough, operationalThrough).first();
+  `).bind(env.PAYMENT_PROVIDER, reservedCheckoutId, reservedCheckoutId, operationalThrough, operationalThrough, operationalThrough).first();
   if (!saleable) return { available: false, reason: "catalog_inventory" };
 
   return {
@@ -223,10 +225,12 @@ export async function getSubscriptionState(env, commerce, now = Date.now(), vali
     JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
       AND (lot.expires_at IS NULL OR lot.expires_at > ?)
     WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
+      AND sku.product_media_review_expires_at > ?
       AND length(trim(sku.marketing_authority_ref)) > 0
+      AND length(trim(sku.product_media_ref)) >= 8
       AND length(trim(sku.distributor_sku)) > 0
     LIMIT 1
-  `).bind(env.PAYMENT_PROVIDER, validThrough, validThrough).first();
+  `).bind(env.PAYMENT_PROVIDER, validThrough, validThrough, validThrough).first();
   const deliveryPrice = await env.DB.prepare(`
     SELECT id FROM delivery_zones
     WHERE retail_location_id = ? AND status = 'active' AND effective_at <= ?
@@ -479,6 +483,7 @@ export async function createPaymentSession(request, env) {
   if (attempt && Number(attempt.expires_at || 0) <= now) throw httpError(409, "checkout_attempt_expired", "This checkout attempt expired. Start again.");
   let persistedCatalog = null;
   if (attempt) {
+    await assertPersistedCartAuthorization(attempt.id, env, Math.max(Number(attempt.expires_at), now + DELIVERY_OPERATING_HORIZON_MS));
     persistedCatalog = await loadPersistedCart(attempt.id, cart.items, env);
     if (attempt.mode === "subscription" && attempt.subscription_terms_version !== cart.subscriptionTermsVersion) {
       throw httpError(409, "idempotency_conflict", "Your checkout option changed. Refresh it and try again.");
@@ -726,6 +731,11 @@ export async function retryAmbiguousPaymentSession(env, checkoutId) {
   if (!attempt.provider_session_request || !attempt.provider_session_idempotency_key || !attempt.provider_customer_ref) {
     throw httpError(409, "checkout_recovery_manual_lookup", "This legacy checkout has no saved provider request. Reconcile it in Stripe using the full checkout lookup reference.");
   }
+  await assertPersistedCartAuthorization(
+    attempt.id,
+    env,
+    Math.max(Number(attempt.expires_at), Date.now() + DELIVERY_OPERATING_HORIZON_MS)
+  );
   const session = await dispatchPreparedPaymentSession(checkoutId, env, {
     actorRef: "operator:route-desk",
     operatorInitiated: true
@@ -750,6 +760,11 @@ async function dispatchPreparedPaymentSession(checkoutId, env, options = {}) {
     }
     throw httpError(409, "checkout_recovery_closed", "That checkout no longer needs provider-session recovery.");
   }
+  await assertPersistedCartAuthorization(
+    attempt.id,
+    env,
+    Math.max(Number(attempt.expires_at), Date.now() + DELIVERY_OPERATING_HORIZON_MS)
+  );
   const prepared = preparedSessionFromAttempt(attempt);
   const claimAt = Date.now();
   const staleDispatch = attempt.provider_session_phase === "session_dispatching"
@@ -2348,6 +2363,25 @@ async function loadPersistedCart(checkoutId, requestedItems, env) {
   }));
 }
 
+async function assertPersistedCartAuthorization(checkoutId, env, validThrough) {
+  const state = await env.DB.prepare(`
+    SELECT COUNT(*) AS line_count,
+      COALESCE(SUM(CASE WHEN
+        sku.sku IS NULL OR sku.active != 1 OR sku.authority_review_expires_at <= ?
+        OR sku.product_media_review_expires_at IS NULL OR sku.product_media_review_expires_at <= ?
+        OR length(trim(COALESCE(sku.marketing_authority_ref, ''))) = 0
+        OR length(trim(COALESCE(sku.product_media_ref, ''))) < 8
+        OR length(trim(COALESCE(sku.distributor_sku, ''))) = 0
+        THEN 1 ELSE 0 END), 0) AS invalid_count
+    FROM checkout_lines line
+    LEFT JOIN catalog_skus sku ON sku.sku = line.sku
+    WHERE line.checkout_id = ?
+  `).bind(validThrough, validThrough, checkoutId).first();
+  if (Number(state?.line_count || 0) < 1 || Number(state?.invalid_count || 0) > 0) {
+    throw httpError(409, "catalog_changed", "An item is no longer authorized for checkout. Refresh your cart.");
+  }
+}
+
 async function loadServerCart(items, mode, env, validThrough) {
   const placeholders = items.map(() => "?").join(",");
   const rows = await env.DB.prepare(`
@@ -2356,9 +2390,11 @@ async function loadServerCart(items, mode, env, validThrough) {
     FROM catalog_skus sku
     JOIN catalog_prices price ON price.sku = sku.sku
     WHERE sku.sku IN (${placeholders}) AND sku.active = 1 AND sku.authority_review_expires_at > ?
-      AND length(trim(sku.marketing_authority_ref)) > 0 AND length(trim(sku.distributor_sku)) > 0
+      AND sku.product_media_review_expires_at > ?
+      AND length(trim(sku.marketing_authority_ref)) > 0 AND length(trim(sku.product_media_ref)) >= 8
+      AND length(trim(sku.distributor_sku)) > 0
       AND price.provider = ? AND price.mode = ? AND price.active = 1 AND price.currency = 'usd'
-  `).bind(...items.map((item) => item.sku), validThrough, env.PAYMENT_PROVIDER, mode).all();
+  `).bind(...items.map((item) => item.sku), validThrough, validThrough, env.PAYMENT_PROVIDER, mode).all();
   if ((rows.results || []).length !== items.length) throw httpError(409, "catalog_changed", "An item is no longer available. Refresh your cart.");
   const bySku = new Map(rows.results.map((row) => [row.sku, row]));
   const result = [];
@@ -2423,7 +2459,9 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
           LEFT JOIN catalog_skus sku ON sku.sku = line.sku
           WHERE line.checkout_id = checkout.id AND (
             sku.sku IS NULL OR sku.active != 1 OR sku.authority_review_expires_at <= ?
+            OR sku.product_media_review_expires_at IS NULL OR sku.product_media_review_expires_at <= ?
             OR length(trim(sku.marketing_authority_ref)) = 0
+            OR length(trim(COALESCE(sku.product_media_ref, ''))) < 8
             OR length(trim(sku.distributor_sku)) = 0
             OR NOT EXISTS (
               SELECT 1 FROM catalog_prices price
@@ -2446,7 +2484,7 @@ async function checkoutFulfillmentStillAllowed(attempt, env, now) {
       attempt.id,
       operationalThrough, operationalThrough,
       now, operationalThrough,
-      operationalThrough, operationalThrough
+      operationalThrough, operationalThrough, operationalThrough
     ).first()
   ]);
   const approvedControls = new Map((controls.results || []).map((row) => [row.control, row.evidence_ref]));

@@ -170,15 +170,25 @@ export const catalogSkus = sqliteTable(
     authorityReviewExpiresAt: integer("authority_review_expires_at", { mode: "timestamp_ms" }).notNull(),
     distributorSku: text("distributor_sku").notNull(),
     taxClass: text("tax_class").notNull(),
-    ...timestamps
+    ...timestamps,
+    productMediaRef: text("product_media_ref"),
+    productMediaReviewExpiresAt: integer("product_media_review_expires_at", { mode: "timestamp_ms" })
   },
   (table) => [
     uniqueIndex("uq_catalog_distributor_sku").on(table.distributorSku),
     index("idx_catalog_active_review").on(table.active, table.authorityReviewExpiresAt),
+    index("idx_catalog_active_media_review").on(table.active, table.productMediaReviewExpiresAt),
     check("ck_catalog_strength", sql`${table.strengthMg} > 0`),
     check("ck_catalog_pouch_count", sql`${table.pouchesPerCan} > 0`),
     check("ck_catalog_max_quantity", sql`${table.maxQuantity} BETWEEN 1 AND 24`),
-    check("ck_catalog_class", sql`${table.productClass} IN ('nicotine_pouch', 'snus')`)
+    check("ck_catalog_class", sql`${table.productClass} IN ('nicotine_pouch', 'snus')`),
+    check("ck_catalog_product_media_authorization", sql`
+      (${table.productMediaRef} IS NULL AND ${table.productMediaReviewExpiresAt} IS NULL)
+      OR (
+        ${table.productMediaRef} IS NOT NULL AND ${table.productMediaReviewExpiresAt} IS NOT NULL
+        AND length(trim(${table.productMediaRef})) >= 8 AND ${table.productMediaReviewExpiresAt} > 0
+      )
+    `)
   ]
 );
 

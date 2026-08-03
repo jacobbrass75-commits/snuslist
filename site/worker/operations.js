@@ -184,7 +184,7 @@ export async function getOperationsReadiness(request, env) {
   await requireOperator(request, env);
   const now = Date.now();
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
-  const [commerce, commercePreflight, settings, controls, stock, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries] = await Promise.all([
+  const [commerce, commercePreflight, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries] = await Promise.all([
     getCommerceState(env, now),
     getCommerceState(previewEnv, now),
     env.DB.prepare(`
@@ -209,12 +209,30 @@ export async function getOperationsReadiness(request, env) {
         AND price.active = 1 AND price.currency = 'usd' AND price.unit_amount > 0
       JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
       WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
+        AND sku.product_media_review_expires_at > ?
         AND (lot.expires_at IS NULL OR lot.expires_at > ?)
         AND length(trim(sku.marketing_authority_ref)) > 0
+        AND length(trim(sku.product_media_ref)) >= 8
         AND length(trim(sku.distributor_sku)) > 0
         AND length(trim(lot.supplier_invoice_ref)) > 0
         AND length(trim(lot.lot_code)) > 0
-    `).bind(env.PAYMENT_PROVIDER, now + OPERATING_HORIZON_MS, now + OPERATING_HORIZON_MS).first(),
+    `).bind(env.PAYMENT_PROVIDER, now + OPERATING_HORIZON_MS, now + OPERATING_HORIZON_MS, now + OPERATING_HORIZON_MS).first(),
+    env.DB.prepare(`
+      SELECT sku, display_name,
+        CASE
+          WHEN length(trim(COALESCE(product_media_ref, ''))) < 8 THEN 'missing_evidence'
+          WHEN product_media_review_expires_at IS NULL OR product_media_review_expires_at <= ? THEN 'expired_evidence'
+          ELSE 'ready'
+        END AS status,
+        product_media_ref, product_media_review_expires_at
+      FROM catalog_skus
+      WHERE active = 1 AND (
+        length(trim(COALESCE(product_media_ref, ''))) < 8
+        OR product_media_review_expires_at IS NULL
+        OR product_media_review_expires_at <= ?
+      )
+      ORDER BY display_name
+    `).bind(now + OPERATING_HORIZON_MS, now + OPERATING_HORIZON_MS).all(),
     env.DB.prepare(`
       SELECT
         (SELECT COUNT(*) FROM waitlist_outbox WHERE status IN ('pending', 'sending')) AS waitlist_pending,
@@ -342,7 +360,8 @@ export async function getOperationsReadiness(request, env) {
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
     readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
     readinessCheck("controls", "Compliance evidence", missingControls.length ? "blocked" : "ready", missingControls.length ? `${missingControls.length} required control${missingControls.length === 1 ? "" : "s"} need current evidence.` : "All required controls have current evidence through the operating horizon.", missingControls.length ? `Review: ${missingControls.map(reasonLabel).join(", ")}.` : "Re-review before any evidence expires."),
-    readinessCheck("inventory", "Verified inventory", Number(stock?.sku_count || 0) > 0 && Number(stock?.units || 0) > 0 ? "ready" : "blocked", `${Number(stock?.sku_count || 0)} saleable SKU${Number(stock?.sku_count || 0) === 1 ? "" : "s"}; ${Number(stock?.units || 0)} verified unit${Number(stock?.units || 0) === 1 ? "" : "s"}.`, "Keep supplier invoice, lot, authority, price, and expiry records current."),
+    readinessCheck("inventory", "Verified inventory", Number(stock?.sku_count || 0) > 0 && Number(stock?.units || 0) > 0 ? "ready" : "blocked", `${Number(stock?.sku_count || 0)} saleable SKU${Number(stock?.sku_count || 0) === 1 ? "" : "s"}; ${Number(stock?.units || 0)} verified unit${Number(stock?.units || 0) === 1 ? "" : "s"}.`, "Keep supplier invoice, lot, authority, product-media approval, price, and expiry records current."),
+    readinessCheck("product_media", "Product photography", (mediaExceptions.results || []).length ? "blocked" : "ready", (mediaExceptions.results || []).length ? `${mediaExceptions.results.length} active SKU${mediaExceptions.results.length === 1 ? " needs" : "s need"} current product-specific photo authorization.` : "Every active SKU has current product-specific photo authorization through the operating horizon.", (mediaExceptions.results || []).length ? "Review the affected SKU records before enabling checkout." : "Re-review each authorization before it expires."),
     readinessCheck("notifications", "Notification delivery", failedNotifications ? "blocked" : pendingNotifications ? "warning" : "ready", failedNotifications ? `${failedNotifications} notification${failedNotifications === 1 ? "" : "s"} exhausted delivery attempts.` : pendingNotifications ? `${pendingNotifications} notification${pendingNotifications === 1 ? "" : "s"} waiting to send.` : "No delayed or terminal notifications.", failedNotifications ? "Resolve terminal email failures before accepting more orders." : "Monitor during every live drop."),
     readinessCheck("paid_exceptions", "Payment exceptions", paidExceptions ? "blocked" : "ready", paidExceptions
       ? `${paidExceptions} unresolved payment exception${paidExceptions === 1 ? "" : "s"}: ${Number(orders?.paid_exceptions || 0)} orders, ${Number(exceptions?.renewal_paid_exceptions || 0)} renewals, ${Number(exceptions?.unmaterialized_paid_exceptions || 0)} unmaterialized checkouts.`
@@ -378,6 +397,13 @@ export async function getOperationsReadiness(request, env) {
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
     checks,
+    productMediaExceptions: (mediaExceptions.results || []).map((row) => ({
+      sku: row.sku,
+      displayName: row.display_name,
+      status: row.status,
+      evidenceRef: row.product_media_ref || null,
+      reviewExpiresAt: row.product_media_review_expires_at || null
+    })),
     notificationFailures: (notificationFailures.results || []).map((row) => ({
       queue: row.queue,
       id: row.id,

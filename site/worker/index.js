@@ -204,11 +204,13 @@ async function storefront(env) {
       AND length(trim(i.supplier_invoice_ref)) > 0 AND length(trim(i.lot_code)) > 0
       AND (i.expires_at IS NULL OR i.expires_at > ?)
     WHERE s.active = 1 AND s.authority_review_expires_at > ?
-      AND length(trim(s.marketing_authority_ref)) > 0 AND length(trim(s.distributor_sku)) > 0
+      AND s.product_media_review_expires_at > ?
+      AND length(trim(s.marketing_authority_ref)) > 0 AND length(trim(s.product_media_ref)) >= 8
+      AND length(trim(s.distributor_sku)) > 0
     GROUP BY s.sku, s.distributor_sku, p.unit_amount, p.currency, recurring.unit_amount, recurring.currency
     HAVING available_quantity > 0
     ORDER BY s.display_name
-  `).bind(env.PAYMENT_PROVIDER || "disabled", catalogValidThrough, catalogValidThrough).all();
+  `).bind(env.PAYMENT_PROVIDER || "disabled", catalogValidThrough, catalogValidThrough, catalogValidThrough).all();
   const displayProducts = (products.results || []).map((row) => ({
     ...row,
     package_image_path: packageImageForCatalogRow(row)

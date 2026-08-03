@@ -107,6 +107,7 @@ function renderReadiness() {
   if (!summary) {
     summaryElement.textContent = "Unavailable";
     document.getElementById("ops-readiness-checks").innerHTML = '<p class="ops-empty">Readiness data is unavailable.</p>';
+    document.getElementById("ops-product-media").innerHTML = "";
     document.getElementById("ops-notification-failures").innerHTML = "";
     document.getElementById("ops-checkout-recoveries").innerHTML = "";
     return;
@@ -128,6 +129,13 @@ function renderReadiness() {
       <p>${escapeHtml(check.detail)}</p><small>${escapeHtml(check.action)}</small>
     </article>
   `).join("");
+  const mediaExceptions = state.readiness?.productMediaExceptions || [];
+  document.getElementById("ops-product-media").innerHTML = mediaExceptions.length ? `
+    <div class="ops-panel-heading"><h2>Product-photo authorization</h2><span>SKU-specific launch blockers</span></div>
+    <div class="ops-failure-list">${mediaExceptions.map((item) => `
+      <article class="is-blocking"><div><strong>${escapeHtml(item.displayName)}</strong><span>${escapeHtml(item.sku)} · ${escapeHtml(statusLabel(item.status))}</span><time>${item.reviewExpiresAt ? `Review expires ${escapeHtml(formatDateTime(item.reviewExpiresAt))}` : "No review expiration recorded"}</time><small>${item.evidenceRef ? `Evidence: ${escapeHtml(item.evidenceRef)}` : "Add a dated evidence reference that identifies the exact authorized asset."}</small></div><em class="ops-manual-review">Deactivate or renew</em></article>
+    `).join("")}</div>
+  ` : "";
   const failures = state.readiness?.notificationFailures || [];
   document.getElementById("ops-notification-failures").innerHTML = failures.length ? `
     <div class="ops-panel-heading"><h2>Failed notifications</h2><span>Manual review required</span></div>

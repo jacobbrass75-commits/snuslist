@@ -218,6 +218,7 @@ async function loadRenewalPlan(subscription, invoice, providerState, env) {
     `).bind(subscription.delivery_zone_id, subscription.source_retail_location_id, now, validThrough, validThrough, validThrough).first(),
     env.DB.prepare(`
       SELECT item.*, sku.authority_review_expires_at, sku.marketing_authority_ref, sku.distributor_sku,
+        sku.product_media_ref, sku.product_media_review_expires_at,
         price.unit_amount AS current_unit_amount, price.price_ref AS current_price_ref
       FROM subscription_items item
       JOIN catalog_skus sku ON sku.sku = item.sku AND sku.active = 1
@@ -234,9 +235,11 @@ async function loadRenewalPlan(subscription, invoice, providerState, env) {
   if (!(items.results || []).length) throw codedError("subscription_items_missing");
   for (const item of items.results || []) {
     if (
-      Number(item.authority_review_expires_at) <= validThrough || item.current_price_ref !== item.price_ref ||
+      Number(item.authority_review_expires_at) <= validThrough ||
+      Number(item.product_media_review_expires_at) <= validThrough || item.current_price_ref !== item.price_ref ||
       Number(item.current_unit_amount) !== Number(item.unit_amount) ||
-      !String(item.marketing_authority_ref || "").trim() || !String(item.distributor_sku || "").trim()
+      !String(item.marketing_authority_ref || "").trim() || String(item.product_media_ref || "").trim().length < 8 ||
+      !String(item.distributor_sku || "").trim()
     ) throw codedError("subscription_catalog_changed");
   }
   validateInvoiceLines(invoice, items.results, zone);

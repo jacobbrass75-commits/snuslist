@@ -5,7 +5,7 @@ Snooze Supply is a private Colorado availability-list and local-delivery storefr
 The purchase path is implemented but intentionally fail-closed. This repository does not represent a license or payment-processor approval to sell nicotine products.
 
 The locally cached SnusMe product photography is research-only reference media. Attribution is not a license; obtain written permission or replace every reference image with manufacturer/distributor-authorized media before a public commercial launch.
-The dated integrity and provenance record lives at `public/product-reference/catalog.json`. Commerce additionally requires an approved, current `product_media_rights` evidence record, so changing runtime switches cannot accidentally turn research imagery into a live sales catalog.
+The dated integrity and provenance record lives at `public/product-reference/catalog.json`. Commerce requires both an approved, current portfolio-level `product_media_rights` control and current SKU-specific `catalog_skus.product_media_ref` / `product_media_review_expires_at` evidence. Existing rows migrate to null and remain unsaleable until exact-asset authorization is recorded; changing runtime switches cannot turn research imagery into a live sales catalog. The authenticated `/ops.html` preflight identifies each active SKU with missing or expiring evidence.
 Run `npm run product:audit` to re-fetch every cited listing and original image, verify its recorded digest, and confirm every optimized local file still matches the manifest. A changed remote image is a review event, not an automatic manifest update.
 
 ## Local development

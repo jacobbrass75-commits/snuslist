@@ -47,9 +47,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     INSERT INTO inventory_lots VALUES ('lot_bad', 'SKU-1', '', '', 5, 5, ?, ?, ?, ?)
   `).run(now - 1000, now + 30 * 24 * 60 * 60 * 1000, now, now);
   native.prepare(`
-    INSERT INTO catalog_skus VALUES (
+    INSERT INTO catalog_skus (
+      sku, display_name, brand, country_of_manufacture, product_class, flavor, format,
+      strength_mg, pouches_per_can, max_quantity, active, marketing_authority_ref,
+      authority_checked_at, authority_review_expires_at, distributor_sku, tax_class,
+      created_at, updated_at, product_media_ref, product_media_review_expires_at
+    ) VALUES (
       'SKU-BAD', 'Unevidenced Mint', 'Unknown Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
-      '', ?, ?, '', 'txcd_123', ?, ?
+      '', ?, ?, '', 'txcd_123', ?, ?, NULL, NULL
     )
   `).run(now, now + 45 * 24 * 60 * 60 * 1000, now, now);
   native.prepare(`
@@ -120,6 +125,45 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     priority: 100,
     kind: "bogo"
   });
+  native.prepare("UPDATE catalog_skus SET active = 0 WHERE sku = 'SKU-BAD'").run();
+
+  native.prepare(`
+    UPDATE catalog_skus SET product_media_ref = NULL, product_media_review_expires_at = NULL WHERE sku = 'SKU-1'
+  `).run();
+  const missingMediaResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const missingMedia = await missingMediaResponse.json();
+  assert.equal(missingMedia.commerce.available, false);
+  assert.deepEqual(missingMedia.products, []);
+  const missingMediaReadinessResponse = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  const missingMediaReadiness = await missingMediaReadinessResponse.json();
+  assert.ok(missingMediaReadiness.checks.some((check) => check.id === "product_media" && check.status === "blocked"));
+  assert.deepEqual(missingMediaReadiness.productMediaExceptions.map(({ sku, status }) => ({ sku, status })), [
+    { sku: "SKU-1", status: "missing_evidence" }
+  ]);
+
+  native.prepare(`
+    UPDATE catalog_skus SET product_media_ref = 'media_rights_77_watermelon', product_media_review_expires_at = ?
+    WHERE sku = 'SKU-1'
+  `).run(now - 1);
+  const expiredMediaResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  const expiredMedia = await expiredMediaResponse.json();
+  assert.equal(expiredMedia.commerce.available, false);
+  assert.deepEqual(expiredMedia.products, []);
+  const expiredMediaReadinessResponse = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  const expiredMediaReadiness = await expiredMediaReadinessResponse.json();
+  assert.deepEqual(expiredMediaReadiness.productMediaExceptions.map(({ sku, status }) => ({ sku, status })), [
+    { sku: "SKU-1", status: "expired_evidence" }
+  ]);
+
+  native.prepare(`
+    UPDATE catalog_skus SET product_media_review_expires_at = ? WHERE sku = 'SKU-1'
+  `).run(now + 45 * 24 * 60 * 60 * 1000);
 
   native.prepare("UPDATE catalog_skus SET display_name = 'Rare Mint' WHERE sku = 'SKU-1'").run();
   const mismatchedCatalogResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
@@ -1171,11 +1215,16 @@ function seedCommerce(database, now) {
     now
   );
   database.prepare(`
-    INSERT INTO catalog_skus VALUES (
+    INSERT INTO catalog_skus (
+      sku, display_name, brand, country_of_manufacture, product_class, flavor, format,
+      strength_mg, pouches_per_can, max_quantity, active, marketing_authority_ref,
+      authority_checked_at, authority_review_expires_at, distributor_sku, tax_class,
+      created_at, updated_at, product_media_ref, product_media_review_expires_at
+    ) VALUES (
       'SKU-1', '77 Watermelon Ice Strong', '77', 'Poland', 'nicotine_pouch', 'Watermelon', 'Slim', 10.4, 20, 12, 1,
-      'authority_ref', ?, ?, '773020', 'txcd_123', ?, ?
+      'authority_ref', ?, ?, '773020', 'txcd_123', ?, ?, 'media_rights_77_watermelon', ?
     )
-  `).run(now, through, now, now);
+  `).run(now, through, now, now, through);
   database.prepare(`
     INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'one_time', 'price_123ABC', 1000, 'usd', NULL, 1, ?, ?)
   `).run(now, now);
