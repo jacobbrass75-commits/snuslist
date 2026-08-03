@@ -397,7 +397,7 @@ async function joinWaitlist(request, env, ctx) {
   const emailLookupHmac = lookupPairs.find((pair) => pair.version === piiKeyVersion).digest;
   const lookupPlaceholders = lookupPairs.map(() => "?").join(",");
   const existingLookup = await env.DB.prepare(`
-    SELECT id, email_lookup_hmac, lookup_key_version FROM waitlist_members
+    SELECT id, email_lookup_hmac, lookup_key_version, status FROM waitlist_members
     WHERE email_lookup_hmac IN (${lookupPlaceholders})
     ORDER BY CASE WHEN email_lookup_hmac = ? THEN 0 ELSE 1 END LIMIT 1
   `).bind(...lookupPairs.map((pair) => pair.digest), emailLookupHmac).first();
@@ -407,6 +407,10 @@ async function joinWaitlist(request, env, ctx) {
       WHERE id = ? AND email_lookup_hmac = ?
     `).bind(emailLookupHmac, piiKeyVersion, now, existingLookup.id, existingLookup.email_lookup_hmac).run();
   }
+  // An address match does not prove that this requester controls the already
+  // confirmed mailbox. Preserve active profile, consent, and preferences until
+  // a future email-authenticated management flow exists.
+  if (existingLookup?.status === "active") return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
   const targetMemberId = existingLookup?.id || memberId;
   const [encryptedEmail, encryptedFirstName, encryptedUnsubscribeToken, confirmationTokenHash, unsubscribeTokenHash] = await Promise.all([
     encryptText(data.email, piiEncryptionKey, `waitlist-member:${targetMemberId}:email`),

@@ -331,6 +331,9 @@ function setAddress(form, prefix, address) {
 }
 
 async function stripeRequest(path, options, env, fetchImpl) {
+  if (!/^\d{4}-\d{2}-\d{2}\.[a-z]+$/.test(String(env.PAYMENT_PROVIDER_API_VERSION || ""))) {
+    throw providerError("stripe_api_version_unconfigured", "The payment provider API version is not pinned.");
+  }
   let response;
   const mutating = options.method !== "GET";
   try {
@@ -338,6 +341,7 @@ async function stripeRequest(path, options, env, fetchImpl) {
       method: options.method,
       headers: {
         Authorization: `Bearer ${env.PAYMENT_PROVIDER_SECRET}`,
+        "Stripe-Version": env.PAYMENT_PROVIDER_API_VERSION,
         ...(options.form ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
         ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {})
       },

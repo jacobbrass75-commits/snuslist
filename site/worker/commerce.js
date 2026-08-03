@@ -46,7 +46,7 @@ const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 export async function getCommerceState(env, now = Date.now(), requiredThrough = now, reservedCheckoutId = null) {
   const operationalThrough = Math.max(requiredThrough, now + DELIVERY_OPERATING_HORIZON_MS);
   const requiredEnv = [
-    "PAYMENT_PROVIDER", "PAYMENT_PROVIDER_SECRET", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_EXPECT_LIVEMODE",
+    "PAYMENT_PROVIDER", "PAYMENT_PROVIDER_SECRET", "PAYMENT_PROVIDER_API_VERSION", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_EXPECT_LIVEMODE",
     "STRIPE_DELIVERY_TAX_CODE",
     "AGE_VERIFICATION_PROVIDER", "AGE_VERIFICATION_PROVIDER_ENDPOINT", "AGE_VERIFICATION_PROVIDER_SECRET", "AGE_VERIFICATION_WEBHOOK_SECRET",
     "AGE_VERIFICATION_REDIRECT_ORIGINS",
@@ -64,6 +64,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   if (
     !expectedMode ||
     !new RegExp(`^(?:sk|rk)_${expectedMode}_`).test(env.PAYMENT_PROVIDER_SECRET) ||
+    !/^\d{4}-\d{2}-\d{2}\.[a-z]+$/.test(String(env.PAYMENT_PROVIDER_API_VERSION)) ||
     !String(env.PAYMENT_WEBHOOK_SECRET).startsWith("whsec_") ||
     !/^txcd_[A-Za-z0-9]+$/.test(env.STRIPE_DELIVERY_TAX_CODE) ||
     !isHttpsUrl(env.PUBLIC_ORIGIN) ||
@@ -309,7 +310,11 @@ export async function createDeliveryGrant(request, env) {
   if (!zone) throw httpError(422, "outside_service_area", "That address is not in an active delivery route.");
 
   const grantId = crypto.randomUUID();
-  const expiresAt = Math.min(numberOr(adapterResult.expiresAt, now + FLOW_TTL_MS), flow.expires_at);
+  const providerExpiresAt = Number(adapterResult.expiresAt);
+  if (!Number.isFinite(providerExpiresAt)) {
+    throw httpError(502, "delivery_grant_expiry_missing", "Address verification returned incomplete validity evidence. Try again.");
+  }
+  const expiresAt = Math.min(providerExpiresAt, flow.expires_at);
   if (expiresAt <= now + SESSION_TTL_MS) throw httpError(502, "delivery_grant_too_short", "Address verification did not remain valid long enough. Try again.");
   const payload = { ...details, address: normalized };
   const encrypted = await encryptText(JSON.stringify(payload), env.PII_ENCRYPTION_KEY, grantAad(flow.id, grantId, "delivery"));
@@ -385,7 +390,11 @@ export async function createAgeGrant(request, env) {
   const providerUrl = safeProviderRedirectUrl(payload.url, env.AGE_VERIFICATION_REDIRECT_ORIGINS);
   const providerRef = boundedProviderRef(payload.reference);
   const grantId = crypto.randomUUID();
-  const expiresAt = Math.min(numberOr(payload.expiresAt, now + FLOW_TTL_MS), flow.expires_at);
+  const providerExpiresAt = Number(payload.expiresAt);
+  if (!Number.isFinite(providerExpiresAt) || providerExpiresAt <= now) {
+    throw httpError(502, "age_intent_expiry_invalid", "Identity verification returned incomplete validity evidence. Try again.");
+  }
+  const expiresAt = Math.min(providerExpiresAt, flow.expires_at);
   const encryptedIntent = await encryptText(
     JSON.stringify(intent),
     env.PII_ENCRYPTION_KEY,
@@ -425,21 +434,30 @@ export async function handleAgeWebhook(request, env) {
   const providerRef = boundedProviderRef(event.providerRef);
   const stateHash = await sha256(String(event.state || ""));
   const grant = await env.DB.prepare(`
-    SELECT grant.id, grant.flow_id, grant.expires_at, flow.expires_at AS flow_expires_at
+    SELECT grant.id, grant.flow_id, grant.expires_at, flow.created_at AS flow_created_at, flow.expires_at AS flow_expires_at
     FROM verification_grants grant JOIN checkout_flows flow ON flow.id = grant.flow_id
     WHERE grant.kind = 'age' AND grant.provider = ? AND grant.provider_ref = ? AND grant.callback_state_hash = ?
   `).bind(env.AGE_VERIFICATION_PROVIDER, providerRef, stateHash).first();
   if (!grant) throw httpError(400, "unknown_verification", "Unknown verification event.");
   const now = Date.now();
-  const verifiedExpiry = Math.min(Number(event.expiresAt || 0), Number(grant.flow_expires_at || 0));
-  const verified = event.status === "verified" && event.over21 === true && Number(grant.expires_at) > now && verifiedExpiry > now + SESSION_TTL_MS;
+  const providerVerifiedAt = Number(event.verifiedAt);
+  const providerExpiresAt = Number(event.expiresAt);
+  const timestampEvidenceValid = Number.isFinite(providerVerifiedAt)
+    && providerVerifiedAt >= Number(grant.flow_created_at) - 5 * 60 * 1000
+    && providerVerifiedAt <= now + 5 * 60 * 1000
+    && Number.isFinite(providerExpiresAt);
+  const verifiedExpiry = timestampEvidenceValid
+    ? Math.min(providerExpiresAt, Number(grant.flow_expires_at || 0))
+    : Number(grant.expires_at);
+  const verified = event.status === "verified" && event.over21 === true && timestampEvidenceValid
+    && Number(grant.expires_at) > now && verifiedExpiry > now + SESSION_TTL_MS;
   await env.DB.prepare(`
     UPDATE verification_grants
     SET status = ?, verified_at = ?, expires_at = ?, failure_code = ?, result_digest = ?
     WHERE id = ? AND status = 'pending'
   `).bind(
     verified ? "verified" : "failed",
-    verified ? numberOr(event.verifiedAt, now) : null,
+    verified ? providerVerifiedAt : null,
     verified ? verifiedExpiry : grant.expires_at,
     verified ? null : boundedCode(event.failureCode || "not_verified"),
     await sha256(rawBody),
@@ -1941,14 +1959,15 @@ async function fulfillStripeCheckout(event, env) {
           INSERT INTO subscriptions (
             id, order_id, payment_provider, provider_subscription_ref, provider_customer_ref, last_invoice_ref,
             status, cadence_days, terms_version, manage_token_hash,
+            manage_token_issued_at, manage_token_expires_at, manage_token_revoked_at, manage_token_last_used_at,
             recipient_name_cipher, recipient_name_iv, customer_email_cipher, customer_email_iv,
             customer_phone_cipher, customer_phone_iv, delivery_address_cipher, delivery_address_iv, pii_key_version,
             service_zip, delivery_zone_id, source_retail_location_id, age_verification_ref,
             next_charge_at, cancel_at, created_at, updated_at
-          ) VALUES (?, ?, 'stripe', ?, ?, ?, 'active', 30, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+          ) VALUES (?, ?, 'stripe', ?, ?, ?, 'active', 30, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
         `).bind(
           subscriptionId, orderId, subscriptionRef, session.customer, invoiceRef,
-          attempt.subscription_terms_version, manageTokenHash,
+          attempt.subscription_terms_version, manageTokenHash, now, now + RETENTION_MS,
           subscriptionEncrypted[0].cipher, subscriptionEncrypted[0].iv,
           subscriptionEncrypted[1].cipher, subscriptionEncrypted[1].iv,
           subscriptionEncrypted[2].cipher, subscriptionEncrypted[2].iv,

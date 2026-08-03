@@ -12,6 +12,7 @@ export default defineConfig({
         terms: resolve(import.meta.dirname, "terms.html"),
         orderConfirmation: resolve(import.meta.dirname, "order-confirmation.html"),
         subscription: resolve(import.meta.dirname, "subscription.html"),
+        under21: resolve(import.meta.dirname, "under-21.html"),
         operations: resolve(import.meta.dirname, "ops.html")
       }
     }

@@ -122,7 +122,13 @@ function readAndRemoveManageToken() {
   const storageKey = "snooze-subscription-manage-token";
   const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const query = new URLSearchParams(window.location.search);
-  const supplied = fragment.get("token") || query.get("token") || "";
+  const queryCredential = query.get("token") || "";
+  if (queryCredential) {
+    try { sessionStorage.removeItem(storageKey); } catch { /* Fail closed even when storage is unavailable. */ }
+    window.history.replaceState({}, document.title, window.location.pathname);
+    return "";
+  }
+  const supplied = fragment.get("token") || "";
   if (/^[A-Za-z0-9_-]{40,100}$/.test(supplied)) {
     let persisted = false;
     try {

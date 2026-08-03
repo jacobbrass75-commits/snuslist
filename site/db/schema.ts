@@ -629,6 +629,10 @@ export const subscriptions = sqliteTable(
     cadenceDays: integer("cadence_days").notNull().default(30),
     termsVersion: text("terms_version").notNull(),
     manageTokenHash: text("manage_token_hash").notNull(),
+    manageTokenIssuedAt: integer("manage_token_issued_at", { mode: "timestamp_ms" }).notNull(),
+    manageTokenExpiresAt: integer("manage_token_expires_at", { mode: "timestamp_ms" }).notNull(),
+    manageTokenRevokedAt: integer("manage_token_revoked_at", { mode: "timestamp_ms" }),
+    manageTokenLastUsedAt: integer("manage_token_last_used_at", { mode: "timestamp_ms" }),
     recipientNameCipher: text("recipient_name_cipher").notNull(),
     recipientNameIv: text("recipient_name_iv").notNull(),
     customerEmailCipher: text("customer_email_cipher").notNull(),
@@ -649,6 +653,7 @@ export const subscriptions = sqliteTable(
   (table) => [
     uniqueIndex("uq_subscriptions_provider_ref").on(table.paymentProvider, table.providerSubscriptionRef),
     uniqueIndex("uq_subscriptions_manage_token").on(table.manageTokenHash),
+    index("idx_subscriptions_manage_token_expiry").on(table.manageTokenExpiresAt, table.manageTokenRevokedAt),
     check("ck_subscription_status", sql`${table.status} IN ('active', 'paused', 'past_due', 'cancelled', 'ended')`),
     check("ck_subscription_cadence", sql`${table.cadenceDays} BETWEEN 7 AND 365`)
   ]

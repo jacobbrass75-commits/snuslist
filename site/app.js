@@ -88,8 +88,11 @@ const state = {
   commerceAvailable: false,
   waitlistOpen: false,
   waitlistStatus: "loading",
+  waitlistCapacity: 100,
+  waitlistRemaining: null,
   consentVersion: "waitlist-2026-08-02",
   storefrontLoaded: false,
+  storefrontLoading: false,
   privacyPolicyVersion: null,
   termsVersion: null,
   subscriptions: {
@@ -117,6 +120,7 @@ const cartDrawer = document.getElementById("route-drawer");
 const listModal = document.getElementById("list-modal");
 const ageGate = document.getElementById("age-gate");
 const toast = document.getElementById("toast");
+const customerStatusBanner = document.getElementById("customer-status-banner");
 let toastTimer;
 
 setupDialogs();
@@ -127,19 +131,27 @@ setupCart();
 document.getElementById("copyright-year").textContent = String(new Date().getFullYear());
 loadStorefront();
 
-const waitlistStatus = new URLSearchParams(window.location.search).get("waitlist");
-const waitlistMessage = {
-  confirmed: "Your Snus List email is confirmed.",
-  full: "The 100-member Snus List is full. Your request remains pending in case a place opens.",
-  unsubscribed: "You have been unsubscribed from The Snus List.",
-  invalid: "That Snus List link is invalid or expired. Join again to request a new confirmation email."
-}[waitlistStatus];
-if (waitlistMessage) {
-  if (ageGate.open) ageGate.addEventListener("close", () => showToast(waitlistMessage), { once: true });
-  else showToast(waitlistMessage);
+const callbackStatus = new URLSearchParams(window.location.search).get("waitlist");
+const callbackMessage = {
+  confirmed: ["Email confirmed", "Your Snus List email is confirmed."],
+  full: ["The list is full", "The 100-person Snus List is full. Your request remains pending in case a place opens."],
+  unsubscribed: ["Updates stopped", "You have been unsubscribed from The Snus List."],
+  invalid: ["Link expired", "That Snus List link is invalid or expired. Join again to request a new confirmation email."]
+}[callbackStatus];
+if (callbackMessage) {
+  cleanWaitlistParameter();
+  const present = () => showCustomerStatus(...callbackMessage);
+  if (ageGate.open) ageGate.addEventListener("close", present, { once: true });
+  else present();
 }
 
+document.querySelector("[data-dismiss-customer-status]")?.addEventListener("click", () => {
+  customerStatusBanner.hidden = true;
+});
+
 async function loadStorefront() {
+  if (state.storefrontLoading) return;
+  state.storefrontLoading = true;
   try {
     const payload = await apiFetch("/storefront", { method: "GET" });
     const supportEmail = String(payload.support?.email || "").trim();
@@ -160,6 +172,10 @@ async function loadStorefront() {
     state.commerceAvailable = payload.commerce?.available === true;
     state.waitlistOpen = payload.waitlist?.open === true;
     state.waitlistStatus = state.waitlistOpen ? "open" : payload.waitlist?.full === true ? "full" : "closed";
+    state.waitlistCapacity = Math.min(100, Math.max(0, Number(payload.waitlist?.capacity) || 100));
+    state.waitlistRemaining = Number.isFinite(Number(payload.waitlist?.remaining))
+      ? Math.min(state.waitlistCapacity, Math.max(0, Number(payload.waitlist.remaining)))
+      : null;
     state.consentVersion = payload.waitlist?.consentVersion || state.consentVersion;
     state.privacyPolicyVersion = payload.commerce?.privacyPolicyVersion || null;
     state.termsVersion = payload.commerce?.termsVersion || null;
@@ -178,7 +194,10 @@ async function loadStorefront() {
     state.commerceAvailable = false;
     state.storefrontLoaded = false;
     state.waitlistStatus = "error";
-    renderCatalog("Private preview is online. Verified inventory is not connected yet.");
+    state.waitlistRemaining = null;
+    renderCatalog("Current availability could not be loaded. No order or signup was submitted.", { retry: true });
+  } finally {
+    state.storefrontLoading = false;
   }
   renderSiteStatus();
   renderCart();
@@ -188,9 +207,14 @@ async function loadStorefront() {
 function renderSiteStatus() {
   const flag = document.getElementById("site-status-flag");
   const footer = document.getElementById("footer-status");
-  flag.classList.toggle("is-live", state.commerceAvailable);
-  flag.lastChild.textContent = state.commerceAvailable ? " Commerce is available" : " Private preview | checkout is off";
-  footer.textContent = state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
+  const availabilityFailed = state.waitlistStatus === "error" || !state.storefrontLoaded;
+  flag.classList.toggle("is-live", state.commerceAvailable && !availabilityFailed);
+  flag.lastChild.textContent = availabilityFailed
+    ? " Availability check failed"
+    : state.commerceAvailable ? " Commerce is available" : " Private preview | checkout is off";
+  footer.textContent = availabilityFailed
+    ? "Availability is temporarily unavailable; no live order can start."
+    : state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
   document.getElementById("monthly-faq-copy").textContent = state.subscriptions.available
     ? `Yes, for products showing a monthly price. Renewal is every ${state.subscriptions.cadenceDays} days, requires separate consent, and can be managed from the secure link sent after purchase.`
     : "Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.";
@@ -199,15 +223,40 @@ function renderSiteStatus() {
     button.disabled = false;
     const unavailable = state.waitlistStatus !== "open";
     button.setAttribute("aria-disabled", String(unavailable));
-    if (state.waitlistStatus === "loading") button.title = "Checking Snus List availability.";
-    else if (state.waitlistStatus === "error") button.title = "Snus List availability could not be checked.";
-    else if (state.waitlistStatus === "full") button.title = "The 100-person Snus List is full.";
-    else if (state.waitlistStatus === "closed") button.title = "The Snus List is not accepting signups in this private preview.";
-    else button.removeAttribute("title");
+    if (state.waitlistStatus === "loading") {
+      button.textContent = "Checking list...";
+      button.title = "Checking Snus List availability.";
+    } else if (state.waitlistStatus === "error") {
+      button.textContent = "List status unavailable";
+      button.title = "Snus List availability could not be checked.";
+    } else if (state.waitlistStatus === "full") {
+      button.textContent = "100-person list full";
+      button.title = "The 100-person Snus List is full.";
+    } else if (state.waitlistStatus === "closed") {
+      button.textContent = "List currently closed";
+      button.title = "The Snus List is not accepting signups in this private preview.";
+    } else {
+      button.textContent = `Request a place${Number.isFinite(state.waitlistRemaining) ? ` · ${state.waitlistRemaining} left` : ""}`;
+      button.removeAttribute("title");
+    }
   });
+  const availability = document.getElementById("list-availability");
+  if (availability) {
+    availability.textContent = state.waitlistStatus === "open"
+      ? Number.isFinite(state.waitlistRemaining)
+        ? `${state.waitlistRemaining} of ${state.waitlistCapacity} places currently available. Email confirmation required.`
+        : `The list is capped at ${state.waitlistCapacity} people. Email confirmation required.`
+      : state.waitlistStatus === "full"
+        ? "The Snus List is full at 100 people."
+        : state.waitlistStatus === "closed"
+          ? "Requests are currently closed. The club remains capped at 100 people."
+          : state.waitlistStatus === "error"
+            ? "List availability could not be loaded. No information was submitted."
+            : "Checking availability for the 100-person list...";
+  }
 }
 
-function renderCatalog(message = "") {
+function renderCatalog(message = "", options = {}) {
   const status = document.getElementById("catalog-status");
   const hasVerifiedProducts = state.products.length > 0;
   status.textContent = state.commerceAvailable
@@ -221,7 +270,9 @@ function renderCatalog(message = "") {
         <span class="catalog-empty__mark" aria-hidden="true">SS</span>
         <h3>No verified drop is live right now.</h3>
         <p>${escapeHtml(message || "Join the list for verified availability updates. No product is reserved by joining.")}</p>
-        <button class="button button--ink" type="button" data-open-list>Get availability updates</button>
+        ${options.retry
+          ? '<button class="button button--ink" type="button" data-retry-storefront>Retry availability check</button>'
+          : '<button class="button button--ink" type="button" data-open-list>Get availability updates</button>'}
       </div>`;
     return;
   }
@@ -238,12 +289,13 @@ function renderCatalog(message = "") {
         ${product.subscription ? `<p class="product-card__monthly">Monthly: ${formatMoney(product.subscription.unitAmount, product.subscription.currency)} every ${Number(product.subscription.cadenceDays)} days</p>` : ""}
         ${product.offer ? `<div class="product-card__offer"><strong>BOGO</strong><span>${escapeHtml(product.offer.label)} &middot; add exactly ${Number(product.offer.requiredQuantity)}</span></div>` : ""}
         <div class="product-card__foot">
-          <span class="product-card__price">${formatMoney(product.unitAmount, product.currency)}</span>
-          <button class="product-card__add" type="button" data-add-product="${escapeAttribute(product.sku)}" ${state.commerceAvailable ? "" : "disabled"}>Add to cart</button>
+          <span class="product-card__price">${formatMoney(product.unitAmount, product.currency)} <small>per can</small></span>
+          <button class="product-card__add" type="button" data-add-product="${escapeAttribute(product.sku)}" data-max-quantity="${Number(product.maxQuantity || 0)}" ${state.commerceAvailable ? "" : "disabled"}>Add to cart</button>
         </div>
       </div>
     </article>
   `).join("");
+  syncCatalogControls();
 }
 
 function setupDialogs() {
@@ -386,7 +438,7 @@ function setupDeliveryCheck() {
         body: JSON.stringify({ postalCode: new FormData(form).get("postalCode") })
       });
       result.textContent = payload.eligible
-        ? `Delivery is currently available in ${payload.postalCode}. ${payload.deliveryDay ? `Typical route: ${payload.deliveryDay}.` : ""} ${payload.orderCutoff ? `Order cutoff: ${payload.orderCutoff}.` : ""}`
+        ? `Delivery is currently available in ${payload.postalCode}. ${payload.deliveryDay ? `Typical route: ${payload.deliveryDay}.` : ""} ${payload.orderCutoff ? `Order cutoff: ${payload.orderCutoff}.` : ""} ${Number.isFinite(Number(payload.deliveryFeeAmount)) ? `Estimated route fee ${formatMoney(payload.deliveryFeeAmount, payload.currency)} if your full address verifies.` : ""}`
         : payload.previewClosed || !state.waitlistOpen
           ? `That ZIP is not in an active route yet. Availability updates are currently closed in this private preview.`
           : `That ZIP is not in an active route yet. Join the list and we will let you know if it opens.`;
@@ -474,10 +526,19 @@ function showTurnstileError(container, siteKey) {
 
 function setupCart() {
   catalog.addEventListener("click", (event) => {
+    const retryButton = event.target.closest("[data-retry-storefront]");
+    if (retryButton) {
+      retryButton.disabled = true;
+      retryButton.textContent = "Retrying...";
+      loadStorefront();
+      return;
+    }
     const addButton = event.target.closest("[data-add-product]");
     if (!addButton || addButton.disabled) return;
-    changeQuantity(addButton.dataset.addProduct, 1);
-    showToast("Added to cart.");
+    const result = changeQuantity(addButton.dataset.addProduct, 1);
+    showToast(result?.atMaximum
+      ? `Maximum ${result.maximum} cans available for this product.`
+      : "Added to cart. Open cart to review delivery and tax.");
   });
 
   document.getElementById("route-lines").addEventListener("click", (event) => {
@@ -549,13 +610,15 @@ function setupCart() {
 function changeQuantity(sku, delta) {
   const product = state.products.find((item) => item.sku === sku);
   const current = state.cart.get(sku) || 0;
-  if (!product && delta >= 0) return;
-  const next = Math.max(0, Math.min(product?.maxQuantity || 12, current + delta));
+  if (!product && delta >= 0) return { changed: false, atMaximum: false, maximum: 0 };
+  const maximum = Number(product?.maxQuantity || 12);
+  const next = Math.max(0, Math.min(maximum, current + delta));
   if (next) state.cart.set(sku, next);
   else state.cart.delete(sku);
   persistCart();
   resetCheckoutState();
   renderCart();
+  return { changed: next !== current, atMaximum: delta > 0 && next === current && current >= maximum, maximum };
 }
 
 function renderCart() {
@@ -599,7 +662,7 @@ function renderCart() {
       <div class="quantity-stepper" role="group" aria-label="Quantity for ${escapeAttribute(product.displayName)}">
         <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-1" aria-label="Decrease ${escapeAttribute(product.displayName)} quantity">&minus;</button>
         <output aria-label="Quantity">${quantity}</output>
-        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="1" aria-label="Increase ${escapeAttribute(product.displayName)} quantity">+</button>
+        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="1" aria-label="Increase ${escapeAttribute(product.displayName)} quantity" ${quantity >= Number(product.maxQuantity || 12) ? `disabled title="Maximum ${Number(product.maxQuantity || 12)} cans"` : ""}>+</button>
       </div>
     </div>`;
   }).join("") : '<p class="empty-state">Your cart is empty.</p>';
@@ -658,6 +721,22 @@ function renderCart() {
   document.querySelectorAll("[data-route-badge]").forEach((badge) => {
     badge.textContent = count;
     badge.closest("button")?.setAttribute("aria-label", `Cart, ${count} ${count === 1 ? "item" : "items"}`);
+  });
+  const persistentCart = document.getElementById("persistent-cart");
+  if (persistentCart) persistentCart.hidden = count === 0;
+  syncCatalogControls();
+}
+
+function syncCatalogControls() {
+  document.querySelectorAll("[data-add-product]").forEach((button) => {
+    const product = state.products.find((item) => item.sku === button.dataset.addProduct);
+    if (!product) return;
+    const quantity = state.cart.get(product.sku) || 0;
+    const maximum = Number(product.maxQuantity || 12);
+    const atMaximum = quantity >= maximum;
+    button.disabled = !state.commerceAvailable || atMaximum;
+    button.textContent = atMaximum ? `Maximum ${maximum}` : quantity > 0 ? `Add another · ${quantity} in cart` : "Add to cart";
+    button.title = atMaximum ? `Maximum ${maximum} cans available for this product.` : "";
   });
 }
 
@@ -1236,4 +1315,18 @@ function showToast(message) {
   toast.textContent = message;
   toast.classList.add("is-visible");
   toastTimer = window.setTimeout(() => toast.classList.remove("is-visible"), 3200);
+}
+
+function showCustomerStatus(title, copy) {
+  if (!customerStatusBanner) return;
+  document.getElementById("customer-status-title").textContent = title;
+  document.getElementById("customer-status-copy").textContent = copy;
+  customerStatusBanner.hidden = false;
+  window.requestAnimationFrame(() => customerStatusBanner.focus({ preventScroll: true }));
+}
+
+function cleanWaitlistParameter() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("waitlist");
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
 }

@@ -26,7 +26,7 @@ test("table rebuild migrations use D1-supported deferred foreign keys", () => {
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 22);
+  assert.equal(migrations.length, 23);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 31);
@@ -35,6 +35,7 @@ test("all D1 migrations apply cleanly with integrity and foreign keys intact", (
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_order_status_token_hash' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_payment_events_due'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_subscriptions_manage_token_expiry'").get()?.ok, 1);
   database.close();
 });
 
@@ -102,7 +103,8 @@ test("provider recovery migration quarantines every unresolved legacy creating c
   `);
   assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), [
     "0018_checkout_provider_recovery.sql", "0019_catalog_product_media_authorization.sql",
-    "0020_waitlist_club_hard_cap.sql", "0021_payment_recovery_and_order_access.sql"
+    "0020_waitlist_club_hard_cap.sql", "0021_payment_recovery_and_order_access.sql",
+    "0022_subscription_manage_token_lifecycle.sql"
   ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
@@ -225,7 +227,7 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql",
     "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql",
     "0019_catalog_product_media_authorization.sql", "0020_waitlist_club_hard_cap.sql",
-    "0021_payment_recovery_and_order_access.sql"
+    "0021_payment_recovery_and_order_access.sql", "0022_subscription_manage_token_lifecycle.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at

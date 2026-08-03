@@ -3,3 +3,13 @@ node_modules/
 dist/
 .vite-dev*.log
 .gstack/
+.env
+.env.*
+!.env.example
+!**/.env.example
+.dev.vars
+.dev.vars.*
+.wrangler/
+*.local
+*.secret
+*.secrets

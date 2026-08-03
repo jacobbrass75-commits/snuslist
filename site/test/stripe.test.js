@@ -12,6 +12,7 @@ import {
 
 const env = {
   PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
+  PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
   STRIPE_DELIVERY_TAX_CODE: "txcd_99999999"
 };
 
@@ -333,6 +334,7 @@ test("Stripe retrieval uses an authenticated server request", async () => {
   assert.equal(result.payment_status, "paid");
   assert.match(call.url, /checkout\/sessions\/cs_test_abc123$/);
   assert.equal(call.options.headers.Authorization, `Bearer ${env.PAYMENT_PROVIDER_SECRET}`);
+  assert.equal(call.options.headers["Stripe-Version"], env.PAYMENT_PROVIDER_API_VERSION);
   const charge = await retrieveStripeCharge("ch_disputed123", env, async (url, options) => {
     assert.match(url, /charges\/ch_disputed123$/);
     assert.equal(options.headers.Authorization, `Bearer ${env.PAYMENT_PROVIDER_SECRET}`);

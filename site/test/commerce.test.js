@@ -36,6 +36,7 @@ function configuredEnv(overrides = {}) {
     LIVE_CHECKOUT_ENABLED: "true",
     PAYMENT_PROVIDER: "stripe",
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
+    PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
     PAYMENT_WEBHOOK_SECRET: "whsec_not_real_but_well_formed",
     PAYMENT_EXPECT_LIVEMODE: "false",
     ALLOW_TEST_CHECKOUT: "true",

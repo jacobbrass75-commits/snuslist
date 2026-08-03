@@ -47,6 +47,11 @@
       <span></span> Private preview | checkout is off
     </a>
 
+    <section class="customer-status-banner" id="customer-status-banner" role="status" tabindex="-1" hidden>
+      <div><strong id="customer-status-title"></strong><p id="customer-status-copy"></p></div>
+      <button type="button" aria-label="Dismiss status" data-dismiss-customer-status>&times;</button>
+    </section>
+
     <main id="main-content">
       <section id="world" aria-label="Snus Supply introduction">
         <div class="sw-static-fallback">
@@ -73,7 +78,10 @@
           <p class="kicker">Current availability</p>
           <h2 id="shop-title">Shop the verified drop.</h2>
         </div>
-        <p id="catalog-status" class="availability-pill" aria-live="polite">Checking the drop...</p>
+        <div class="shop-heading-actions">
+          <p id="catalog-status" class="availability-pill" aria-live="polite">Checking the drop...</p>
+          <button class="button button--ink shop-cart-trigger" type="button" data-open-route>View cart <b data-route-badge>0</b></button>
+        </div>
       </div>
 
       <div class="eligibility-card">
@@ -253,6 +261,7 @@
           <li>No purchase required; unsubscribe anytime</li>
         </ul>
         <button class="button button--ink" type="button" data-open-list>Request one of 100 places</button>
+        <p class="membership-availability" id="list-availability" role="status" aria-live="polite">Checking current list availability…</p>
       </div>
     </section>
 
@@ -306,7 +315,7 @@
         <p class="form-error" id="age-error" role="alert"></p>
         <div class="gate__actions">
           <button class="button button--cream" type="submit">Enter site</button>
-          <a class="text-button" id="leave-site" href="https://www.google.com/">I am under 21</a>
+          <a class="text-button" id="leave-site" href="./under-21.html" rel="noreferrer">I am under 21</a>
         </div>
         <p class="microcopy">This gate is not identity verification. Purchase requires a separate verified check.</p>
       </form>
@@ -441,6 +450,10 @@
         <p class="checkout-note" id="checkout-note" aria-live="polite">Checkout remains off until every launch control is active.</p>
       </aside>
     </dialog>
+
+    <button class="persistent-cart" id="persistent-cart" type="button" data-open-route hidden>
+      <span>Cart</span><b data-route-badge>0</b>
+    </button>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 

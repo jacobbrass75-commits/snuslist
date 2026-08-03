@@ -99,6 +99,12 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   const confirmation = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext(pendingTasks));
   assert.equal(confirmation.status, 303);
   assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
+  const activeProfileBeforeDuplicate = native.prepare(`
+    SELECT first_name_cipher, first_name_iv, postal_code, lanes_json, cadence,
+      age_attested_at, consent_version, consent_at, status, updated_at
+    FROM waitlist_members WHERE id = ?
+  `).get(member.id);
+  const waitlistEventsBeforeDuplicate = native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ?").get(member.id).count;
   native.prepare("UPDATE site_settings SET waitlist_capacity = 1 WHERE id = 1").run();
   const fullStatusResponse = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext(pendingTasks));
   assert.equal(fullStatusResponse.status, 200);
@@ -109,10 +115,21 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
     remaining: 0,
     consentVersion: "waitlist-2026-08-02"
   });
-  const reconsentAtCapacity = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  const reconsentAtCapacity = await worker.fetch(waitlistSignupRequest({
+    firstName: "Mallory",
+    postalCode: "80302",
+    lanes: ["citrus", "coffee"],
+    cadence: "monthly"
+  }), env, testContext(pendingTasks));
   assert.equal(reconsentAtCapacity.status, 202);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members").get().count, 1);
   assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(member.id).status, "active");
+  assert.deepEqual({ ...native.prepare(`
+    SELECT first_name_cipher, first_name_iv, postal_code, lanes_json, cadence,
+      age_attested_at, consent_version, consent_at, status, updated_at
+    FROM waitlist_members WHERE id = ?
+  `).get(member.id) }, { ...activeProfileBeforeDuplicate });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ?").get(member.id).count, waitlistEventsBeforeDuplicate);
   assert.equal(emails.length, 1);
   native.prepare("UPDATE site_settings SET waitlist_capacity = 100 WHERE id = 1").run();
 
@@ -423,7 +440,7 @@ function emailProvider(emails) {
   };
 }
 
-function waitlistSignupRequest() {
+function waitlistSignupRequest(overrides = {}) {
   return new Request(`${ORIGIN}/api/v1/waitlist`, {
     method: "POST",
     headers: {
@@ -441,7 +458,8 @@ function waitlistSignupRequest() {
       ageAttested: true,
       marketingConsent: true,
       consentVersion: "waitlist-2026-08-02",
-      website: ""
+      website: "",
+      ...overrides
     })
   });
 }

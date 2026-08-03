@@ -49,7 +49,7 @@ test("customer-facing identity, Boulder map, and 100-person cap are explicit", (
 });
 
 test("source HTML does not reference missing local assets", () => {
-  const pages = ["index.html", "legal.html", "privacy.html", "terms.html", "order-confirmation.html", "subscription.html", "ops.html"];
+  const pages = ["index.html", "legal.html", "privacy.html", "terms.html", "order-confirmation.html", "subscription.html", "ops.html", "under-21.html"];
   for (const page of pages) {
     const html = readFileSync(resolve(root, page), "utf8");
     for (const [, reference] of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
@@ -61,6 +61,17 @@ test("source HTML does not reference missing local assets", () => {
       assert.ok(existsSync(sourceTarget) || existsSync(publicTarget), `${page} references missing ${reference}`);
     }
   }
+});
+
+test("customer callbacks persist visibly and subscription credentials are fragment-only", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const subscription = readFileSync(resolve(root, "subscription.js"), "utf8");
+  assert.match(index, /id="customer-status-banner"[^>]*tabindex="-1"[^>]*hidden/);
+  assert.match(app, /showCustomerStatus/);
+  assert.match(app, /url\.searchParams\.delete\("waitlist"\)/);
+  assert.match(subscription, /fragment\.get\("token"\)/);
+  assert.doesNotMatch(subscription, /fragment\.get\("token"\) \|\| query\.get\("token"\)/);
+  assert.match(subscription, /if \(queryCredential\)[\s\S]*sessionStorage\.removeItem\(storageKey\)[\s\S]*return "";/);
 });
 
 test("third-party new-tab links isolate the opener and referrer", () => {

@@ -25,6 +25,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     SUBSCRIPTIONS_ENABLED: "true",
     PAYMENT_PROVIDER: "stripe",
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
+    PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
     PAYMENT_WEBHOOK_SECRET: "whsec_subscription_integration",
     PAYMENT_EXPECT_LIVEMODE: "false",
     ALLOW_TEST_CHECKOUT: "true",

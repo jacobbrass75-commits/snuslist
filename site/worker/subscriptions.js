@@ -493,11 +493,15 @@ async function markRenewalPaidException(subscription, invoice, eventId, value, e
 
 async function findSubscriptionByToken(token, env) {
   const hash = await sha256(token);
+  const now = Date.now();
   const subscription = await env.DB.prepare(`
     SELECT id, provider_customer_ref, status, cadence_days, next_charge_at, cancel_at
-    FROM subscriptions WHERE manage_token_hash = ?
-  `).bind(hash).first();
+    FROM subscriptions
+    WHERE manage_token_hash = ? AND manage_token_revoked_at IS NULL AND manage_token_expires_at > ?
+  `).bind(hash, now).first();
   if (!subscription) throw httpError(404, "subscription_not_found", "That subscription link is invalid or expired.");
+  await env.DB.prepare("UPDATE subscriptions SET manage_token_last_used_at = ?, updated_at = ? WHERE id = ?")
+    .bind(now, now, subscription.id).run();
   return subscription;
 }
 
