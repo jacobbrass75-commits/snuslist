@@ -58,7 +58,10 @@
           <p>A Colorado availability list</p>
           <h1>Rare finds. Boulder-delivered.</h1>
           <p>A founding, adults-only service built around verified products and scheduled, attended delivery to approved Boulder addresses.</p>
-          <a href="#shop">Check availability</a>
+          <div class="sw-static-fallback__actions">
+            <a href="#list" data-open-list>Join The Snus List</a>
+            <a href="#shop">Check availability</a>
+          </div>
         </div>
       </section>
 
@@ -93,14 +96,14 @@
         <form id="delivery-check-form" class="zip-form" novalidate>
           <label class="field field--compact">
             <span>Delivery ZIP</span>
-            <input name="postalCode" inputmode="numeric" autocomplete="postal-code" pattern="[0-9]{5}" maxlength="5" required />
+            <input name="postalCode" inputmode="numeric" autocomplete="postal-code" pattern="803[0-9]{2}" maxlength="5" required />
           </label>
           <button class="button button--cream" type="submit">Check my ZIP</button>
           <p class="form-status" id="delivery-result" role="status"></p>
         </form>
       </div>
 
-      <div class="catalog catalog--page" id="catalog" aria-live="polite" aria-label="Verified product catalog">
+      <div class="catalog catalog--page" id="catalog" aria-label="Verified product catalog">
         <div class="catalog-empty">
           <span class="catalog-empty__mark" aria-hidden="true">SS</span>
           <h3>Loading verified availability.</h3>
@@ -342,11 +345,11 @@
         <section class="modal__intro">
           <p class="kicker">100-member private club</p>
           <h2 id="list-title">Request a place on The Snus List.</h2>
-          <p>The list is capped at 100 total places. Confirm your email within 24 hours to keep yours. Membership does not reserve a product or guarantee Boulder delivery.</p>
+          <p>The list is capped at 100 total places. Confirm your email within 24 hours to keep yours. Confirmed members receive a private drop link when verified stock opens; a valid link opens member checkout subject to current stock and an approved Boulder route.</p>
           <ol class="route-steps">
             <li><span>01</span> Join</li>
             <li><span>02</span> Confirm</li>
-            <li><span>03</span> Hear about verified drops</li>
+            <li><span>03</span> Receive a private drop link</li>
           </ol>
         </section>
 
@@ -404,7 +407,8 @@
         <div><p class="kicker">Verified catalog only</p><h2 id="cart-title">Your cart</h2></div>
         <button class="modal__close modal__close--dark" type="button" data-close-dialog aria-label="Close">&times;</button>
       </div>
-      <div class="route-lines route-lines--drawer" id="route-lines" aria-live="polite"><p class="empty-state">Your cart is empty.</p></div>
+      <div class="route-lines route-lines--drawer" id="route-lines"><p class="empty-state">Your cart is empty.</p></div>
+      <p class="sr-only" id="cart-announcement" role="status" aria-live="polite" aria-atomic="true"></p>
       <aside class="route-summary route-summary--cart">
         <div class="route-summary__top">
           <div><p class="kicker">Cart</p><strong id="route-count">0 items</strong></div>
@@ -453,7 +457,7 @@
             <div class="form-grid checkout-city-grid">
               <label class="field"><span>City</span><input name="city" autocomplete="shipping address-level2" maxlength="80" required /></label>
               <label class="field"><span>State</span><input name="state" value="CO" autocomplete="shipping address-level1" readonly required /></label>
-              <label class="field"><span>ZIP</span><input name="postalCode" inputmode="numeric" autocomplete="shipping postal-code" pattern="8[0-9]{4}" maxlength="5" required /></label>
+              <label class="field"><span>ZIP</span><input name="postalCode" inputmode="numeric" autocomplete="shipping postal-code" pattern="803[0-9]{2}" maxlength="5" required /></label>
             </div>
             <label class="check-row check-row--light checkout-consent">
               <input name="acceptPolicies" type="checkbox" required />

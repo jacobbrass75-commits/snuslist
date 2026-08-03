@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../worker/index.js";
 import { hmac, hmacText } from "../worker/lib.js";
+import { processCommerceOutbox } from "../worker/notifications.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
 import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../worker/provider-readiness.js";
@@ -73,7 +74,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
       age_attested_at, consent_version, consent_at, unsubscribe_token_hash,
       confirmed_at, status, created_at, updated_at
     ) VALUES (
-      'member_subscription', ?, 1, 1, 1, 'cipher', 'iv', '80202', '["mint"]', 'monthly',
+      'member_subscription', ?, 1, 1, 1, 'cipher', 'iv', '80302', '["mint"]', 'monthly',
       ?, 'subscription-test-campaign', ?, ?, ?, ?, ?, 'unsubscribe-subscription-member',
       ?, 'active', ?, ?
     )
@@ -92,7 +93,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     periodDriftInvoiceStatus: "draft", periodDriftPayCalls: 0, periodDriftVoidCalls: 0,
     cancellationRaceInvoiceStatus: "draft", cancellationRacePayCalls: 0, cancellationRaceVoidCalls: 0,
     providerCancelAt: null, onCancellationRaceOpen: null,
-    expireRenewalRouteHold: null
+    expireRenewalRouteHold: null, emailIdempotencyKeys: [], loseSubscriptionManageResponseOnce: false
   };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = subscriptionProviderFetch(providerState, now);
@@ -147,9 +148,9 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
       phone: "303-555-0199",
       line1: "123 Main Street",
       line2: "4B",
-      city: "Denver",
+      city: "Boulder",
       state: "CO",
-      postalCode: "80202",
+      postalCode: "80302",
       country: "US",
       acceptPolicies: true,
       privacyPolicyVersion: "privacy-2026-08-02",
@@ -320,7 +321,209 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(providerState.portalForm.get("customer"), "cus_monthly123");
   assert.equal(providerState.portalForm.get("configuration"), "bpc_monthly123");
   const portalReturn = new URL(providerState.portalForm.get("return_url"));
-  assert.equal(new URLSearchParams(portalReturn.hash.slice(1)).get("token"), manageToken);
+  assert.equal(portalReturn.toString(), `${ORIGIN}/subscription.html`);
+  assert.equal(portalReturn.hash, "");
+  assert.equal(providerState.portalForm.toString().includes(manageToken), false);
+
+  const subscriptionRecord = native.prepare("SELECT id FROM subscriptions").get();
+  const initialOrderRecord = native.prepare("SELECT id FROM orders WHERE checkout_id IS NOT NULL").get();
+  const operatorHeaders = { Authorization: `Bearer ${env.OPS_API_TOKEN}` };
+  const operationsSubscription = await callApi(worker, env, `/api/v1/internal/orders/${initialOrderRecord.id}`, {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal(operationsSubscription.status, 200, await operationsSubscription.clone().text());
+  const operationsSubscriptionDetail = await operationsSubscription.json();
+  assert.equal(operationsSubscriptionDetail.subscription.id, subscriptionRecord.id);
+  assert.equal(operationsSubscriptionDetail.subscription.accessState, "active");
+  assert.equal(operationsSubscriptionDetail.subscription.reissueAllowed, true);
+  assert.doesNotMatch(JSON.stringify(operationsSubscriptionDetail), new RegExp(manageToken));
+
+  providerState.loseSubscriptionManageResponseOnce = true;
+  const managementReissueTasks = [];
+  const managementReissue = await callApi(worker, env, `/api/v1/internal/subscriptions/${subscriptionRecord.id}/manage-access`, {
+    method: "POST", headers: operatorHeaders, body: { action: "reissue" }, pendingTasks: managementReissueTasks
+  });
+  assert.equal(managementReissue.status, 200, await managementReissue.clone().text());
+  assert.equal((await managementReissue.json()).duplicate, false);
+  await Promise.all(managementReissueTasks);
+  const pendingManagementReissue = native.prepare(`
+    SELECT reissue.id, reissue.status, outbox.id AS outbox_id, outbox.status AS outbox_status,
+      outbox.last_error_code, outbox.capability_kind
+    FROM subscription_manage_token_reissues reissue
+    JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+    WHERE reissue.subscription_id = ? AND reissue.status = 'pending'
+  `).get(subscriptionRecord.id);
+  assert.deepEqual({
+    status: pendingManagementReissue.status,
+    outbox_status: pendingManagementReissue.outbox_status,
+    last_error_code: pendingManagementReissue.last_error_code,
+    capability_kind: pendingManagementReissue.capability_kind
+  }, {
+    status: "pending",
+    outbox_status: "pending",
+    last_error_code: "email_response_lost_after_acceptance",
+    capability_kind: "subscription_manage"
+  });
+  const managementMessage = providerState.emails.findLast((email) => email.template === "snus-subscription-management-link");
+  const replacementManageToken = new URLSearchParams(new URL(managementMessage.manageUrl).hash.slice(1)).get("token");
+  assert.match(replacementManageToken, /^smt_[A-Za-z0-9_-]{40,100}$/);
+  assert.doesNotMatch(JSON.stringify(native.prepare(`
+    SELECT metadata_json FROM audit_events WHERE object_ref = ? AND action LIKE 'subscription.manage_access_%'
+  `).all(subscriptionRecord.id)), new RegExp(replacementManageToken));
+  const oldManagementBeforeAcceptance = await callApi(worker, env, "/api/v1/subscriptions/status", {
+    method: "POST", body: { token: manageToken }
+  });
+  const candidateBeforeAcceptance = await callApi(worker, env, "/api/v1/subscriptions/status", {
+    method: "POST", body: { token: replacementManageToken }
+  });
+  assert.equal(oldManagementBeforeAcceptance.status, 200);
+  assert.equal(candidateBeforeAcceptance.status, 404);
+  assert.throws(
+    () => native.prepare(`
+      UPDATE subscriptions
+      SET manage_token_hash = (
+          SELECT candidate_token_hash FROM subscription_manage_token_reissues WHERE id = ?
+        ),
+        manage_token_issued_at = (
+          SELECT candidate_issued_at FROM subscription_manage_token_reissues WHERE id = ?
+        ),
+        manage_token_expires_at = (
+          SELECT candidate_expires_at FROM subscription_manage_token_reissues WHERE id = ?
+        ),
+        manage_token_revoked_at = NULL
+      WHERE id = ?
+    `).run(
+      pendingManagementReissue.id, pendingManagementReissue.id,
+      pendingManagementReissue.id, subscriptionRecord.id
+    ),
+    /subscription_manage_token_swap_unevidenced/
+  );
+  const emailCallsBeforeDuplicateManagement = providerState.emails.length;
+  const duplicateManagementReissue = await callApi(worker, env, `/api/v1/internal/subscriptions/${subscriptionRecord.id}/manage-access`, {
+    method: "POST", headers: operatorHeaders, body: { action: "reissue" }
+  });
+  assert.equal(duplicateManagementReissue.status, 200);
+  assert.equal((await duplicateManagementReissue.json()).duplicate, true);
+  assert.equal(providerState.emails.length, emailCallsBeforeDuplicateManagement);
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM subscription_manage_token_reissues
+    WHERE subscription_id = ? AND status = 'pending'
+  `).get(subscriptionRecord.id).count, 1);
+
+  providerState.loseSubscriptionManageResponseOnce = true;
+  native.prepare("UPDATE commerce_outbox SET attempts = 11, next_attempt_at = ? WHERE id = ?")
+    .run(Date.now(), pendingManagementReissue.outbox_id);
+  await processCommerceOutbox(env, pendingManagementReissue.outbox_id);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT reissue.status, outbox.status AS outbox_status, outbox.attempts, outbox.last_error_code
+    FROM subscription_manage_token_reissues reissue
+    JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+    WHERE reissue.id = ?
+  `).get(pendingManagementReissue.id) }, {
+    status: "pending",
+    outbox_status: "failed",
+    attempts: 12,
+    last_error_code: "email_response_lost_after_acceptance"
+  });
+  const managementIncident = native.prepare("SELECT metadata_json FROM audit_events WHERE id = ?")
+    .get(`notification:terminal:commerce:${pendingManagementReissue.outbox_id}`);
+  assert.deepEqual(JSON.parse(managementIncident.metadata_json), {
+    queue: "commerce",
+    kind: "subscription_manage_link",
+    outboxRef: pendingManagementReissue.outbox_id,
+    errorCode: "email_response_lost_after_acceptance",
+    attempts: 12,
+    queuedAt: JSON.parse(managementIncident.metadata_json).queuedAt,
+    terminalAt: JSON.parse(managementIncident.metadata_json).terminalAt
+  });
+  assert.doesNotMatch(managementIncident.metadata_json, new RegExp(`${replacementManageToken}|${pendingManagementReissue.id}`));
+  const managementRetry = await callApi(worker, env, `/api/v1/internal/notifications/commerce/${pendingManagementReissue.outbox_id}/retry`, {
+    method: "POST", headers: operatorHeaders
+  });
+  assert.equal(managementRetry.status, 200, await managementRetry.clone().text());
+  await processCommerceOutbox(env, pendingManagementReissue.outbox_id);
+  const managementProviderKeys = providerState.emailIdempotencyKeys.slice(-2);
+  assert.equal(managementProviderKeys[0], managementProviderKeys[1]);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT reissue.status, reissue.activated_at, outbox.status AS outbox_status,
+      outbox.last_error_code
+    FROM subscription_manage_token_reissues reissue
+    JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+    WHERE reissue.id = ?
+  `).get(pendingManagementReissue.id) }, {
+    status: "activated",
+    activated_at: native.prepare("SELECT activated_at FROM subscription_manage_token_reissues WHERE id = ?").get(pendingManagementReissue.id).activated_at,
+    outbox_status: "sent",
+    last_error_code: null
+  });
+  const managementResolution = native.prepare("SELECT metadata_json FROM audit_events WHERE id = ?")
+    .get(`notification:resolution:commerce:${pendingManagementReissue.outbox_id}`);
+  assert.equal(JSON.parse(managementResolution.metadata_json).resolution, "provider_accepted");
+  assert.doesNotMatch(managementResolution.metadata_json, new RegExp(`${replacementManageToken}|${pendingManagementReissue.id}`));
+  const oldManagementAfterAcceptance = await callApi(worker, env, "/api/v1/subscriptions/status", {
+    method: "POST", body: { token: manageToken }
+  });
+  const replacementAfterAcceptance = await callApi(worker, env, "/api/v1/subscriptions/status", {
+    method: "POST", body: { token: replacementManageToken }
+  });
+  assert.equal(oldManagementAfterAcceptance.status, 404);
+  assert.equal(replacementAfterAcceptance.status, 200);
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM audit_events
+    WHERE object_ref = ? AND action = 'subscription.manage_access_reissued'
+  `).get(subscriptionRecord.id).count, 1);
+
+  providerState.loseSubscriptionManageResponseOnce = true;
+  const secondManagementTasks = [];
+  const secondManagementReissue = await callApi(worker, env, `/api/v1/internal/subscriptions/${subscriptionRecord.id}/manage-access`, {
+    method: "POST", headers: operatorHeaders, body: { action: "reissue" }, pendingTasks: secondManagementTasks
+  });
+  assert.equal(secondManagementReissue.status, 200, await secondManagementReissue.clone().text());
+  await Promise.all(secondManagementTasks);
+  const secondCandidate = providerState.emails.findLast((email) => email.template === "snus-subscription-management-link");
+  const secondCandidateToken = new URLSearchParams(new URL(secondCandidate.manageUrl).hash.slice(1)).get("token");
+  const revokedManagement = await callApi(worker, env, `/api/v1/internal/subscriptions/${subscriptionRecord.id}/manage-access`, {
+    method: "POST", headers: operatorHeaders, body: { action: "revoke" }
+  });
+  assert.equal(revokedManagement.status, 200, await revokedManagement.clone().text());
+  assert.equal((await revokedManagement.json()).cancelledPending, 1);
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM subscription_manage_token_reissues
+    WHERE subscription_id = ? AND status = 'pending'
+  `).get(subscriptionRecord.id).count, 0);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT reissue.status AS reissue_status, outbox.status AS outbox_status,
+      outbox.last_error_code
+    FROM subscription_manage_token_reissues reissue
+    JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+    WHERE reissue.subscription_id = ?
+    ORDER BY reissue.created_at DESC LIMIT 1
+  `).get(subscriptionRecord.id) }, {
+    reissue_status: "revoked",
+    outbox_status: "cancelled",
+    last_error_code: "subscription_manage_reissue_revoked"
+  });
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM commerce_outbox
+    WHERE kind = 'subscription_manage_link' AND status = 'failed'
+  `).get().count, 0);
+  const replacementAfterRevocation = await callApi(worker, env, "/api/v1/subscriptions/status", {
+    method: "POST", body: { token: replacementManageToken }
+  });
+  const candidateAfterRevocation = await callApi(worker, env, "/api/v1/subscriptions/status", {
+    method: "POST", body: { token: secondCandidateToken }
+  });
+  assert.equal(replacementAfterRevocation.status, 404);
+  assert.equal(candidateAfterRevocation.status, 404);
+  native.prepare("UPDATE subscriptions SET status = 'cancelled', updated_at = ? WHERE id = ?")
+    .run(Date.now(), subscriptionRecord.id);
+  const cancelledManagementReissue = await callApi(worker, env, `/api/v1/internal/subscriptions/${subscriptionRecord.id}/manage-access`, {
+    method: "POST", headers: operatorHeaders, body: { action: "reissue" }
+  });
+  assert.equal(cancelledManagementReissue.status, 409);
+  assert.equal((await cancelledManagementReissue.json()).error, "subscription_manage_reissue_forbidden");
+  native.prepare("UPDATE subscriptions SET status = 'active', updated_at = ? WHERE id = ?")
+    .run(Date.now(), subscriptionRecord.id);
 
   assert.throws(
     () => native.prepare("UPDATE subscription_items SET quantity = 3 WHERE sku = 'SKU-1'").run(),
@@ -958,7 +1161,7 @@ function seedSubscriptionCommerce(database, now) {
       id, retail_location_id, postal_code, locality, zone_version, status,
       delivery_day, order_cutoff, delivery_fee_amount, effective_at, expires_at,
       created_at, updated_at, subscription_delivery_price_ref
-    ) VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active',
+    ) VALUES ('zone_1', 'location_1', '80302', 'Boulder', 'zone-v1', 'active',
       'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
   `).run(now - 1000, through, now, now);
   database.prepare(`
@@ -1052,9 +1255,9 @@ function subscriptionProviderFetch(state, now) {
         normalizedAddress: {
           line1: "123 Main Street",
           line2: "4B",
-          city: "Denver",
+          city: "Boulder",
           state: "CO",
-          postalCode: "80202",
+          postalCode: "80302",
           country: "US"
         }
       });
@@ -1071,7 +1274,15 @@ function subscriptionProviderFetch(state, now) {
       });
     }
     if (target === "https://email.example.test/send") {
-      state.emails.push(JSON.parse(options.body));
+      const email = JSON.parse(options.body);
+      state.emails.push(email);
+      state.emailIdempotencyKeys.push(options.headers["Idempotency-Key"]);
+      if (email.template === "snus-subscription-management-link" && state.loseSubscriptionManageResponseOnce) {
+        state.loseSubscriptionManageResponseOnce = false;
+        const error = new Error("email_response_lost_after_acceptance");
+        error.code = "email_response_lost_after_acceptance";
+        throw error;
+      }
       return Response.json({ queued: true });
     }
     if (target.endsWith("/v1/prices/price_recurringABC")) {

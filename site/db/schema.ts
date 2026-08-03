@@ -66,7 +66,7 @@ export const waitlistMembers = sqliteTable(
     uniqueIndex("uq_waitlist_invite_code_hmac").on(table.inviteCodeHmac),
     index("idx_waitlist_status_created").on(table.status, table.createdAt),
     index("idx_waitlist_postal_code").on(table.postalCode),
-    check("ck_waitlist_postal_code", sql`length(${table.postalCode}) = 5`),
+    check("ck_waitlist_postal_code", sql`${table.postalCode} GLOB '803[0-9][0-9]'`),
     check("ck_waitlist_cadence", sql`${table.cadence} IN ('drops', 'monthly')`),
     check("ck_waitlist_status", sql`${table.status} IN ('pending', 'active', 'unsubscribed', 'deleted')`),
     check("ck_waitlist_lanes_json", sql`json_valid(${table.lanesJson})`)
@@ -152,7 +152,7 @@ export const deliveryZones = sqliteTable(
   (table) => [
     uniqueIndex("uq_delivery_zone_postal_version").on(table.postalCode, table.zoneVersion),
     index("idx_delivery_zones_status").on(table.status, table.postalCode),
-    check("ck_delivery_zone_postal", sql`length(${table.postalCode}) = 5`),
+    check("ck_delivery_zone_postal", sql`${table.postalCode} GLOB '803[0-9][0-9]'`),
     check("ck_delivery_zone_status", sql`${table.status} IN ('active', 'disabled')`),
     check("ck_delivery_zone_fee", sql`${table.deliveryFeeAmount} >= 0`)
   ]
@@ -557,6 +557,97 @@ export const paymentEvents = sqliteTable(
   ]
 );
 
+export const checkoutExceptionFinancials = sqliteTable(
+  "checkout_exception_financials",
+  {
+    checkoutId: text("checkout_id").primaryKey().references(() => checkoutAttempts.id),
+    paymentProvider: text("payment_provider").notNull().default("stripe"),
+    providerSessionRef: text("provider_session_ref"),
+    providerPaymentRef: text("provider_payment_ref").notNull(),
+    providerChargeRef: text("provider_charge_ref"),
+    providerCurrency: text("provider_currency").notNull(),
+    amountTotal: integer("amount_total"),
+    amountAuthority: text("amount_authority").notNull(),
+    refundedAmount: integer("refunded_amount").notNull().default(0),
+    refundStatus: text("refund_status").notNull().default("none"),
+    providerDisputeRef: text("provider_dispute_ref"),
+    disputeStatus: text("dispute_status").notNull().default("none"),
+    financialStatus: text("financial_status").notNull().default("paid"),
+    resolutionState: text("resolution_state").notNull().default("manual_review"),
+    claimsReleasedAt: integer("claims_released_at", { mode: "timestamp_ms" }),
+    lastEventId: text("last_event_id"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_checkout_exception_payment_ref").on(table.paymentProvider, table.providerPaymentRef),
+    uniqueIndex("uq_checkout_exception_charge_ref").on(table.paymentProvider, table.providerChargeRef).where(sql`${table.providerChargeRef} IS NOT NULL`),
+    uniqueIndex("uq_checkout_exception_dispute_ref").on(table.paymentProvider, table.providerDisputeRef).where(sql`${table.providerDisputeRef} IS NOT NULL`),
+    index("idx_checkout_exception_resolution").on(table.resolutionState, table.updatedAt),
+    check("ck_checkout_exception_provider", sql`${table.paymentProvider} = 'stripe'`),
+    check("ck_checkout_exception_currency", sql`length(${table.providerCurrency}) = 3 AND ${table.providerCurrency} = lower(${table.providerCurrency})`),
+    check("ck_checkout_exception_authority", sql`${table.amountAuthority} IN ('unavailable', 'provider_session', 'provider_charge')`),
+    check("ck_checkout_exception_amounts", sql`
+      ((${table.amountAuthority} = 'unavailable' AND ${table.amountTotal} IS NULL AND ${table.refundedAmount} = 0)
+        OR (${table.amountAuthority} IN ('provider_session', 'provider_charge') AND ${table.amountTotal} > 0
+          AND ${table.refundedAmount} BETWEEN 0 AND ${table.amountTotal}))
+    `),
+    check("ck_checkout_exception_refund", sql`
+      (${table.refundStatus} = 'none' AND ${table.refundedAmount} = 0)
+      OR (${table.refundStatus} = 'partial' AND ${table.refundedAmount} > 0 AND ${table.refundedAmount} < ${table.amountTotal})
+      OR (${table.refundStatus} = 'full' AND ${table.amountTotal} IS NOT NULL AND ${table.refundedAmount} = ${table.amountTotal})
+    `),
+    check("ck_checkout_exception_dispute", sql`${table.disputeStatus} IN ('none', 'open', 'won', 'lost', 'warning_closed')`),
+    check("ck_checkout_exception_financial", sql`${table.financialStatus} IN ('paid', 'partially_refunded', 'refunded', 'disputed')`),
+    check("ck_checkout_exception_resolution_state", sql`${table.resolutionState} IN ('manual_review', 'partial_refund_review', 'fully_refunded', 'dispute_open', 'dispute_lost', 'dispute_won_review', 'warning_closed_review')`),
+    check("ck_checkout_exception_claim_release", sql`
+      (${table.claimsReleasedAt} IS NULL AND ${table.disputeStatus} = 'none' AND ${table.refundStatus} != 'full')
+      OR (${table.claimsReleasedAt} IS NOT NULL AND (${table.disputeStatus} != 'none' OR ${table.refundStatus} = 'full'))
+    `)
+  ]
+);
+
+export const checkoutExceptionFinancialEvents = sqliteTable(
+  "checkout_exception_financial_events",
+  {
+    id: text("id").primaryKey(),
+    checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id),
+    paymentEventId: text("payment_event_id").notNull(),
+    payloadHash: text("payload_hash").notNull(),
+    eventType: text("event_type").notNull(),
+    providerPaymentRef: text("provider_payment_ref").notNull(),
+    providerChargeRef: text("provider_charge_ref").notNull(),
+    providerDisputeRef: text("provider_dispute_ref"),
+    providerCurrency: text("provider_currency").notNull(),
+    chargeAmount: integer("charge_amount").notNull(),
+    snapshotRefundedAmount: integer("snapshot_refunded_amount").notNull(),
+    snapshotDisputeStatus: text("snapshot_dispute_status").notNull(),
+    priorRefundedAmount: integer("prior_refunded_amount").notNull(),
+    priorDisputeStatus: text("prior_dispute_status").notNull(),
+    priorLastEventId: text("prior_last_event_id"),
+    resultRefundedAmount: integer("result_refunded_amount").notNull(),
+    resultRefundStatus: text("result_refund_status").notNull(),
+    resultDisputeStatus: text("result_dispute_status").notNull(),
+    resultFinancialStatus: text("result_financial_status").notNull(),
+    resultResolutionState: text("result_resolution_state").notNull(),
+    staleSnapshot: integer("stale_snapshot", { mode: "boolean" }).notNull().default(false),
+    claimsReleaseRequired: integer("claims_release_required", { mode: "boolean" }).notNull().default(false),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_checkout_exception_financial_event").on(table.paymentEventId),
+    index("idx_checkout_exception_events_checkout").on(table.checkoutId, table.recordedAt),
+    check("ck_checkout_exception_event_hash", sql`length(${table.payloadHash}) = 64`),
+    check("ck_checkout_exception_event_type", sql`${table.eventType} IN ('charge.refunded', 'charge.dispute.created', 'charge.dispute.closed')`),
+    check("ck_checkout_exception_event_amounts", sql`${table.chargeAmount} > 0 AND ${table.snapshotRefundedAmount} BETWEEN 0 AND ${table.chargeAmount} AND ${table.priorRefundedAmount} BETWEEN 0 AND ${table.chargeAmount} AND ${table.resultRefundedAmount} BETWEEN 0 AND ${table.chargeAmount}`),
+    check("ck_checkout_exception_event_refund", sql`${table.resultRefundStatus} IN ('none', 'partial', 'full')`),
+    check("ck_checkout_exception_event_dispute", sql`${table.snapshotDisputeStatus} IN ('none', 'open', 'won', 'lost', 'warning_closed') AND ${table.priorDisputeStatus} IN ('none', 'open', 'won', 'lost', 'warning_closed') AND ${table.resultDisputeStatus} IN ('none', 'open', 'won', 'lost', 'warning_closed')`),
+    check("ck_checkout_exception_event_financial", sql`${table.resultFinancialStatus} IN ('paid', 'partially_refunded', 'refunded', 'disputed')`),
+    check("ck_checkout_exception_event_resolution", sql`${table.resultResolutionState} IN ('manual_review', 'partial_refund_review', 'fully_refunded', 'dispute_open', 'dispute_lost', 'dispute_won_review', 'warning_closed_review')`)
+  ]
+);
+
 export const commerceOutbox = sqliteTable(
   "commerce_outbox",
   {
@@ -571,14 +662,45 @@ export const commerceOutbox = sqliteTable(
     nextAttemptAt: integer("next_attempt_at", { mode: "timestamp_ms" }).notNull(),
     lastErrorCode: text("last_error_code"),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-    sentAt: integer("sent_at", { mode: "timestamp_ms" })
+    sentAt: integer("sent_at", { mode: "timestamp_ms" }),
+    capabilityTokenId: text("capability_token_id"),
+    capabilityKind: text("capability_kind")
   },
   (table) => [
     uniqueIndex("uq_commerce_outbox_subject_kind").on(table.subjectRef, table.kind),
+    uniqueIndex("uq_commerce_outbox_capability_token").on(table.capabilityTokenId).where(sql`${table.capabilityTokenId} IS NOT NULL`),
     index("idx_commerce_outbox_status_attempt").on(table.status, table.nextAttemptAt),
-    check("ck_commerce_outbox_kind", sql`${table.kind} IN ('order_confirmation', 'operator_new_order', 'operator_paid_exception', 'delivery_update', 'subscription_payment_failure', 'operator_subscription_payment_failure')`),
-    check("ck_commerce_outbox_status", sql`${table.status} IN ('pending', 'sending', 'sent', 'failed')`),
+    check("ck_commerce_outbox_kind", sql`${table.kind} IN ('order_confirmation', 'operator_new_order', 'operator_paid_exception', 'delivery_update', 'subscription_payment_failure', 'operator_subscription_payment_failure', 'subscription_manage_link')`),
+    check("ck_commerce_outbox_status", sql`${table.status} IN ('pending', 'sending', 'sent', 'failed', 'cancelled')`),
     check("ck_commerce_outbox_attempts", sql`${table.attempts} BETWEEN 0 AND 12`)
+  ]
+);
+
+export const subscriptionManageTokenReissues = sqliteTable(
+  "subscription_manage_token_reissues",
+  {
+    id: text("id").primaryKey(),
+    subscriptionId: text("subscription_id").notNull().references(() => subscriptions.id),
+    priorTokenHash: text("prior_token_hash").notNull(),
+    priorIssuedAt: integer("prior_issued_at", { mode: "timestamp_ms" }).notNull(),
+    priorExpiresAt: integer("prior_expires_at", { mode: "timestamp_ms" }).notNull(),
+    priorRevokedAt: integer("prior_revoked_at", { mode: "timestamp_ms" }),
+    candidateTokenHash: text("candidate_token_hash").notNull(),
+    candidateIssuedAt: integer("candidate_issued_at", { mode: "timestamp_ms" }).notNull(),
+    candidateExpiresAt: integer("candidate_expires_at", { mode: "timestamp_ms" }).notNull(),
+    status: text("status").notNull().default("pending"),
+    activatedAt: integer("activated_at", { mode: "timestamp_ms" }),
+    revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_subscription_manage_reissue_candidate_hash").on(table.candidateTokenHash),
+    uniqueIndex("uq_subscription_manage_reissue_pending").on(table.subscriptionId).where(sql`${table.status} = 'pending'`),
+    index("idx_subscription_manage_reissue_retention").on(table.status, table.updatedAt),
+    check("ck_subscription_manage_reissue_hashes", sql`length(${table.priorTokenHash}) = 64 AND length(${table.candidateTokenHash}) = 64 AND ${table.priorTokenHash} != ${table.candidateTokenHash}`),
+    check("ck_subscription_manage_reissue_windows", sql`${table.priorIssuedAt} > 0 AND ${table.priorExpiresAt} > ${table.priorIssuedAt} AND (${table.priorRevokedAt} IS NULL OR ${table.priorRevokedAt} >= ${table.priorIssuedAt}) AND ${table.candidateIssuedAt} > 0 AND ${table.candidateExpiresAt} > ${table.candidateIssuedAt}`),
+    check("ck_subscription_manage_reissue_status", sql`(${table.status} = 'pending' AND ${table.activatedAt} IS NULL AND ${table.revokedAt} IS NULL) OR (${table.status} = 'activated' AND ${table.activatedAt} IS NOT NULL AND ${table.revokedAt} IS NULL) OR (${table.status} IN ('revoked', 'expired') AND ${table.activatedAt} IS NULL AND ${table.revokedAt} IS NOT NULL)`)
   ]
 );
 
@@ -656,16 +778,19 @@ export const orderStatusTokens = sqliteTable(
     issuedAt: integer("issued_at", { mode: "timestamp_ms" }).notNull(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
     revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
-    lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" })
+    lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+    deliveryPending: integer("delivery_pending", { mode: "boolean" }).notNull().default(false)
   },
   (table) => [
     uniqueIndex("uq_order_status_token_hash").on(table.tokenHash),
     uniqueIndex("uq_order_status_token_active_browser").on(table.orderId).where(sql`${table.purpose} = 'browser' AND ${table.revokedAt} IS NULL`),
+    uniqueIndex("uq_order_status_token_pending_email").on(table.orderId).where(sql`${table.purpose} = 'email' AND ${table.deliveryPending} = 1 AND ${table.revokedAt} IS NULL`),
     index("idx_order_status_tokens_order_expiry").on(table.orderId, table.expiresAt),
     check("ck_order_status_token_purpose", sql`${table.purpose} IN ('email', 'browser')`),
     check("ck_order_status_token_window", sql`${table.expiresAt} > ${table.issuedAt}`),
     check("ck_order_status_token_revoked", sql`${table.revokedAt} IS NULL OR ${table.revokedAt} >= ${table.issuedAt}`),
-    check("ck_order_status_token_last_used", sql`${table.lastUsedAt} IS NULL OR ${table.lastUsedAt} >= ${table.issuedAt}`)
+    check("ck_order_status_token_last_used", sql`${table.lastUsedAt} IS NULL OR ${table.lastUsedAt} >= ${table.issuedAt}`),
+    check("ck_order_status_token_delivery_pending", sql`${table.deliveryPending} IN (0, 1)`)
   ]
 );
 
@@ -736,6 +861,36 @@ export const deliveryRouteReservations = sqliteTable(
     check("ck_route_reservation_owner", sql`(${table.checkoutId} IS NOT NULL) <> (${table.renewalAttemptId} IS NOT NULL)`),
     check("ck_route_reservation_status", sql`${table.status} IN ('held', 'confirmed', 'released', 'expired', 'completed', 'failed', 'cancelled')`),
     check("ck_route_reservation_expiry", sql`${table.holdExpiresAt} > ${table.createdAt}`)
+  ]
+);
+
+export const deliveryRouteReassignments = sqliteTable(
+  "delivery_route_reassignments",
+  {
+    id: text("id").primaryKey(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    payloadDigest: text("payload_digest").notNull(),
+    orderId: text("order_id").notNull().references(() => orders.id),
+    deliveryId: text("delivery_id").notNull().references(() => deliveries.id),
+    fromReservationId: text("from_reservation_id").notNull().references(() => deliveryRouteReservations.id),
+    toReservationId: text("to_reservation_id").notNull().references(() => deliveryRouteReservations.id),
+    fromSlotId: text("from_slot_id").notNull().references(() => deliveryRouteSlots.id),
+    toSlotId: text("to_slot_id").notNull().references(() => deliveryRouteSlots.id),
+    reasonCode: text("reason_code").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    actorRef: text("actor_ref").notNull(),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull(),
+    recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_route_reassignment_idempotency").on(table.idempotencyKey),
+    uniqueIndex("uq_route_reassignment_from_reservation").on(table.fromReservationId),
+    uniqueIndex("uq_route_reassignment_to_reservation").on(table.toReservationId),
+    index("idx_route_reassignments_delivery_recorded").on(table.deliveryId, table.recordedAt),
+    check("ck_route_reassignment_digest", sql`length(${table.payloadDigest}) = 64`),
+    check("ck_route_reassignment_slots", sql`${table.fromSlotId} != ${table.toSlotId}`),
+    check("ck_route_reassignment_reason", sql`length(trim(${table.reasonCode})) BETWEEN 3 AND 80`),
+    check("ck_route_reassignment_evidence", sql`length(trim(${table.evidenceRef})) BETWEEN 8 AND 200`)
   ]
 );
 

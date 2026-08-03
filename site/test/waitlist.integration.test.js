@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../worker/index.js";
-import { decryptText, encryptText } from "../worker/lib.js";
+import { decryptText, encryptText, sha256 } from "../worker/lib.js";
 import { processWaitlistOutbox } from "../worker/notifications.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
@@ -26,7 +26,7 @@ test("closed preview returns a stable route result without a rate-limit secret",
       Origin: ORIGIN,
       "Sec-Fetch-Site": "same-origin"
     },
-    body: JSON.stringify({ postalCode: "80202" })
+    body: JSON.stringify({ postalCode: "80302" })
   }), {
     DB: db,
     WAITLIST_ENABLED: "false",
@@ -35,7 +35,7 @@ test("closed preview returns a stable route result without a rate-limit secret",
   assert.equal(response.status, 200, await response.clone().text());
   assert.deepEqual(await response.json(), {
     eligible: false,
-    postalCode: "80202",
+    postalCode: "80302",
     locality: null,
     deliveryDay: null,
     orderCutoff: null,
@@ -43,6 +43,143 @@ test("closed preview returns a stable route result without a rate-limit secret",
     currency: null,
     previewClosed: true
   });
+});
+
+test("pending duplicate joins preserve the live challenge across sequential and concurrent submissions", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const emails = [];
+  const pendingTasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = emailProvider(emails);
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const first = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  assert.equal(first.status, 202);
+  const genericResponse = await first.json();
+  await Promise.all(pendingTasks.splice(0));
+  assert.equal(emails.length, 1);
+  const member = native.prepare(`
+    SELECT id, confirmation_token_hash, confirmation_expires_at, updated_at
+    FROM waitlist_members WHERE status = 'pending'
+  `).get();
+  const outbox = native.prepare(`
+    SELECT id, payload_cipher, payload_iv, status, created_at, sent_at
+    FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'
+  `).get(member.id);
+  const eventCount = native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ?").get(member.id).count;
+
+  const sequential = await worker.fetch(waitlistSignupRequest({
+    firstName: "Changed",
+    lanes: ["citrus"],
+    cadence: "monthly"
+  }), env, testContext(pendingTasks));
+  assert.equal(sequential.status, 202);
+  assert.deepEqual(await sequential.json(), genericResponse);
+  await Promise.all(pendingTasks.splice(0));
+  assert.deepEqual({ ...native.prepare(`
+    SELECT id, confirmation_token_hash, confirmation_expires_at, updated_at
+    FROM waitlist_members WHERE id = ?
+  `).get(member.id) }, { ...member });
+  assert.deepEqual({ ...native.prepare(`
+    SELECT id, payload_cipher, payload_iv, status, created_at, sent_at
+    FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'
+  `).get(member.id) }, { ...outbox });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ?").get(member.id).count, eventCount);
+  assert.equal(emails.length, 1);
+
+  const concurrentPending = await Promise.all([
+    worker.fetch(waitlistSignupRequest({ firstName: "Concurrent A" }), env, testContext(pendingTasks)),
+    worker.fetch(waitlistSignupRequest({ firstName: "Concurrent B" }), env, testContext(pendingTasks))
+  ]);
+  for (const response of concurrentPending) {
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), genericResponse);
+  }
+  await Promise.all(pendingTasks.splice(0));
+  assert.equal(emails.length, 1);
+  assert.equal(native.prepare("SELECT confirmation_token_hash FROM waitlist_members WHERE id = ?").get(member.id).confirmation_token_hash, member.confirmation_token_hash);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE member_id = ?").get(member.id).count, 1);
+
+  const raceResponses = await Promise.all([
+    worker.fetch(waitlistSignupRequest({ email: "race@example.com", firstName: "Race A" }), env, testContext(pendingTasks)),
+    worker.fetch(waitlistSignupRequest({ email: "race@example.com", firstName: "Race B" }), env, testContext(pendingTasks))
+  ]);
+  for (const response of raceResponses) {
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), genericResponse);
+  }
+  await Promise.all(pendingTasks.splice(0));
+  const raceEmails = emails.filter((email) => email.email === "race@example.com");
+  assert.equal(raceEmails.length, 1);
+  const raceMember = native.prepare("SELECT id, confirmation_token_hash, confirmation_expires_at FROM waitlist_members WHERE id != ?").get(member.id);
+  const raceToken = new URL(raceEmails[0].confirmationUrl).searchParams.get("token");
+  assert.equal(raceMember.confirmation_token_hash, await sha256(raceToken));
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'").get(raceMember.id).count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ? AND kind = 'joined'").get(raceMember.id).count, 1);
+});
+
+test("unsubscribe cooldown suppresses rejoin email without revealing retained membership", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const emails = [];
+  const pendingTasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = emailProvider(emails);
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const joined = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  const genericResponse = await joined.json();
+  await Promise.all(pendingTasks.splice(0));
+  assert.equal(emails.length, 1);
+  const confirmed = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext(pendingTasks));
+  assert.equal(confirmed.status, 303);
+  const unsubscribed = await worker.fetch(waitlistActionRequest(emails[0].unsubscribeUrl), env, testContext(pendingTasks));
+  assert.equal(unsubscribed.status, 303);
+  const memberBeforeRejoin = native.prepare(`
+    SELECT id, status, unsubscribed_at, confirmation_token_hash, confirmation_expires_at
+    FROM waitlist_members
+  `).get();
+  assert.equal(memberBeforeRejoin.status, "unsubscribed");
+
+  const cooled = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  assert.equal(cooled.status, 202);
+  assert.deepEqual(await cooled.json(), genericResponse);
+  await Promise.all(pendingTasks.splice(0));
+  assert.deepEqual({ ...native.prepare(`
+    SELECT id, status, unsubscribed_at, confirmation_token_hash, confirmation_expires_at
+    FROM waitlist_members
+  `).get() }, { ...memberBeforeRejoin });
+  assert.equal(emails.length, 1);
+
+  native.prepare("UPDATE waitlist_members SET unsubscribed_at = ? WHERE id = ?")
+    .run(Date.now() - 24 * 60 * 60 * 1000 - 1, memberBeforeRejoin.id);
+  const eligibleAgain = await worker.fetch(waitlistSignupRequest(), env, testContext(pendingTasks));
+  assert.equal(eligibleAgain.status, 202);
+  assert.deepEqual(await eligibleAgain.json(), genericResponse);
+  await Promise.all(pendingTasks.splice(0));
+  assert.equal(emails.length, 2);
+  assert.equal(emails[1].email, "ada@example.com");
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(memberBeforeRejoin.id).status, "pending");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'").get(memberBeforeRejoin.id).count, 2);
 });
 
 test("waitlist signup encrypts and sends the confirmation with the current PII key", async (context) => {
@@ -145,7 +282,7 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
       postal_code, lanes_json, cadence, age_attested_at, consent_version, consent_at,
       unsubscribe_token_hash, unsubscribe_token_cipher, unsubscribe_token_iv,
       confirmed_at, status, created_at, updated_at
-    ) VALUES (?, 'monthly-email-lookup', 2, 1, 2, ?, ?, ?, ?, '80202', '["citrus"]', 'monthly', ?,
+    ) VALUES (?, 'monthly-email-lookup', 2, 1, 2, ?, ?, ?, ?, '80302', '["citrus"]', 'monthly', ?,
       'waitlist-2026-08-02', ?, 'monthly-unsubscribe-hash', ?, ?, ?, 'active', ?, ?)
   `).run(
     monthlyMemberId, monthlyEmail.cipher, monthlyEmail.iv, monthlyName.cipher, monthlyName.iv,
@@ -312,6 +449,44 @@ test("waitlist signup encrypts and sends the confirmation with the current PII k
   await processWaitlistOutbox(env, staleAfterUnsubscribe);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(staleAfterUnsubscribe).count, 0);
   assert.equal(emails.length, 2);
+
+  const retainedFlowId = crypto.randomUUID();
+  native.prepare(`
+    INSERT INTO checkout_flows (id, member_id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
+    VALUES (?, ?, ?, 'expired', ?, ?, ?)
+  `).run(retainedFlowId, memberId, `retained-flow-cookie-${retainedFlowId}`, Date.now() - 1000, Date.now() - 1000, Date.now() - 1);
+  native.prepare("UPDATE waitlist_members SET retention_delete_at = ? WHERE id = ?")
+    .run(Date.now() - 1, memberId);
+  const retentionMaintenance = await worker.fetch(new Request(`${ORIGIN}/api/v1/internal/maintenance`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }
+  }), env, testContext(pendingTasks));
+  assert.equal(retentionMaintenance.status, 200, await retentionMaintenance.clone().text());
+  assert.equal(native.prepare("SELECT status FROM maintenance_state WHERE id = 1").get().status, "succeeded");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_flows WHERE id = ?").get(retainedFlowId).count, 1);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, email_lookup_hmac, email_cipher, email_iv, first_name_cipher, first_name_iv,
+      postal_code, lanes_json, invite_code_hmac, pending_consent_version,
+      confirmation_token_hash, unsubscribe_token_hash, unsubscribe_token_cipher,
+      unsubscribe_token_iv, retention_delete_at
+    FROM waitlist_members WHERE id = ?
+  `).get(memberId) }, {
+    status: "deleted",
+    email_lookup_hmac: `deleted:${memberId}:email`,
+    email_cipher: "deleted",
+    email_iv: "deleted",
+    first_name_cipher: null,
+    first_name_iv: null,
+    postal_code: "80300",
+    lanes_json: "[]",
+    invite_code_hmac: null,
+    pending_consent_version: null,
+    confirmation_token_hash: null,
+    unsubscribe_token_hash: `deleted:${memberId}:unsubscribe`,
+    unsubscribe_token_cipher: null,
+    unsubscribe_token_iv: null,
+    retention_delete_at: null
+  });
 });
 
 test("an active member can authenticate a consent refresh without losing the capped place", async (context) => {
@@ -342,6 +517,7 @@ test("an active member can authenticate a consent refresh without losing the cap
 
   const requested = await worker.fetch(waitlistSignupRequest({ consentVersion: "waitlist-2026-08-03" }), env, testContext(pendingTasks));
   assert.equal(requested.status, 202);
+  const reconsentGenericResponse = await requested.json();
   await Promise.all(pendingTasks.splice(0));
   assert.equal(emails.length, 2);
   assert.equal(emails[1].reconsent, true);
@@ -353,6 +529,42 @@ test("an active member can authenticate a consent refresh without losing the cap
     pending_consent_version: "waitlist-2026-08-03"
   });
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members WHERE status = 'active'").get().count, 1);
+  const reconsentChallenge = native.prepare(`
+    SELECT confirmation_token_hash, confirmation_expires_at, pending_consent_version, pending_consent_at, updated_at
+    FROM waitlist_members WHERE id = ?
+  `).get(memberId);
+  const reconsentOutbox = native.prepare(`
+    SELECT id, payload_cipher, payload_iv, status, created_at, sent_at
+    FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'
+    ORDER BY rowid DESC LIMIT 1
+  `).get(memberId);
+  const reconsentOutboxCount = native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'").get(memberId).count;
+
+  const duplicateReconsent = await worker.fetch(waitlistSignupRequest({
+    consentVersion: "waitlist-2026-08-03",
+    firstName: "Changed"
+  }), env, testContext(pendingTasks));
+  assert.equal(duplicateReconsent.status, 202);
+  assert.deepEqual(await duplicateReconsent.json(), reconsentGenericResponse);
+  const concurrentReconsent = await Promise.all([
+    worker.fetch(waitlistSignupRequest({ consentVersion: "waitlist-2026-08-03", lanes: ["citrus"] }), env, testContext(pendingTasks)),
+    worker.fetch(waitlistSignupRequest({ consentVersion: "waitlist-2026-08-03", cadence: "monthly" }), env, testContext(pendingTasks))
+  ]);
+  for (const response of concurrentReconsent) {
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), reconsentGenericResponse);
+  }
+  await Promise.all(pendingTasks.splice(0));
+  assert.deepEqual({ ...native.prepare(`
+    SELECT confirmation_token_hash, confirmation_expires_at, pending_consent_version, pending_consent_at, updated_at
+    FROM waitlist_members WHERE id = ?
+  `).get(memberId) }, { ...reconsentChallenge });
+  assert.deepEqual({ ...native.prepare(`
+    SELECT id, payload_cipher, payload_iv, status, created_at, sent_at
+    FROM waitlist_outbox WHERE id = ?
+  `).get(reconsentOutbox.id) }, { ...reconsentOutbox });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE member_id = ? AND kind = 'confirmation'").get(memberId).count, reconsentOutboxCount);
+  assert.equal(emails.length, 2);
 
   const confirmed = await worker.fetch(waitlistActionRequest(emails[1].confirmationUrl), env, testContext(pendingTasks));
   assert.equal(confirmed.status, 303);
@@ -386,7 +598,7 @@ test("maintenance decrypts a pending waitlist outbox item with its previous PII 
       id, email_lookup_hmac, pii_key_version, email_cipher, email_iv, postal_code, lanes_json,
       cadence, age_attested_at, consent_version, consent_at, confirmation_token_hash,
       confirmation_expires_at, unsubscribe_token_hash, status, created_at, updated_at
-    ) VALUES (?, ?, 1, ?, ?, '80202', '[]', 'drops', ?, 'waitlist-2026-08-02', ?, ?, ?, ?, 'pending', ?, ?)
+    ) VALUES (?, ?, 1, ?, ?, '80302', '[]', 'drops', ?, 'waitlist-2026-08-02', ?, ?, ?, ?, 'pending', ?, ?)
   `).run(
     memberId, "previous-key-email-lookup", encryptedEmail.cipher, encryptedEmail.iv, now, now,
     "previous-key-confirmation-hash", now + 24 * 60 * 60 * 1000, "previous-key-unsubscribe-hash", now, now
@@ -419,7 +631,7 @@ test("maintenance decrypts a pending waitlist outbox item with its previous PII 
   assert.equal(emails[0].email, "grace@example.com");
 });
 
-test("waitlist lookup-key rotation rejoins and migrates the same member", async (context) => {
+test("waitlist lookup-key rotation recognizes the pending member without rotating its challenge", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
   enableWaitlist(native, now);
@@ -447,6 +659,12 @@ test("waitlist lookup-key rotation rejoins and migrates the same member", async 
   const first = await worker.fetch(waitlistSignupRequest(), versionOne, testContext(firstTasks));
   assert.equal(first.status, 202, await first.clone().text());
   await Promise.all(firstTasks);
+  const challengeBeforeRotation = native.prepare(`
+    SELECT id, confirmation_token_hash, confirmation_expires_at FROM waitlist_members
+  `).get();
+  const outboxBeforeRotation = native.prepare(`
+    SELECT id, payload_cipher, payload_iv, status, created_at, sent_at FROM waitlist_outbox
+  `).get();
 
   const secondTasks = [];
   const second = await worker.fetch(waitlistSignupRequest(), waitlistEnv(db), testContext(secondTasks));
@@ -454,14 +672,217 @@ test("waitlist lookup-key rotation rejoins and migrates the same member", async 
   await Promise.all(secondTasks);
 
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members").get().count, 1);
-  const member = native.prepare("SELECT id, lookup_key_version, pii_key_version, pii_aad_version, email_cipher, email_iv FROM waitlist_members").get();
+  const member = native.prepare("SELECT id, lookup_key_version, pii_key_version, pii_aad_version, email_cipher, email_iv, confirmation_token_hash FROM waitlist_members").get();
   assert.deepEqual({ lookupKeyVersion: member.lookup_key_version, piiKeyVersion: member.pii_key_version, piiAadVersion: member.pii_aad_version }, {
     lookupKeyVersion: 2,
     piiKeyVersion: 2,
     piiAadVersion: 1
   });
+  assert.equal(member.confirmation_token_hash, challengeBeforeRotation.confirmation_token_hash);
+  assert.equal(native.prepare("SELECT confirmation_expires_at FROM waitlist_members WHERE id = ?").get(member.id).confirmation_expires_at, challengeBeforeRotation.confirmation_expires_at);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT id, payload_cipher, payload_iv, status, created_at, sent_at FROM waitlist_outbox
+  `).get() }, { ...outboxBeforeRotation });
+  assert.equal(emails.length, 1);
   assert.equal(await decryptText(member.email_cipher, member.email_iv, CURRENT_KEY, `waitlist-member:${member.id}:email`), "ada@example.com");
 });
+
+test("a provider-accepted notification retry durably resolves one terminal incident", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const pendingTasks = [];
+  let providerStatus = 503;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, { status: providerStatus });
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const joined = await worker.fetch(waitlistSignupRequest({ email: "provider-retry@example.com" }), env, testContext(pendingTasks));
+  assert.equal(joined.status, 202, await joined.clone().text());
+  await Promise.all(pendingTasks.splice(0));
+  const outbox = native.prepare("SELECT id FROM waitlist_outbox").get();
+  native.prepare("UPDATE waitlist_outbox SET attempts = 11, next_attempt_at = ? WHERE id = ?").run(Date.now() - 1, outbox.id);
+  await processWaitlistOutbox(env, outbox.id);
+  assert.equal(native.prepare("SELECT status FROM waitlist_outbox WHERE id = ?").get(outbox.id).status, "failed");
+
+  const retryResponses = await Promise.all([
+    opsRequest(worker, env, `/api/v1/internal/notifications/waitlist/${outbox.id}/retry`, { method: "POST" }),
+    opsRequest(worker, env, `/api/v1/internal/notifications/waitlist/${outbox.id}/retry`, { method: "POST" })
+  ]);
+  const retryStatuses = retryResponses.map((response) => response.status);
+  assert.equal(retryStatuses.filter((status) => status === 200).length, 1);
+  assert.equal(retryStatuses.filter((status) => status === 404 || status === 409).length, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE id = ?").get(`notification:retry:waitlist:${outbox.id}`).count, 1);
+  assert.deepEqual({ ...native.prepare("SELECT status, attempts, last_error_code FROM waitlist_outbox WHERE id = ?").get(outbox.id) }, {
+    status: "pending",
+    attempts: 0,
+    last_error_code: null
+  });
+
+  providerStatus = 202;
+  await processWaitlistOutbox(env, outbox.id);
+  assert.equal(native.prepare("SELECT status FROM waitlist_outbox WHERE id = ?").get(outbox.id).status, "sent");
+  const resolution = native.prepare("SELECT actor_ref, action, metadata_json FROM audit_events WHERE id = ?")
+    .get(`notification:resolution:waitlist:${outbox.id}`);
+  assert.equal(resolution.actor_ref, "system:notification-delivery");
+  assert.equal(resolution.action, "notification.delivery_resolved");
+  assert.deepEqual(JSON.parse(resolution.metadata_json), {
+    incidentId: `notification:terminal:waitlist:${outbox.id}`,
+    queue: "waitlist",
+    kind: "confirmation",
+    outboxRef: outbox.id,
+    resolution: "provider_accepted",
+    resolvedAt: JSON.parse(resolution.metadata_json).resolvedAt
+  });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE id = ?").get(`notification:resolution:waitlist:${outbox.id}`).count, 1);
+
+  const readinessResponse = await opsRequest(worker, env, "/api/v1/internal/readiness");
+  assert.equal(readinessResponse.status, 200, await readinessResponse.clone().text());
+  const readiness = await readinessResponse.json();
+  assert.equal(readiness.checks.find((check) => check.id === "notifications").status, "ready");
+  assert.deepEqual(readiness.notificationFailures, []);
+});
+
+test("terminal notification incidents survive outbox pruning until evidenced resolution", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const pendingTasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, { status: 503 });
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const joined = await worker.fetch(waitlistSignupRequest({ email: "incident-test@example.com" }), env, testContext(pendingTasks));
+  assert.equal(joined.status, 202, await joined.clone().text());
+  await Promise.all(pendingTasks.splice(0));
+  const outbox = native.prepare("SELECT id, status, attempts FROM waitlist_outbox").get();
+  assert.deepEqual({ status: outbox.status, attempts: outbox.attempts }, { status: "pending", attempts: 1 });
+  native.prepare("UPDATE waitlist_outbox SET attempts = 11, next_attempt_at = ? WHERE id = ?").run(Date.now() - 1, outbox.id);
+
+  await processWaitlistOutbox(env, outbox.id);
+  assert.deepEqual({ ...native.prepare("SELECT status, attempts, last_error_code FROM waitlist_outbox WHERE id = ?").get(outbox.id) }, {
+    status: "failed",
+    attempts: 12,
+    last_error_code: "email_http_503"
+  });
+  const incident = native.prepare(`
+    SELECT id, actor_ref, action, object_ref, metadata_json, occurred_at
+    FROM audit_events WHERE id = ?
+  `).get(`notification:terminal:waitlist:${outbox.id}`);
+  assert.equal(incident.action, "notification.delivery_terminal");
+  assert.equal(incident.actor_ref, "system:notification-delivery");
+  assert.equal(incident.object_ref, `waitlist:${outbox.id}`);
+  assert.deepEqual(JSON.parse(incident.metadata_json), {
+    queue: "waitlist",
+    kind: "confirmation",
+    outboxRef: outbox.id,
+    errorCode: "email_http_503",
+    attempts: 12,
+    queuedAt: JSON.parse(incident.metadata_json).queuedAt,
+    terminalAt: incident.occurred_at
+  });
+  assert.equal(/incident-test|example\.com|token|cipher|hash|secret/i.test(incident.metadata_json), false);
+  assert.throws(() => native.prepare("UPDATE audit_events SET metadata_json = '{}' WHERE id = ?").run(incident.id), /audit_event_update_forbidden/);
+
+  native.prepare("DELETE FROM waitlist_outbox WHERE id = ?").run(outbox.id);
+  const blockedResponse = await opsRequest(worker, env, "/api/v1/internal/readiness");
+  assert.equal(blockedResponse.status, 200, await blockedResponse.clone().text());
+  const blocked = await blockedResponse.json();
+  assert.equal(blocked.checks.find((check) => check.id === "notifications").status, "blocked");
+  assert.deepEqual(blocked.notificationFailures.map((failure) => ({
+    id: failure.id,
+    queue: failure.queue,
+    retryAvailable: failure.retryAvailable,
+    outboxPresent: failure.outboxPresent
+  })), [{ id: outbox.id, queue: "waitlist", retryAvailable: false, outboxPresent: false }]);
+
+  const arbitraryId = crypto.randomUUID();
+  const arbitraryResolution = await opsRequest(worker, env, `/api/v1/internal/notifications/waitlist/${arbitraryId}/resolve`, {
+    method: "POST",
+    body: {
+      reason: "provider_reconciled_out_of_band",
+      evidenceRef: "INC-2026-ARBITRARY",
+      confirmed: true,
+      confirmation: "RESOLVE NOTIFICATION"
+    }
+  });
+  assert.equal(arbitraryResolution.status, 404, await arbitraryResolution.clone().text());
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ?").get(`waitlist:${arbitraryId}`).count, 0);
+
+  const resolutionResponse = await opsRequest(worker, env, `/api/v1/internal/notifications/waitlist/${outbox.id}/resolve`, {
+    method: "POST",
+    body: {
+      reason: "provider_reconciled_out_of_band",
+      evidenceRef: "PROVIDER-EVENT-email-503-reconciled",
+      confirmed: true,
+      confirmation: "RESOLVE NOTIFICATION"
+    }
+  });
+  assert.equal(resolutionResponse.status, 201, await resolutionResponse.clone().text());
+  const resolution = native.prepare("SELECT action, actor_ref, metadata_json FROM audit_events WHERE id = ?")
+    .get(`notification:resolution:waitlist:${outbox.id}`);
+  assert.equal(resolution.action, "notification.delivery_resolved");
+  assert.equal(resolution.actor_ref, "operator:route-desk");
+  assert.deepEqual(JSON.parse(resolution.metadata_json), {
+    incidentId: incident.id,
+    queue: "waitlist",
+    kind: "confirmation",
+    outboxRef: outbox.id,
+    resolution: "operator_evidenced",
+    reason: "provider_reconciled_out_of_band",
+    evidenceRef: "PROVIDER-EVENT-email-503-reconciled",
+    resolvedAt: JSON.parse(resolution.metadata_json).resolvedAt
+  });
+  assert.equal(/incident-test|example\.com|token|cipher|hash|secret/i.test(resolution.metadata_json), false);
+
+  const duplicateResolution = await opsRequest(worker, env, `/api/v1/internal/notifications/waitlist/${outbox.id}/resolve`, {
+    method: "POST",
+    body: {
+      reason: "provider_reconciled_out_of_band",
+      evidenceRef: "PROVIDER-EVENT-email-503-reconciled",
+      confirmed: true,
+      confirmation: "RESOLVE NOTIFICATION"
+    }
+  });
+  assert.equal(duplicateResolution.status, 200, await duplicateResolution.clone().text());
+  assert.equal((await duplicateResolution.json()).duplicate, true);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE id = ?").get(`notification:resolution:waitlist:${outbox.id}`).count, 1);
+
+  const readyResponse = await opsRequest(worker, env, "/api/v1/internal/readiness");
+  assert.equal(readyResponse.status, 200, await readyResponse.clone().text());
+  const ready = await readyResponse.json();
+  assert.equal(ready.checks.find((check) => check.id === "notifications").status, "ready");
+  assert.deepEqual(ready.notificationFailures, []);
+});
+
+async function opsRequest(workerInstance, env, path, options = {}) {
+  return workerInstance.fetch(new Request(`${ORIGIN}${path}`, {
+    method: options.method || "GET",
+    headers: {
+      Authorization: `Bearer ${env.OPS_API_TOKEN}`,
+      Origin: ORIGIN,
+      "Sec-Fetch-Site": "same-origin",
+      ...(options.body ? { "Content-Type": "application/json" } : {})
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined
+  }), env, testContext([]));
+}
 
 function waitlistEnv(db) {
   return {

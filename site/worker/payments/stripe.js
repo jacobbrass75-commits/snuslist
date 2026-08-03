@@ -379,7 +379,12 @@ export async function createStripePortalSession(input, env, fetchImpl = fetch) {
     throw providerError("stripe_invalid_portal_configuration", "Subscription management is not configured.");
   }
   const returnUrl = new URL(input.returnUrl);
-  if (returnUrl.protocol !== "https:" || returnUrl.username || returnUrl.password) {
+  let publicOrigin;
+  try { publicOrigin = new URL(env.PUBLIC_ORIGIN).origin; } catch { publicOrigin = null; }
+  if (
+    returnUrl.protocol !== "https:" || returnUrl.username || returnUrl.password ||
+    returnUrl.search || returnUrl.hash || !publicOrigin || returnUrl.origin !== publicOrigin
+  ) {
     throw providerError("stripe_invalid_portal_return", "Subscription management is not configured.");
   }
   const form = new URLSearchParams({

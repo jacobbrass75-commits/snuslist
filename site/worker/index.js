@@ -27,6 +27,7 @@ import {
   getSubscriptionState,
   handleAgeWebhook,
   handleStripeWebhook,
+  memberInviteStatus,
   createOrderStatusAccess,
   orderStatus,
   expireAbandonedCreatingCheckouts,
@@ -34,7 +35,7 @@ import {
   reconcileExpiredStripeCheckouts,
   storefrontCheckoutContext
 } from "./commerce.js";
-import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, pauseOperationsCommerce, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
+import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, manageOperationsSubscriptionAccess, pauseOperationsCommerce, reassignDeliveryRoute, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, resolveOperationsNotification, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, discoverSubscriptionRenewalInvoices, reconcileSubscriptionRenewalAttempts, subscriptionStatus } from "./subscriptions.js";
@@ -44,6 +45,8 @@ const GENERIC_WAITLIST_RESPONSE = {
   message: "If the address is eligible, a confirmation email will arrive shortly."
 };
 const CLUB_CAPACITY = 100;
+const WAITLIST_CONFIRMATION_TTL_MS = 24 * 60 * 60 * 1000;
+const WAITLIST_REJOIN_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export default {
   async fetch(request, env, ctx) {
@@ -123,6 +126,12 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return retryOperationsNotification(request, env, notificationRetryMatch[1].toLowerCase(), notificationRetryMatch[2]);
   }
+  const notificationResolutionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/notifications/(commerce|waitlist)/([0-9a-f-]{36})/resolve$`, "i"));
+  if (request.method === "POST" && notificationResolutionMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 120, 15 * 60 * 1000);
+    return resolveOperationsNotification(request, env, notificationResolutionMatch[1].toLowerCase(), notificationResolutionMatch[2]);
+  }
   const checkoutRecoveryMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/checkout-recoveries/([0-9a-f-]{36})/retry$`, "i"));
   if (request.method === "POST" && checkoutRecoveryMatch) {
     assertSameOrigin(request);
@@ -180,11 +189,23 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return manageOperationsOrderStatusAccess(request, env, orderStatusAccessMatch[1], ctx);
   }
+  const subscriptionAccessMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/subscriptions/([0-9a-f-]{36})/manage-access$`, "i"));
+  if (request.method === "POST" && subscriptionAccessMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return manageOperationsSubscriptionAccess(request, env, subscriptionAccessMatch[1], ctx);
+  }
   const inventoryDispositionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/orders/([0-9a-f-]{36})/inventory-dispositions$`, "i"));
   if (request.method === "POST" && inventoryDispositionMatch) {
     assertSameOrigin(request);
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return recordInventoryDisposition(request, env, inventoryDispositionMatch[1]);
+  }
+  const deliveryRouteReassignmentMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/deliveries/([0-9a-f-]{36})/route-reassignments$`, "i"));
+  if (request.method === "POST" && deliveryRouteReassignmentMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return reassignDeliveryRoute(request, env, deliveryRouteReassignmentMatch[1], ctx);
   }
   const deliveryTransitionMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/deliveries/([0-9a-f-]{36})/transitions$`, "i"));
   if (request.method === "POST" && deliveryTransitionMatch) {
@@ -199,6 +220,11 @@ async function routeApi(request, env, ctx, url) {
     const input = await readJson(request);
     await verifyTurnstile(input?.turnstileToken, request, env, "checkout_flow");
     return createCheckoutFlow(input, env);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/member-invites/status`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "member-invite-status", 30, 15 * 60 * 1000);
+    return memberInviteStatus(await readJson(request), env);
   }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/checkout/delivery-grants`) {
     assertSameOrigin(request);
@@ -450,15 +476,40 @@ async function joinWaitlist(request, env, ctx) {
   const emailLookupHmac = lookupPairs.find((pair) => pair.version === piiKeyVersion).digest;
   const lookupPlaceholders = lookupPairs.map(() => "?").join(",");
   const existingLookup = await env.DB.prepare(`
-    SELECT id, email_lookup_hmac, lookup_key_version, status, consent_version FROM waitlist_members
+    SELECT id, email_lookup_hmac, lookup_key_version, status, consent_version,
+      pending_consent_version, confirmation_token_hash, confirmation_expires_at, unsubscribed_at
+    FROM waitlist_members
     WHERE email_lookup_hmac IN (${lookupPlaceholders})
     ORDER BY CASE WHEN email_lookup_hmac = ? THEN 0 ELSE 1 END LIMIT 1
   `).bind(...lookupPairs.map((pair) => pair.digest), emailLookupHmac).first();
   if (existingLookup && existingLookup.email_lookup_hmac !== emailLookupHmac) {
+    const [migratedEmail, migratedFirstName] = await Promise.all([
+      encryptText(data.email, piiEncryptionKey, `waitlist-member:${existingLookup.id}:email`),
+      encryptText(data.firstName, piiEncryptionKey, `waitlist-member:${existingLookup.id}:first-name`)
+    ]);
     await env.DB.prepare(`
-      UPDATE waitlist_members SET email_lookup_hmac = ?, lookup_key_version = ?, updated_at = ?
+      UPDATE waitlist_members
+      SET email_lookup_hmac = ?, lookup_key_version = ?, pii_key_version = ?, pii_aad_version = 1,
+        email_cipher = ?, email_iv = ?, first_name_cipher = ?, first_name_iv = ?, updated_at = ?
       WHERE id = ? AND email_lookup_hmac = ?
-    `).bind(emailLookupHmac, piiKeyVersion, now, existingLookup.id, existingLookup.email_lookup_hmac).run();
+    `).bind(
+      emailLookupHmac, piiKeyVersion, piiKeyVersion,
+      migratedEmail.cipher, migratedEmail.iv, migratedFirstName.cipher, migratedFirstName.iv,
+      now, existingLookup.id, existingLookup.email_lookup_hmac
+    ).run();
+  }
+  if (
+    existingLookup?.status === "pending" &&
+    existingLookup.confirmation_token_hash &&
+    Number(existingLookup.confirmation_expires_at) > now
+  ) {
+    return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
+  }
+  if (
+    existingLookup?.status === "unsubscribed" &&
+    Number(existingLookup.unsubscribed_at) > now - WAITLIST_REJOIN_COOLDOWN_MS
+  ) {
+    return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
   }
   if (existingLookup?.status === "active") {
     if (existingLookup.consent_version === settings.marketing_consent_version) {
@@ -470,11 +521,17 @@ async function joinWaitlist(request, env, ctx) {
       SET confirmation_token_hash = ?, confirmation_expires_at = ?,
         pending_consent_version = ?, pending_consent_at = ?, updated_at = ?
       WHERE id = ? AND status = 'active' AND consent_version != ?
+        AND (
+          pending_consent_version IS NULL OR pending_consent_version != ?
+          OR confirmation_token_hash IS NULL OR confirmation_expires_at IS NULL
+          OR confirmation_expires_at <= ?
+        )
       RETURNING id
     `).bind(
-      confirmationTokenHash, now + 24 * 60 * 60 * 1000,
+      confirmationTokenHash, now + WAITLIST_CONFIRMATION_TTL_MS,
       settings.marketing_consent_version, now, now,
-      existingLookup.id, settings.marketing_consent_version
+      existingLookup.id, settings.marketing_consent_version,
+      settings.marketing_consent_version, now
     ).first();
     if (!updated) return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
     const publicOrigin = new URL(env.PUBLIC_ORIGIN).origin;
@@ -561,6 +618,20 @@ async function joinWaitlist(request, env, ctx) {
       updated_at = excluded.updated_at,
       unsubscribed_at = NULL,
       retention_delete_at = NULL
+    WHERE (
+      waitlist_members.status = 'pending'
+      AND (
+        waitlist_members.confirmation_token_hash IS NULL
+        OR waitlist_members.confirmation_expires_at IS NULL
+        OR waitlist_members.confirmation_expires_at <= ?
+      )
+    ) OR (
+      waitlist_members.status = 'unsubscribed'
+      AND (
+        waitlist_members.unsubscribed_at IS NULL
+        OR waitlist_members.unsubscribed_at <= ?
+      )
+    )
     RETURNING id, status, created_at
   `).bind(
     memberId,
@@ -578,13 +649,15 @@ async function joinWaitlist(request, env, ctx) {
     settings.marketing_consent_version,
     now,
     confirmationTokenHash,
-    now + 24 * 60 * 60 * 1000,
+    now + WAITLIST_CONFIRMATION_TTL_MS,
     unsubscribeTokenHash,
     encryptedUnsubscribeToken.cipher,
     encryptedUnsubscribeToken.iv,
     now,
     now,
-    emailLookupHmac
+    emailLookupHmac,
+    now,
+    now - WAITLIST_REJOIN_COOLDOWN_MS
   ).first();
 
   if (!result) return jsonResponse(GENERIC_WAITLIST_RESPONSE, 202);
@@ -802,7 +875,20 @@ async function runMaintenance(env, ctx) {
             AND checkout_id IN (SELECT id FROM checkout_attempts WHERE status = 'expired')
         `).bind(now, now),
       env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'pending' AND confirmation_expires_at <= ?").bind(now),
-      env.DB.prepare("DELETE FROM waitlist_members WHERE status = 'unsubscribed' AND retention_delete_at <= ?").bind(now),
+      env.DB.prepare(`
+        UPDATE waitlist_members
+        SET email_lookup_hmac = 'deleted:' || id || ':email',
+          email_cipher = 'deleted', email_iv = 'deleted',
+          first_name_cipher = NULL, first_name_iv = NULL,
+          postal_code = '80300', lanes_json = '[]', cadence = 'drops',
+          invite_code_hmac = NULL, invite_campaign_id = NULL, invite_issued_at = NULL, invite_expires_at = NULL,
+          pending_consent_version = NULL, pending_consent_at = NULL,
+          confirmation_token_hash = NULL, confirmation_expires_at = NULL,
+          unsubscribe_token_hash = 'deleted:' || id || ':unsubscribe',
+          unsubscribe_token_cipher = NULL, unsubscribe_token_iv = NULL,
+          status = 'deleted', retention_delete_at = NULL, updated_at = ?
+        WHERE status = 'unsubscribed' AND retention_delete_at <= ?
+      `).bind(now, now),
       env.DB.prepare(`
         UPDATE waitlist_members
         SET invite_code_hmac = NULL, invite_campaign_id = NULL, invite_issued_at = NULL, invite_expires_at = NULL, updated_at = ?
@@ -817,7 +903,24 @@ async function runMaintenance(env, ctx) {
       env.DB.prepare("DELETE FROM waitlist_outbox WHERE status IN ('sent', 'failed') AND created_at <= ?").bind(now - 30 * 24 * 60 * 60 * 1000),
       env.DB.prepare("UPDATE waitlist_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
       env.DB.prepare("UPDATE commerce_outbox SET status = 'pending', next_attempt_at = ? WHERE status = 'sending' AND next_attempt_at <= ?").bind(now, now - 10 * 60 * 1000),
-      env.DB.prepare("DELETE FROM commerce_outbox WHERE status IN ('sent', 'failed') AND created_at <= ?").bind(now - 30 * 24 * 60 * 60 * 1000),
+      env.DB.prepare(`
+        DELETE FROM order_status_tokens
+        WHERE delivery_pending = 1 AND id IN (
+          SELECT capability_token_id FROM commerce_outbox
+          WHERE capability_kind = 'order_status' AND capability_token_id IS NOT NULL
+            AND status IN ('sent', 'failed') AND created_at <= ?
+        )
+      `).bind(now - 30 * 24 * 60 * 60 * 1000),
+      env.DB.prepare("DELETE FROM commerce_outbox WHERE status IN ('sent', 'failed', 'cancelled') AND created_at <= ?").bind(now - 30 * 24 * 60 * 60 * 1000),
+      env.DB.prepare(`
+        DELETE FROM subscription_manage_token_reissues
+        WHERE status IN ('activated', 'revoked', 'expired') AND updated_at <= ?
+          AND NOT EXISTS (
+            SELECT 1 FROM commerce_outbox
+            WHERE capability_kind = 'subscription_manage'
+              AND capability_token_id = subscription_manage_token_reissues.id
+          )
+      `).bind(now - 30 * 24 * 60 * 60 * 1000),
       env.DB.prepare("DELETE FROM order_status_tokens WHERE expires_at <= ? OR revoked_at IS NOT NULL").bind(now),
       env.DB.prepare(`
         UPDATE payment_events SET payload_cipher = NULL, payload_iv = NULL, pii_key_version = NULL, payload_delete_at = NULL

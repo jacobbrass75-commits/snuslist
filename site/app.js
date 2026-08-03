@@ -94,6 +94,7 @@ const state = {
   waitlistRemaining: null,
   consentVersion: "waitlist-2026-08-02",
   memberInvite,
+  memberInviteStatus: memberInvite ? "checking" : "none",
   storefrontLoaded: false,
   storefrontLoading: false,
   privacyPolicyVersion: null,
@@ -135,6 +136,8 @@ setupAgeGate();
 setupWaitlist();
 setupDeliveryCheck();
 setupCart();
+renderResearchBadges();
+renderSiteStatus();
 document.getElementById("copyright-year").textContent = String(new Date().getFullYear());
 showFooterSupportContact(config.supportEmail);
 showFooterSupportContact(sessionStore.getItem("snus-support-email"));
@@ -201,8 +204,11 @@ async function loadStorefront() {
     if (payload.waitlist?.turnstileSiteKey || payload.commerce?.turnstileSiteKey) {
       setupTurnstile(payload.waitlist?.turnstileSiteKey || payload.commerce?.turnstileSiteKey);
     }
-    if (!state.memberInvite && state.commerceAvailable) {
-      try { await hydrateExistingFlow(); } catch { /* Catalog remains viewable while flow recovery is unavailable. */ }
+    if (state.commerceAvailable) {
+      if (state.memberInvite) await validateMemberInvite();
+      if (!hasMemberCheckoutAccess()) {
+        try { await hydrateExistingFlow(); } catch { /* Catalog remains viewable while flow recovery is unavailable. */ }
+      }
     }
     state.storefrontLoaded = true;
     renderCatalog(payload.commerce?.message);
@@ -224,20 +230,25 @@ async function loadStorefront() {
 function renderSiteStatus() {
   const flag = document.getElementById("site-status-flag");
   const footer = document.getElementById("footer-status");
-  const availabilityFailed = state.waitlistStatus === "error" || !state.storefrontLoaded;
+  const availabilityFailed = state.waitlistStatus === "error";
+  const availabilityLoading = state.waitlistStatus === "loading" || !state.storefrontLoaded;
   flag.classList.toggle("is-live", state.commerceAvailable && !availabilityFailed);
   flag.lastChild.textContent = availabilityFailed
     ? " Availability check failed"
-    : state.commerceAvailable ? " Commerce is available" : " Private preview | checkout is off";
+    : availabilityLoading
+      ? " Checking availability"
+      : state.commerceAvailable ? " Commerce is available" : " Private preview | checkout is off";
   footer.textContent = availabilityFailed
     ? "Availability is temporarily unavailable; no live order can start."
-    : state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
+    : availabilityLoading
+      ? "Checking current list and checkout availability."
+      : state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
   document.getElementById("monthly-faq-copy").textContent = state.subscriptions.available
     ? "Yes, for products showing a monthly price. Billing recurs once per calendar month, requires separate consent after the exact route fee is shown, and can be managed from the secure link sent after purchase."
     : "Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.";
   document.querySelectorAll("[data-open-list]").forEach((button) => {
-    if (!(button instanceof HTMLButtonElement)) return;
-    button.disabled = false;
+    if (!(button instanceof HTMLElement)) return;
+    if (button instanceof HTMLButtonElement) button.disabled = false;
     const unavailable = state.waitlistStatus !== "open";
     button.setAttribute("aria-disabled", String(unavailable));
     if (state.waitlistStatus === "loading") {
@@ -278,7 +289,7 @@ function renderCatalog(message = "", options = {}) {
   const hasVerifiedProducts = state.products.length > 0;
   status.textContent = state.commerceAvailable
     ? hasVerifiedProducts
-      ? hasMemberCheckoutAccess() ? "Member checkout open" : "Drop preview · current member invite required"
+      ? memberCheckoutStatusText()
       : "No verified stock"
     : "Checkout is off";
   status.classList.toggle("is-live", state.commerceAvailable && hasVerifiedProducts && hasMemberCheckoutAccess());
@@ -309,12 +320,22 @@ function renderCatalog(message = "", options = {}) {
         ${product.offer ? `<div class="product-card__offer"><strong>BOGO</strong><span>${escapeHtml(product.offer.label)} &middot; add exactly ${Number(product.offer.requiredQuantity)}</span></div>` : ""}
         <div class="product-card__foot">
           <span class="product-card__price">${formatMoney(product.unitAmount, product.currency)} <small>per can</small></span>
-          <button class="product-card__add" type="button" data-add-product="${escapeAttribute(product.sku)}" data-max-quantity="${Number(product.maxQuantity || 0)}" ${state.commerceAvailable && hasMemberCheckoutAccess() ? "" : "disabled"}>${hasMemberCheckoutAccess() ? "Add to cart" : "Member drop link required"}</button>
+          <button class="product-card__add" type="button" data-add-product="${escapeAttribute(product.sku)}" data-max-quantity="${Number(product.maxQuantity || 0)}" ${state.commerceAvailable && hasMemberCheckoutAccess() ? "" : "disabled"}>${memberCheckoutButtonText()}</button>
         </div>
       </div>
     </article>
   `).join("");
   syncCatalogControls();
+}
+
+function renderResearchBadges() {
+  document.querySelectorAll(".planned-card").forEach((card) => {
+    if (card.querySelector(".planned-card__status")) return;
+    const status = document.createElement("span");
+    status.className = "planned-card__status";
+    status.textContent = "Research only · not stocked";
+    card.prepend(status);
+  });
 }
 
 function setupDialogs() {
@@ -444,7 +465,7 @@ function setupDeliveryCheck() {
     event.preventDefault();
     result.className = "form-status";
     if (!form.checkValidity()) {
-      result.textContent = "Enter a five-digit ZIP.";
+      result.textContent = "Enter a five-digit Boulder-area ZIP beginning with 803.";
       form.reportValidity();
       return;
     }
@@ -615,9 +636,7 @@ function setupCart() {
     const addButton = event.target.closest("[data-add-product]");
     if (!addButton || addButton.disabled) return;
     const result = changeQuantity(addButton.dataset.addProduct, 1);
-    showToast(result?.atMaximum
-      ? `Maximum ${result.maximum} cans available for this product.`
-      : "Added to cart. Open cart to review delivery and tax.");
+    announceQuantityChange(result);
   });
 
   document.getElementById("route-lines").addEventListener("click", (event) => {
@@ -625,11 +644,10 @@ function setupCart() {
     if (!quantityButton) return;
     const sku = quantityButton.dataset.productId;
     const delta = Number(quantityButton.dataset.quantity);
-    changeQuantity(sku, delta);
+    const result = changeQuantity(sku, delta);
+    announceQuantityChange(result);
     requestAnimationFrame(() => {
-      const replacement = [...document.querySelectorAll("[data-product-id][data-quantity]")]
-        .find((button) => button.dataset.productId === sku && Number(button.dataset.quantity) === Math.sign(delta));
-      (replacement || document.getElementById("clear-route"))?.focus({ preventScroll: true });
+      restoreQuantityFocus(sku, delta);
     });
   });
 
@@ -638,6 +656,7 @@ function setupCart() {
     persistCart();
     resetCheckoutState();
     renderCart();
+    announceCart("Cart cleared.");
   });
   const checkoutForm = document.getElementById("checkout-details-form");
   checkoutForm.addEventListener("submit", (event) => {
@@ -703,7 +722,7 @@ function setupCart() {
 function changeQuantity(sku, delta) {
   const product = state.products.find((item) => item.sku === sku);
   const current = state.cart.get(sku) || 0;
-  if (!product && delta >= 0) return { changed: false, atMaximum: false, maximum: 0 };
+  if (!product && delta >= 0) return { changed: false, atMaximum: false, maximum: 0, quantity: current, productName: sku };
   const maximum = Number(product?.maxQuantity || 12);
   const next = Math.max(0, Math.min(maximum, current + delta));
   if (next) state.cart.set(sku, next);
@@ -711,7 +730,41 @@ function changeQuantity(sku, delta) {
   persistCart();
   resetCheckoutState();
   renderCart();
-  return { changed: next !== current, atMaximum: delta > 0 && next === current && current >= maximum, maximum };
+  return {
+    changed: next !== current,
+    atMaximum: delta > 0 && next === current && current >= maximum,
+    maximum,
+    quantity: next,
+    productName: product?.displayName || sku,
+    cartCount: [...state.cart.values()].reduce((sum, quantity) => sum + quantity, 0)
+  };
+}
+
+function restoreQuantityFocus(sku, delta) {
+  const controls = [...document.querySelectorAll("[data-product-id][data-quantity]")]
+    .filter((button) => button.dataset.productId === sku);
+  const direction = Math.sign(delta);
+  const replacement = controls.find((button) => Number(button.dataset.quantity) === direction && !button.disabled)
+    || controls.find((button) => !button.disabled)
+    || document.getElementById("clear-route");
+  replacement?.focus({ preventScroll: true });
+}
+
+function announceQuantityChange(result) {
+  if (!result) return;
+  const message = result.atMaximum
+    ? `${result.productName} is already at the maximum of ${result.maximum}.`
+    : result.quantity > 0
+      ? `${result.productName}, quantity ${result.quantity}. Cart has ${result.cartCount} ${result.cartCount === 1 ? "item" : "items"}.`
+      : `${result.productName} removed. Cart has ${result.cartCount} ${result.cartCount === 1 ? "item" : "items"}.`;
+  announceCart(message);
+}
+
+function announceCart(message) {
+  const announcement = document.getElementById("cart-announcement");
+  if (!announcement) return;
+  announcement.textContent = "";
+  window.requestAnimationFrame(() => { announcement.textContent = message; });
 }
 
 function renderCart() {
@@ -843,7 +896,7 @@ function syncCatalogControls() {
     const maximum = Number(product.maxQuantity || 12);
     const atMaximum = quantity >= maximum;
     button.disabled = !state.commerceAvailable || !hasMemberCheckoutAccess() || atMaximum;
-    button.textContent = !hasMemberCheckoutAccess() ? "Member drop link required" : atMaximum ? `Maximum ${maximum}` : quantity > 0 ? `Add another · ${quantity} in cart` : "Add to cart";
+    button.textContent = !hasMemberCheckoutAccess() ? memberCheckoutButtonText() : atMaximum ? `Maximum ${maximum}` : quantity > 0 ? `Add another · ${quantity} in cart` : "Add to cart";
     button.title = !hasMemberCheckoutAccess() ? "Private purchasing opens from a current Snus List drop email." : atMaximum ? `Maximum ${maximum} cans available for this product.` : "";
   });
 }
@@ -958,6 +1011,10 @@ async function handleCheckout() {
     await openPaymentSession(items);
   } catch (error) {
     if (!state.checkout.flowReady && (attemptedFlowCreation || state.checkout.turnstileToken)) resetCheckoutTurnstile();
+    if (error.code === "member_invite_required") {
+      clearMemberInvite("invalid");
+      renderCatalog();
+    }
     note.textContent = error.userMessage || "Checkout is unavailable. No payment was made.";
     state.checkout.busy = false;
     renderCart();
@@ -1208,7 +1265,50 @@ function checkoutButtonLabel() {
 }
 
 function hasMemberCheckoutAccess() {
-  return Boolean(state.memberInvite || state.checkout.flowReady);
+  return state.memberInviteStatus === "valid" || state.checkout.flowReady;
+}
+
+function memberCheckoutStatusText() {
+  if (hasMemberCheckoutAccess()) return "Member checkout open";
+  if (state.memberInviteStatus === "checking") return "Checking private drop link…";
+  if (state.memberInviteStatus === "error") return "Private drop link could not be verified";
+  return "Drop preview · valid private drop link required";
+}
+
+function memberCheckoutButtonText() {
+  if (hasMemberCheckoutAccess()) return "Add to cart";
+  if (state.memberInviteStatus === "checking") return "Checking drop link…";
+  if (state.memberInviteStatus === "error") return "Drop link unavailable";
+  return "Valid drop link required";
+}
+
+async function validateMemberInvite() {
+  if (!state.memberInvite) {
+    state.memberInviteStatus = "none";
+    return false;
+  }
+  state.memberInviteStatus = "checking";
+  try {
+    const result = await apiFetch("/member-invites/status", {
+      method: "POST",
+      body: JSON.stringify({ memberInvite: state.memberInvite })
+    });
+    if (result.valid === true) {
+      state.memberInviteStatus = "valid";
+      return true;
+    }
+    clearMemberInvite("invalid");
+    return false;
+  } catch {
+    state.memberInviteStatus = "error";
+    return false;
+  }
+}
+
+function clearMemberInvite(status = "none") {
+  state.memberInvite = null;
+  state.memberInviteStatus = status;
+  sessionStore.removeItem("snus-member-invite");
 }
 
 function checkoutIdempotencyKey(items) {

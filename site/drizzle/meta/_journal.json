@@ -218,6 +218,41 @@
       "when": 1785761000000,
       "tag": "0030_bound_member_consent_and_grants",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1785762000000,
+      "tag": "0031_boulder_service_boundary",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1785763000000,
+      "tag": "0032_evidenced_route_reassignment",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1785764000000,
+      "tag": "0033_unmaterialized_exception_financials",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1785765000000,
+      "tag": "0034_two_phase_order_status_reissue",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1785766000000,
+      "tag": "0035_two_phase_subscription_manage_reissue",
+      "breakpoints": true
     }
   ]
 }

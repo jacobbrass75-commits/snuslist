@@ -1,4 +1,5 @@
 import { configuredPolicyEvidenceRef, decryptText, hasConfiguredBusinessContact, hmac, piiKeyForVersion, policyReleaseVersionsMatch } from "./lib.js";
+import { providerAcceptedResolutionStatement, terminalNotificationIncidentStatement } from "./notification-incidents.js";
 
 const MEMBER_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -121,16 +122,35 @@ export async function processWaitlistOutbox(env, outboxId) {
       })
     });
     if (!response.ok) throw codedError(`email_http_${response.status}`);
-    await env.DB.prepare("UPDATE waitlist_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
-      .bind(Date.now(), row.id).run();
+    const acceptedAt = Date.now();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE waitlist_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
+        .bind(acceptedAt, row.id),
+      providerAcceptedResolutionStatement(env.DB, {
+        queue: "waitlist", outboxId: row.id, kind: row.kind, resolvedAt: acceptedAt
+      })
+    ]);
   } catch (error) {
     const terminal = Number(row.attempts) >= 12;
     const delay = Math.min(24 * 60 * 60 * 1000, 60 * 1000 * (2 ** Math.max(0, Number(row.attempts) - 1)));
-    await env.DB.prepare(`
-      UPDATE waitlist_outbox SET status = ?, next_attempt_at = ?, last_error_code = ?
-      WHERE id = ? AND status = 'sending'
-    `).bind(terminal ? "failed" : "pending", Date.now() + delay, boundedCode(error?.code || error?.message), row.id).run();
-    console.error("waitlist_email_failed", boundedCode(error?.code || error?.message));
+    const failedAt = Date.now();
+    const errorCode = notificationErrorCode(error);
+    const update = env.DB.prepare(`
+        UPDATE waitlist_outbox SET status = ?, next_attempt_at = ?, last_error_code = ?
+        WHERE id = ? AND status = 'sending'
+      `).bind(terminal ? "failed" : "pending", failedAt + delay, errorCode, row.id);
+    if (terminal) {
+      await env.DB.batch([
+        update,
+        terminalNotificationIncidentStatement(env.DB, {
+          queue: "waitlist", outboxId: row.id, kind: row.kind, attempts: row.attempts,
+          errorCode, queuedAt: row.created_at, terminalAt: failedAt
+        })
+      ]);
+    } else {
+      await update.run();
+    }
+    console.error("waitlist_email_failed", errorCode);
   }
 }
 
@@ -161,10 +181,69 @@ export async function processCommerceOutbox(env, outboxId) {
     UPDATE commerce_outbox
     SET status = 'sending', attempts = attempts + 1
     WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < 12
-    RETURNING id, payload_cipher, payload_iv, pii_key_version, attempts
+    RETURNING id, kind, payload_cipher, payload_iv, pii_key_version, attempts, created_at,
+      capability_token_id, capability_kind
   `).bind(outboxId, now).first();
   if (!row) return;
   try {
+    let orderCapability = null;
+    let subscriptionCapability = null;
+    if (row.capability_token_id) {
+      if (row.capability_kind === "order_status") {
+        orderCapability = await env.DB.prepare(`
+          SELECT id, order_id, expires_at, revoked_at, delivery_pending
+          FROM order_status_tokens WHERE id = ?
+        `).bind(row.capability_token_id).first();
+        if (!orderCapability || orderCapability.revoked_at || Number(orderCapability.expires_at) <= now) {
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM commerce_outbox WHERE id = ? AND status = 'sending'").bind(row.id),
+            env.DB.prepare("DELETE FROM order_status_tokens WHERE id = ? AND delivery_pending = 1").bind(row.capability_token_id)
+          ]);
+          return;
+        }
+        if (Number(orderCapability.delivery_pending) === 0) {
+          const acceptedAt = Date.now();
+          await env.DB.batch([
+            env.DB.prepare(`
+              UPDATE commerce_outbox SET status = 'sent', sent_at = COALESCE(sent_at, ?), last_error_code = NULL
+              WHERE id = ? AND status = 'sending'
+            `).bind(acceptedAt, row.id),
+            providerAcceptedResolutionStatement(env.DB, {
+              queue: "commerce", outboxId: row.id, kind: row.kind, resolvedAt: acceptedAt
+            })
+          ]);
+          return;
+        }
+      } else if (row.capability_kind === "subscription_manage") {
+        subscriptionCapability = await env.DB.prepare(`
+          SELECT reissue.*, subscription.status AS subscription_status
+          FROM subscription_manage_token_reissues reissue
+          JOIN subscriptions subscription ON subscription.id = reissue.subscription_id
+          WHERE reissue.id = ?
+        `).bind(row.capability_token_id).first();
+        if (
+          !subscriptionCapability || subscriptionCapability.status !== "pending" ||
+          Number(subscriptionCapability.candidate_expires_at) <= now ||
+          !["active", "paused", "past_due"].includes(subscriptionCapability.subscription_status)
+        ) {
+          const terminalStatus = subscriptionCapability && Number(subscriptionCapability.candidate_expires_at) <= now ? "expired" : "revoked";
+          await env.DB.batch([
+            env.DB.prepare(`
+              UPDATE commerce_outbox SET status = 'cancelled', last_error_code = ?
+              WHERE id = ? AND status = 'sending'
+            `).bind(`subscription_manage_reissue_${terminalStatus}`, row.id),
+            env.DB.prepare(`
+              UPDATE subscription_manage_token_reissues
+              SET status = ?, revoked_at = ?, updated_at = ?
+              WHERE id = ? AND status = 'pending'
+            `).bind(terminalStatus, now, now, row.capability_token_id)
+          ]);
+          return;
+        }
+      } else {
+        throw new Error("commerce_outbox_capability_kind_invalid");
+      }
+    }
     const payload = JSON.parse(await decryptText(
       row.payload_cipher,
       row.payload_iv,
@@ -186,17 +265,191 @@ export async function processCommerceOutbox(env, outboxId) {
       })
     });
     if (!response.ok) throw codedError(`email_http_${response.status}`);
-    await env.DB.prepare("UPDATE commerce_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
-      .bind(Date.now(), row.id).run();
+    const acceptedAt = Date.now();
+    if (orderCapability) {
+      const activation = await env.DB.batch([
+        env.DB.prepare(`
+          UPDATE order_status_tokens SET delivery_pending = 0
+          WHERE id = ? AND order_id = ? AND purpose = 'email' AND delivery_pending = 1
+            AND revoked_at IS NULL AND expires_at > ?
+        `).bind(orderCapability.id, orderCapability.order_id, acceptedAt),
+        env.DB.prepare(`
+          UPDATE order_status_tokens SET revoked_at = ?
+          WHERE order_id = ? AND purpose = 'email' AND id <> ?
+            AND delivery_pending = 0 AND revoked_at IS NULL
+            AND EXISTS (
+              SELECT 1 FROM order_status_tokens replacement
+              WHERE replacement.id = ? AND replacement.delivery_pending = 0
+                AND replacement.revoked_at IS NULL AND replacement.expires_at > ?
+            )
+        `).bind(acceptedAt, orderCapability.order_id, orderCapability.id, orderCapability.id, acceptedAt),
+        env.DB.prepare(`
+          UPDATE commerce_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL
+          WHERE id = ? AND status = 'sending' AND capability_token_id = ?
+            AND EXISTS (
+              SELECT 1 FROM order_status_tokens token
+              WHERE token.id = ? AND token.delivery_pending = 0
+                AND token.revoked_at IS NULL AND token.expires_at > ?
+            )
+        `).bind(acceptedAt, row.id, orderCapability.id, orderCapability.id, acceptedAt),
+        env.DB.prepare(`
+          INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+          SELECT ?, 'system:notification-delivery', 'order.status_access_reissued', 'order', token.order_id, ?, ?
+          FROM order_status_tokens token
+          WHERE token.id = ? AND token.delivery_pending = 0
+            AND token.revoked_at IS NULL AND token.expires_at > ?
+        `).bind(
+          crypto.randomUUID(),
+          JSON.stringify({ purpose: "email", outboxId: row.id, tokenId: orderCapability.id, providerAccepted: true }),
+          acceptedAt, orderCapability.id, acceptedAt
+        ),
+        providerAcceptedResolutionStatement(env.DB, {
+          queue: "commerce", outboxId: row.id, kind: row.kind, resolvedAt: acceptedAt
+        })
+      ]);
+      if (Number(activation[0]?.meta?.changes || 0) !== 1 || Number(activation[2]?.meta?.changes || 0) !== 1) {
+        const stillPresent = await env.DB.prepare(`
+          SELECT delivery_pending, revoked_at, expires_at FROM order_status_tokens WHERE id = ?
+        `).bind(orderCapability.id).first();
+        if (!stillPresent || stillPresent.revoked_at) return;
+        if (Number(stillPresent.expires_at) <= acceptedAt) {
+          await env.DB.batch([
+            env.DB.prepare(`
+              UPDATE order_status_tokens SET revoked_at = ?
+              WHERE id = ? AND delivery_pending = 1 AND revoked_at IS NULL
+            `).bind(acceptedAt, orderCapability.id),
+            env.DB.prepare(`
+              UPDATE commerce_outbox SET status = 'failed', last_error_code = 'status_access_reissue_expired_after_acceptance'
+              WHERE id = ? AND status = 'sending'
+            `).bind(row.id),
+            terminalNotificationIncidentStatement(env.DB, {
+              queue: "commerce", outboxId: row.id, kind: row.kind, attempts: row.attempts,
+              errorCode: "status_access_reissue_expired_after_acceptance", queuedAt: row.created_at,
+              terminalAt: acceptedAt
+            })
+          ]);
+          return;
+        }
+        throw codedError("status_access_reissue_activation_failed");
+      }
+    } else if (subscriptionCapability) {
+      await activateSubscriptionManageReissue(env, row, subscriptionCapability, acceptedAt);
+    } else {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE commerce_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL WHERE id = ? AND status = 'sending'")
+          .bind(acceptedAt, row.id),
+        providerAcceptedResolutionStatement(env.DB, {
+          queue: "commerce", outboxId: row.id, kind: row.kind, resolvedAt: acceptedAt
+        })
+      ]);
+    }
   } catch (error) {
     const terminal = Number(row.attempts) >= 12;
     const delay = Math.min(24 * 60 * 60 * 1000, 60 * 1000 * (2 ** Math.max(0, Number(row.attempts) - 1)));
-    await env.DB.prepare(`
-      UPDATE commerce_outbox SET status = ?, next_attempt_at = ?, last_error_code = ?
-      WHERE id = ? AND status = 'sending'
-    `).bind(terminal ? "failed" : "pending", Date.now() + delay, boundedCode(error?.code || error?.message), row.id).run();
-    console.error("commerce_email_failed", boundedCode(error?.code || error?.message));
+    const failedAt = Date.now();
+    const errorCode = notificationErrorCode(error);
+    const update = env.DB.prepare(`
+        UPDATE commerce_outbox SET status = ?, next_attempt_at = ?, last_error_code = ?
+        WHERE id = ? AND status = 'sending'
+      `).bind(terminal ? "failed" : "pending", failedAt + delay, errorCode, row.id);
+    if (terminal) {
+      await env.DB.batch([
+        update,
+        terminalNotificationIncidentStatement(env.DB, {
+          queue: "commerce", outboxId: row.id, kind: row.kind, attempts: row.attempts,
+          errorCode, queuedAt: row.created_at, terminalAt: failedAt
+        })
+      ]);
+    } else {
+      await update.run();
+    }
+    console.error("commerce_email_failed", errorCode);
   }
+}
+
+async function activateSubscriptionManageReissue(env, row, capability, acceptedAt) {
+  const activation = await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE subscriptions
+      SET manage_token_hash = ?, manage_token_issued_at = ?, manage_token_expires_at = ?,
+        manage_token_revoked_at = NULL, manage_token_last_used_at = NULL, updated_at = ?
+      WHERE id = ? AND status IN ('active', 'paused', 'past_due')
+        AND manage_token_hash = ? AND manage_token_issued_at = ? AND manage_token_expires_at = ?
+        AND manage_token_revoked_at IS ?
+    `).bind(
+      capability.candidate_token_hash, capability.candidate_issued_at, capability.candidate_expires_at,
+      acceptedAt, capability.subscription_id, capability.prior_token_hash,
+      capability.prior_issued_at, capability.prior_expires_at, capability.prior_revoked_at
+    ),
+    env.DB.prepare(`
+      UPDATE subscription_manage_token_reissues
+      SET status = 'activated', activated_at = ?, updated_at = ?
+      WHERE id = ? AND subscription_id = ? AND status = 'pending'
+        AND EXISTS (
+          SELECT 1 FROM subscriptions subscription
+          WHERE subscription.id = subscription_manage_token_reissues.subscription_id
+            AND subscription.status IN ('active', 'paused', 'past_due')
+            AND subscription.manage_token_hash = subscription_manage_token_reissues.candidate_token_hash
+            AND subscription.manage_token_issued_at = subscription_manage_token_reissues.candidate_issued_at
+            AND subscription.manage_token_expires_at = subscription_manage_token_reissues.candidate_expires_at
+            AND subscription.manage_token_revoked_at IS NULL
+        )
+    `).bind(acceptedAt, acceptedAt, capability.id, capability.subscription_id),
+    env.DB.prepare(`
+      UPDATE commerce_outbox SET status = 'sent', sent_at = ?, last_error_code = NULL
+      WHERE id = ? AND status = 'sending' AND capability_token_id = ?
+        AND capability_kind = 'subscription_manage'
+        AND EXISTS (
+          SELECT 1 FROM subscription_manage_token_reissues reissue
+          WHERE reissue.id = commerce_outbox.capability_token_id AND reissue.status = 'activated'
+        )
+    `).bind(acceptedAt, row.id, capability.id),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      SELECT ?, 'system:notification-delivery', 'subscription.manage_access_reissued',
+        'subscription', reissue.subscription_id, ?, ?
+      FROM subscription_manage_token_reissues reissue
+      JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+        AND outbox.capability_kind = 'subscription_manage'
+      WHERE reissue.id = ? AND reissue.status = 'activated'
+        AND outbox.id = ? AND outbox.status = 'sent'
+    `).bind(
+      crypto.randomUUID(),
+      JSON.stringify({ outboxId: row.id, candidateId: capability.id, providerAccepted: true, secretExposed: false }),
+      acceptedAt, capability.id, row.id
+    ),
+    providerAcceptedResolutionStatement(env.DB, {
+      queue: "commerce", outboxId: row.id, kind: row.kind, resolvedAt: acceptedAt
+    })
+  ]);
+  if (
+    Number(activation[0]?.meta?.changes || 0) === 1 &&
+    Number(activation[1]?.meta?.changes || 0) === 1 &&
+    Number(activation[2]?.meta?.changes || 0) === 1 &&
+    Number(activation[3]?.meta?.changes || 0) === 1
+  ) return;
+
+  await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE subscription_manage_token_reissues
+      SET status = 'revoked', revoked_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'pending'
+    `).bind(acceptedAt, acceptedAt, capability.id),
+    env.DB.prepare(`
+      UPDATE commerce_outbox
+      SET status = 'cancelled', last_error_code = 'subscription_manage_reissue_state_changed'
+      WHERE id = ? AND status = 'sending' AND capability_token_id = ?
+        AND capability_kind = 'subscription_manage'
+    `).bind(row.id, capability.id),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      VALUES (?, 'system:notification-delivery', 'subscription.manage_access_reissue_cancelled', 'subscription', ?, ?, ?)
+    `).bind(
+      crypto.randomUUID(), capability.subscription_id,
+      JSON.stringify({ outboxId: row.id, candidateId: capability.id, providerAccepted: true, reason: "subscription_state_changed", secretExposed: false }),
+      acceptedAt
+    )
+  ]);
 }
 
 export async function processDueCommerceOutbox(env, limit = 25) {
@@ -239,6 +492,13 @@ function codedError(code) {
 
 function boundedCode(value) {
   return String(value || "unknown").replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 100);
+}
+
+function notificationErrorCode(error) {
+  const explicit = String(error?.code || error?.message || "");
+  return /^(?:email|notification|provider|delivery|commerce|status|subscription|fetch|network|timeout)[A-Za-z0-9._:-]{0,87}$/.test(explicit)
+    ? explicit.slice(0, 100)
+    : "notification_delivery_error";
 }
 
 async function decryptOptional(cipher, iv, key, aad) {

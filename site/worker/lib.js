@@ -147,7 +147,9 @@ export function validateWaitlist(input, expectedConsentVersion) {
 
 export function validatePostalCode(value) {
   const postalCode = String(value || "").trim();
-  if (!/^\d{5}$/.test(postalCode)) throw httpError(400, "invalid_postal_code", "Enter a five-digit ZIP code.");
+  if (!/^803\d{2}$/.test(postalCode)) {
+    throw httpError(400, "invalid_postal_code", "Enter a five-digit Boulder-area ZIP code beginning with 803.");
+  }
   return postalCode;
 }
 
@@ -187,8 +189,8 @@ export function validateDeliveryDetails(input, expectedPolicies) {
   if (recipientName.length < 2) throw httpError(400, "invalid_recipient", "Enter the recipient's full name.");
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw httpError(400, "invalid_email", "Enter a valid email address.");
   if (!(phoneDigits.length === 10 || (phoneDigits.length === 11 && phoneDigits.startsWith("1")))) throw httpError(400, "invalid_phone", "Enter a valid U.S. mobile number.");
-  if (line1.length < 4 || /\bP\.?\s*O\.?\s*Box\b/i.test(line1)) throw httpError(400, "invalid_address", "Enter a physical Colorado delivery address, not a P.O. box.");
-  if (city.length < 2 || state !== "CO" || country !== "US" || !postalCode.startsWith("8")) throw httpError(400, "invalid_address", "Enter a physical Colorado delivery address.");
+  if (line1.length < 4 || /\bP\.?\s*O\.?\s*Box\b/i.test(line1)) throw httpError(400, "invalid_address", "Enter a physical Boulder-area delivery address, not a P.O. box.");
+  if (city.length < 2 || state !== "CO" || country !== "US") throw httpError(400, "invalid_address", "Enter a physical Boulder-area delivery address.");
   if (input?.acceptPolicies !== true) throw httpError(400, "policy_consent_required", "Accept the Privacy Notice and Terms to continue.");
   if (input?.privacyPolicyVersion !== expectedPolicies?.privacyPolicyVersion || input?.termsVersion !== expectedPolicies?.termsVersion) {
     throw httpError(409, "policy_version_changed", "The checkout terms changed. Refresh and review them again.");

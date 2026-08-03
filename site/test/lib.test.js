@@ -57,6 +57,7 @@ test("waitlist rejects non-Boulder-area ZIPs and stale consent", () => {
 test("delivery ZIP validation is exact", () => {
   assert.equal(validatePostalCode(" 80302 "), "80302");
   assert.throws(() => validatePostalCode("8030"), /five-digit/);
+  assert.throws(() => validatePostalCode("80202"), /Boulder-area/);
 });
 
 test("cart accepts one-time or explicitly consented monthly carts", () => {
@@ -115,16 +116,16 @@ test("timed signatures enforce payload, secret, and replay window", async () => 
   assert.equal(await verifyTimedSignature(payload, header, secret, timestamp + 301), false);
 });
 
-test("delivery details require a physical Colorado address and current policies", () => {
+test("delivery details require a physical Boulder-area address and current policies", () => {
   const policies = { privacyPolicyVersion: "privacy-2026-08-02", termsVersion: "terms-2026-08-02" };
   const input = {
     recipientName: "Ada Lovelace",
     email: "ada@example.com",
     phone: "303-555-0199",
     line1: "123 Main Street",
-    city: "Denver",
+    city: "Boulder",
     state: "CO",
-    postalCode: "80202",
+    postalCode: "80302",
     country: "US",
     acceptPolicies: true,
     ...policies

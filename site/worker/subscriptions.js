@@ -66,7 +66,7 @@ export async function createSubscriptionPortal(request, env) {
   const portal = await paymentAdapter(env).createPortalSession({
     customerRef: subscription.provider_customer_ref,
     configurationRef: env.STRIPE_BILLING_PORTAL_CONFIGURATION_ID,
-    returnUrl: `${origin}/subscription.html#token=${encodeURIComponent(token)}`
+    returnUrl: `${origin}/subscription.html`
   });
   return jsonResponse({ url: portal.url }, 201);
 }

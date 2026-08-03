@@ -1,6 +1,14 @@
 import { getCommerceState, getSubscriptionState, retryAmbiguousPaymentSession, retryStoredStripeEvent } from "./commerce.js";
 import { REQUIRED_COMMERCE_CONTROLS, configuredPolicyEvidenceRef, decryptText, encryptText, hasConfiguredBusinessContact, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, randomToken, readJson, sha256 } from "./lib.js";
 import { processCommerceOutbox } from "./notifications.js";
+import {
+  NOTIFICATION_RESOLVED_ACTION,
+  NOTIFICATION_TERMINAL_ACTION,
+  notificationIncidentId,
+  notificationObjectRef,
+  notificationResolutionId,
+  terminalNotificationIncidentStatement
+} from "./notification-incidents.js";
 import { paymentAdapter } from "./payments/index.js";
 import {
   STRIPE_WEBHOOK_PROBE_NAME,
@@ -19,6 +27,7 @@ const ID_TYPES = new Set(["driver_license", "state_id", "passport", "military_id
 const FAILURE_REASONS = new Set(["recipient_unavailable", "id_failed", "address_mismatch", "safety_refusal", "other"]);
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const SUBSCRIPTION_MANAGE_TOKEN_TTL_MS = 400 * 24 * 60 * 60 * 1000;
 
 export async function createWaitlistCampaign(request, env) {
   await requireOperator(request, env);
@@ -197,7 +206,7 @@ export async function getOperationsReadiness(request, env) {
     .map((value) => value.trim()).filter((value) => /^[A-Za-z0-9._:-]{2,80}$/.test(value));
   const routeEmployeeBindings = routeEmployeeRefs.length ? routeEmployeeRefs : ["__no_active_driver__"];
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
-  const [commerce, commercePreflight, providerProbe, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries] = await Promise.all([
+  const [commerce, commercePreflight, providerProbe, settings, controls, stock, mediaExceptions, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries, paymentEventRecoveries, paidExceptionCheckouts] = await Promise.all([
     getCommerceState(env, now),
     getCommerceState(previewEnv, now, now, null, { ignoreOperatorPause: true }),
     getStripeWebhookProbeState(env, now),
@@ -251,9 +260,37 @@ export async function getOperationsReadiness(request, env) {
     env.DB.prepare(`
       SELECT
         (SELECT COUNT(*) FROM waitlist_outbox WHERE status IN ('pending', 'sending')) AS waitlist_pending,
-        (SELECT COUNT(*) FROM waitlist_outbox WHERE status = 'failed') AS waitlist_failed,
+        (SELECT COUNT(*) FROM audit_events incident
+          WHERE incident.action = 'notification.delivery_terminal'
+            AND json_extract(incident.metadata_json, '$.queue') = 'waitlist'
+            AND NOT EXISTS (
+              SELECT 1 FROM audit_events resolution
+              WHERE resolution.id = 'notification:resolution:' || incident.object_ref
+                AND resolution.action = 'notification.delivery_resolved'
+            )) +
+          (SELECT COUNT(*) FROM waitlist_outbox outbox
+            WHERE outbox.status = 'failed'
+              AND NOT EXISTS (
+                SELECT 1 FROM audit_events incident
+                WHERE incident.id = 'notification:terminal:waitlist:' || outbox.id
+                  AND incident.action = 'notification.delivery_terminal'
+              )) AS waitlist_failed,
         (SELECT COUNT(*) FROM commerce_outbox WHERE status IN ('pending', 'sending')) AS commerce_pending,
-        (SELECT COUNT(*) FROM commerce_outbox WHERE status = 'failed') AS commerce_failed
+        (SELECT COUNT(*) FROM audit_events incident
+          WHERE incident.action = 'notification.delivery_terminal'
+            AND json_extract(incident.metadata_json, '$.queue') = 'commerce'
+            AND NOT EXISTS (
+              SELECT 1 FROM audit_events resolution
+              WHERE resolution.id = 'notification:resolution:' || incident.object_ref
+                AND resolution.action = 'notification.delivery_resolved'
+            )) +
+          (SELECT COUNT(*) FROM commerce_outbox outbox
+            WHERE outbox.status = 'failed'
+              AND NOT EXISTS (
+                SELECT 1 FROM audit_events incident
+                WHERE incident.id = 'notification:terminal:commerce:' || outbox.id
+                  AND incident.action = 'notification.delivery_terminal'
+              )) AS commerce_failed
     `).first(),
     env.DB.prepare(`
       SELECT
@@ -277,8 +314,11 @@ export async function getOperationsReadiness(request, env) {
                 OR orders.provider_payment_ref = claim.provider_payment_ref
             )) AS renewal_paid_exceptions,
         (SELECT COUNT(*) FROM checkout_attempts checkout
-          WHERE checkout.status = 'paid_exception'
-            AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.checkout_id = checkout.id)) AS unmaterialized_paid_exceptions,
+          LEFT JOIN checkout_exception_financials financial ON financial.checkout_id = checkout.id
+          WHERE checkout.status IN ('paid_exception', 'refunded', 'disputed')
+            AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.checkout_id = checkout.id)
+            AND (financial.checkout_id IS NULL OR financial.resolution_state NOT IN ('fully_refunded', 'dispute_lost'))
+        ) AS unmaterialized_paid_exceptions,
         (SELECT COUNT(*) FROM checkout_attempts
           WHERE status = 'creating' AND provider_session_id IS NULL
             AND (provider_session_attempts > 0 OR provider_session_phase IN ('session_dispatching', 'session_ambiguous'))
@@ -311,12 +351,50 @@ export async function getOperationsReadiness(request, env) {
     ).first(),
     env.DB.prepare("SELECT status, started_at, completed_at, last_success_at, last_error_code FROM maintenance_state WHERE id = 1").first(),
     env.DB.prepare(`
-      SELECT 'commerce' AS queue, id, kind, attempts, last_error_code, created_at
-      FROM commerce_outbox WHERE status = 'failed'
+      WITH current_outbox AS (
+        SELECT 'commerce' AS queue, id, kind, status, attempts, last_error_code, created_at
+        FROM commerce_outbox
+        UNION ALL
+        SELECT 'waitlist' AS queue, id, kind, status, attempts, last_error_code, created_at
+        FROM waitlist_outbox
+      ), unresolved AS (
+        SELECT
+          json_extract(incident.metadata_json, '$.queue') AS queue,
+          json_extract(incident.metadata_json, '$.outboxRef') AS id,
+          json_extract(incident.metadata_json, '$.kind') AS kind,
+          CAST(json_extract(incident.metadata_json, '$.attempts') AS INTEGER) AS attempts,
+          json_extract(incident.metadata_json, '$.errorCode') AS last_error_code,
+          CAST(json_extract(incident.metadata_json, '$.queuedAt') AS INTEGER) AS created_at,
+          incident.occurred_at AS terminal_at,
+          incident.id AS incident_id,
+          CASE WHEN current.status = 'failed' THEN 1 ELSE 0 END AS retry_available,
+          CASE WHEN current.id IS NULL THEN 0 ELSE 1 END AS outbox_present
+        FROM audit_events incident
+        LEFT JOIN current_outbox current
+          ON current.queue = json_extract(incident.metadata_json, '$.queue')
+          AND current.id = json_extract(incident.metadata_json, '$.outboxRef')
+        WHERE incident.action = 'notification.delivery_terminal'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_events resolution
+            WHERE resolution.id = 'notification:resolution:' || incident.object_ref
+              AND resolution.action = 'notification.delivery_resolved'
+          )
+      ), legacy AS (
+        SELECT current.queue, current.id, current.kind, current.attempts, current.last_error_code,
+          current.created_at, current.created_at AS terminal_at, NULL AS incident_id,
+          1 AS retry_available, 1 AS outbox_present
+        FROM current_outbox current
+        WHERE current.status = 'failed'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_events incident
+            WHERE incident.id = 'notification:terminal:' || current.queue || ':' || current.id
+              AND incident.action = 'notification.delivery_terminal'
+          )
+      )
+      SELECT * FROM unresolved
       UNION ALL
-      SELECT 'waitlist' AS queue, id, kind, attempts, last_error_code, created_at
-      FROM waitlist_outbox WHERE status = 'failed'
-      ORDER BY created_at DESC LIMIT 20
+      SELECT * FROM legacy
+      ORDER BY terminal_at DESC LIMIT 20
     `).all(),
     env.DB.prepare(`
       SELECT 'pii' AS kind, pii_key_version AS version FROM (
@@ -344,6 +422,33 @@ export async function getOperationsReadiness(request, env) {
       FROM payment_events
       WHERE provider = 'stripe' AND status NOT IN ('processed', 'ignored')
       ORDER BY COALESCE(next_attempt_at, last_attempt_at, received_at) ASC LIMIT 20
+    `).all(),
+    env.DB.prepare(`
+      SELECT checkout.id, checkout.status AS checkout_status, checkout.provider_session_id,
+        checkout.provider_payment_ref, checkout.updated_at,
+        financial.provider_charge_ref, financial.provider_currency, financial.amount_total,
+        financial.amount_authority, financial.refunded_amount, financial.refund_status,
+        financial.provider_dispute_ref, financial.dispute_status, financial.financial_status,
+        financial.resolution_state, financial.claims_released_at, financial.last_event_id,
+        (SELECT COUNT(*) FROM checkout_exception_financial_events event
+          WHERE event.checkout_id = checkout.id) AS financial_event_count,
+        (SELECT event.event_type FROM checkout_exception_financial_events event
+          WHERE event.checkout_id = checkout.id ORDER BY event.recorded_at DESC, event.id DESC LIMIT 1) AS latest_event_type,
+        (SELECT COUNT(*) FROM inventory_reservations reservation
+          WHERE reservation.checkout_id = checkout.id AND reservation.status IN ('reserved', 'consumed')) AS inventory_claims_held,
+        (SELECT COUNT(*) FROM inventory_reservations reservation
+          WHERE reservation.checkout_id = checkout.id AND reservation.status IN ('released', 'expired')) AS inventory_claims_released,
+        (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          WHERE reservation.checkout_id = checkout.id AND reservation.status = 'held') AS route_claims_held,
+        (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          WHERE reservation.checkout_id = checkout.id AND reservation.status IN ('released', 'expired')) AS route_claims_released
+      FROM checkout_attempts checkout
+      LEFT JOIN checkout_exception_financials financial ON financial.checkout_id = checkout.id
+      WHERE checkout.status IN ('paid_exception', 'refunded', 'disputed')
+        AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.checkout_id = checkout.id)
+      ORDER BY CASE WHEN financial.resolution_state IN ('fully_refunded', 'dispute_lost') THEN 1 ELSE 0 END,
+        checkout.updated_at DESC
+      LIMIT 20
     `).all()
   ]);
   const subscription = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
@@ -570,10 +675,14 @@ export async function getOperationsReadiness(request, env) {
     notificationFailures: (notificationFailures.results || []).map((row) => ({
       queue: row.queue,
       id: row.id,
+      incidentId: row.incident_id || notificationIncidentId(row.queue, row.id),
       kind: row.kind,
       attempts: Number(row.attempts || 0),
       errorCode: row.last_error_code || "unknown",
-      createdAt: row.created_at
+      createdAt: row.created_at,
+      terminalAt: row.terminal_at || row.created_at,
+      retryAvailable: row.retry_available === 1,
+      outboxPresent: row.outbox_present === 1
     })),
     checkoutRecoveries: (checkoutRecoveries.results || []).map((row) => ({
       reference: publicOrderReference(row.id),
@@ -603,7 +712,47 @@ export async function getOperationsReadiness(request, env) {
       nextAttemptAt: row.next_attempt_at
     })),
     paymentEventRecoveryTotal: stalePaymentEvents + retryingPaymentEvents,
-    paymentEventRecoveriesTruncated: stalePaymentEvents + retryingPaymentEvents > (paymentEventRecoveries.results || []).length
+    paymentEventRecoveriesTruncated: stalePaymentEvents + retryingPaymentEvents > (paymentEventRecoveries.results || []).length,
+    paidExceptionCheckouts: (paidExceptionCheckouts.results || []).map((row) => {
+      const resolutionState = row.resolution_state || "provider_state_missing";
+      const blocking = !["fully_refunded", "dispute_lost"].includes(resolutionState);
+      const action = resolutionState === "provider_state_missing"
+        ? "Look up the full checkout and PaymentIntent references in Stripe, then replay the signature-verified refund or dispute event. Preserve inventory until provider state is authoritative."
+        : resolutionState === "dispute_open"
+          ? "Monitor the Stripe dispute. Claims are released and this checkout must never be delivered or converted into an order."
+          : ["fully_refunded", "dispute_lost"].includes(resolutionState)
+            ? "Financial lifecycle is terminal. Verify all claims are released and retain the immutable Stripe event evidence."
+            : "Complete the remaining refund in Stripe or follow the approved financial-exception procedure. Delivery stays disabled and no order may be fabricated.";
+      return {
+        reference: publicOrderReference(row.id),
+        checkoutId: row.id,
+        checkoutStatus: row.checkout_status,
+        providerSessionRef: row.provider_session_id || null,
+        providerPaymentRef: row.provider_payment_ref || null,
+        providerChargeRef: row.provider_charge_ref || null,
+        providerDisputeRef: row.provider_dispute_ref || null,
+        currency: row.provider_currency || null,
+        amountTotal: row.amount_total == null ? null : Number(row.amount_total),
+        amountAuthority: row.amount_authority || "unavailable",
+        refundedAmount: Number(row.refunded_amount || 0),
+        refundStatus: row.refund_status || "unknown",
+        disputeStatus: row.dispute_status || "unknown",
+        financialStatus: row.financial_status || "unknown",
+        resolutionState,
+        blocking,
+        claimsReleasedAt: row.claims_released_at || null,
+        inventoryClaimsHeld: Number(row.inventory_claims_held || 0),
+        inventoryClaimsReleased: Number(row.inventory_claims_released || 0),
+        routeClaimsHeld: Number(row.route_claims_held || 0),
+        routeClaimsReleased: Number(row.route_claims_released || 0),
+        financialEventCount: Number(row.financial_event_count || 0),
+        latestEventType: row.latest_event_type || null,
+        lastEventId: row.last_event_id || null,
+        action,
+        updatedAt: row.updated_at
+      };
+    }),
+    paidExceptionCheckoutsTruncated: Number(exceptions?.unmaterialized_paid_exceptions || 0) > (paidExceptionCheckouts.results || []).filter((row) => !["fully_refunded", "dispute_lost"].includes(row.resolution_state)).length
   });
 }
 
@@ -814,20 +963,168 @@ export async function retryOperationsNotification(request, env, queue, outboxId)
   validateId(outboxId, "notification");
   if (!new Set(["commerce", "waitlist"]).has(queue)) throw httpError(400, "invalid_notification_queue", "Invalid notification queue.");
   const table = queue === "commerce" ? "commerce_outbox" : "waitlist_outbox";
-  const row = await env.DB.prepare(`SELECT id, kind, attempts, last_error_code FROM ${table} WHERE id = ? AND status = 'failed'`)
+  const row = await env.DB.prepare(`SELECT id, kind, attempts, last_error_code, created_at FROM ${table} WHERE id = ? AND status = 'failed'`)
     .bind(outboxId).first();
   if (!row) throw httpError(404, "notification_not_found", "That failed notification is no longer available.");
   const now = Date.now();
-  const result = await env.DB.prepare(`
-    UPDATE ${table} SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error_code = NULL
-    WHERE id = ? AND status = 'failed'
-  `).bind(now, outboxId).run();
-  if (Number(result.meta?.changes || 0) !== 1) throw httpError(409, "notification_changed", "That notification changed. Refresh the desk.");
-  await env.DB.prepare(`
-    INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
-    VALUES (?, 'operator:route-desk', 'notification.retry_queued', 'notification', ?, ?, ?)
-  `).bind(crypto.randomUUID(), outboxId, JSON.stringify({ queue, kind: row.kind, previousAttempts: Number(row.attempts || 0), previousErrorCode: row.last_error_code || null }), now).run();
+  if (queue === "commerce") {
+    const capability = await env.DB.prepare(`
+      SELECT outbox.capability_kind,
+        token.delivery_pending, token.revoked_at AS order_revoked_at, token.expires_at,
+        reissue.status AS reissue_status, reissue.candidate_expires_at,
+        subscription.status AS subscription_status
+      FROM commerce_outbox outbox
+      LEFT JOIN order_status_tokens token
+        ON outbox.capability_kind = 'order_status' AND token.id = outbox.capability_token_id
+      LEFT JOIN subscription_manage_token_reissues reissue
+        ON outbox.capability_kind = 'subscription_manage' AND reissue.id = outbox.capability_token_id
+      LEFT JOIN subscriptions subscription ON subscription.id = reissue.subscription_id
+      WHERE outbox.id = ? AND outbox.capability_token_id IS NOT NULL
+    `).bind(outboxId).first();
+    if (capability?.capability_kind === "order_status" && (
+      Number(capability.delivery_pending) !== 1 || capability.order_revoked_at || Number(capability.expires_at) <= now
+    )) {
+      throw httpError(409, "status_access_reissue_inactive", "That replacement link can no longer be delivered. Issue a new email link instead.");
+    }
+    if (capability?.capability_kind === "subscription_manage" && (
+      capability.reissue_status !== "pending" || Number(capability.candidate_expires_at) <= now ||
+      !["active", "paused", "past_due"].includes(capability.subscription_status)
+    )) {
+      throw httpError(409, "subscription_manage_reissue_inactive", "That subscription-management link can no longer be delivered. Review the subscription before issuing another link.");
+    }
+  }
+  const incidentId = notificationIncidentId(queue, outboxId);
+  const resolutionId = notificationResolutionId(queue, outboxId);
+  const result = await env.DB.batch([
+    terminalNotificationIncidentStatement(env.DB, {
+      queue, outboxId, kind: row.kind, attempts: row.attempts,
+      errorCode: row.last_error_code || "legacy_terminal_failure",
+      queuedAt: row.created_at, terminalAt: now
+    }),
+    env.DB.prepare(`
+      UPDATE ${table} SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error_code = NULL
+      WHERE id = ? AND status = 'failed'
+        AND EXISTS (SELECT 1 FROM audit_events WHERE id = ? AND action = ?)
+        AND NOT EXISTS (SELECT 1 FROM audit_events WHERE id = ? AND action = ?)
+    `).bind(now, outboxId, incidentId, NOTIFICATION_TERMINAL_ACTION, resolutionId, NOTIFICATION_RESOLVED_ACTION),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      SELECT ?, 'operator:route-desk', 'notification.retry_queued', 'notification', ?, ?, ?
+      WHERE EXISTS (SELECT 1 FROM ${table} WHERE id = ? AND status = 'pending' AND next_attempt_at = ?)
+      ON CONFLICT(id) DO NOTHING
+    `).bind(
+      `notification:retry:${notificationObjectRef(queue, outboxId)}`,
+      notificationObjectRef(queue, outboxId),
+      JSON.stringify({ queue, kind: row.kind, outboxRef: outboxId, previousAttempts: Number(row.attempts || 0), previousErrorCode: row.last_error_code || null }),
+      now, outboxId, now
+    )
+  ]);
+  if (Number(result[1]?.meta?.changes || 0) !== 1) {
+    const resolved = await env.DB.prepare("SELECT 1 AS found FROM audit_events WHERE id = ? AND action = ?")
+      .bind(resolutionId, NOTIFICATION_RESOLVED_ACTION).first();
+    if (resolved) throw httpError(409, "notification_already_resolved", "That incident already has durable resolution evidence and cannot be retried.");
+    throw httpError(409, "notification_changed", "That notification changed. Refresh the desk.");
+  }
   return jsonResponse({ queued: true, queue, id: outboxId });
+}
+
+export async function resolveOperationsNotification(request, env, queue, outboxId) {
+  await requireOperator(request, env);
+  validateId(outboxId, "notification");
+  if (!new Set(["commerce", "waitlist"]).has(queue)) throw httpError(400, "invalid_notification_queue", "Invalid notification queue.");
+  const input = await readJson(request);
+  const reason = String(input?.reason || "").trim();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const allowedReasons = new Set([
+    "customer_contact_confirmed",
+    "delivery_not_required",
+    "duplicate_notification",
+    "provider_reconciled_out_of_band",
+    "approved_operational_exception"
+  ]);
+  if (input?.confirmed !== true || input?.confirmation !== "RESOLVE NOTIFICATION") {
+    throw httpError(400, "notification_resolution_confirmation_required", "Confirm that the incident has external resolution evidence before closing it.");
+  }
+  if (!allowedReasons.has(reason)) {
+    throw httpError(400, "invalid_notification_resolution_reason", "Choose a bounded notification-resolution reason.");
+  }
+  if (!/^(?:INC|TICKET|CASE|RUNBOOK|PROVIDER-EVENT|OPS-LOG)-[A-Za-z0-9._/#-]{4,160}$/.test(evidenceRef)) {
+    throw httpError(400, "invalid_notification_resolution_evidence", "Use a non-secret evidence reference such as INC-2026-1042 or PROVIDER-EVENT-abc123.");
+  }
+  const table = queue === "commerce" ? "commerce_outbox" : "waitlist_outbox";
+  const row = await env.DB.prepare(`
+    SELECT id, kind, status, attempts, last_error_code, created_at FROM ${table} WHERE id = ?
+  `).bind(outboxId).first();
+  if (row && row.status !== "failed") {
+    throw httpError(409, "notification_retry_in_progress", "Wait for the queued delivery attempt to finish before recording a manual resolution.");
+  }
+  const now = Date.now();
+  const incidentId = notificationIncidentId(queue, outboxId);
+  const resolutionId = notificationResolutionId(queue, outboxId);
+  const existingIncident = await env.DB.prepare(`
+    SELECT metadata_json FROM audit_events WHERE id = ? AND action = ?
+  `).bind(incidentId, NOTIFICATION_TERMINAL_ACTION).first();
+  if (!row && !existingIncident) {
+    throw httpError(404, "notification_incident_not_found", "That terminal notification incident has no durable evidence to resolve.");
+  }
+  let incidentKind = row?.kind || "unknown";
+  if (!row && existingIncident) {
+    try {
+      incidentKind = String(JSON.parse(existingIncident.metadata_json)?.kind || "unknown").slice(0, 100);
+    } catch {
+      incidentKind = "unknown";
+    }
+  }
+  const statements = [];
+  if (row?.status === "failed") {
+    statements.push(terminalNotificationIncidentStatement(env.DB, {
+      queue, outboxId, kind: row.kind, attempts: row.attempts,
+      errorCode: row.last_error_code || "legacy_terminal_failure",
+      queuedAt: row.created_at, terminalAt: now
+    }));
+  }
+  const resolutionIndex = statements.length;
+  statements.push(env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      SELECT ?, 'operator:route-desk', ?, 'notification', ?, ?, ?
+      WHERE EXISTS (SELECT 1 FROM audit_events WHERE id = ? AND action = ?)
+        AND (
+          NOT EXISTS (SELECT 1 FROM ${table} WHERE id = ?)
+          OR EXISTS (SELECT 1 FROM ${table} WHERE id = ? AND status = 'failed')
+        )
+      ON CONFLICT(id) DO NOTHING
+    `).bind(
+      resolutionId,
+      NOTIFICATION_RESOLVED_ACTION,
+      notificationObjectRef(queue, outboxId),
+      JSON.stringify({
+        incidentId,
+        queue,
+        kind: incidentKind,
+        outboxRef: outboxId,
+        resolution: "operator_evidenced",
+        reason,
+        evidenceRef,
+        resolvedAt: now
+      }),
+      now,
+      incidentId,
+      NOTIFICATION_TERMINAL_ACTION,
+      outboxId,
+      outboxId
+    ));
+  const results = await env.DB.batch(statements);
+  const changed = Number(results[resolutionIndex]?.meta?.changes || 0) === 1;
+  if (!changed) {
+    const existing = await env.DB.prepare("SELECT 1 AS found FROM audit_events WHERE id = ? AND action = ?")
+      .bind(resolutionId, NOTIFICATION_RESOLVED_ACTION).first();
+    if (existing) return jsonResponse({ resolved: true, duplicate: true, queue, id: outboxId, evidenceRef });
+    const incident = await env.DB.prepare("SELECT 1 AS found FROM audit_events WHERE id = ? AND action = ?")
+      .bind(incidentId, NOTIFICATION_TERMINAL_ACTION).first();
+    if (!incident) throw httpError(404, "notification_incident_not_found", "That terminal notification incident has no durable evidence to resolve.");
+    throw httpError(409, "notification_changed", "That notification changed. Refresh the desk.");
+  }
+  return jsonResponse({ resolved: true, duplicate: false, queue, id: outboxId, evidenceRef }, 201);
 }
 
 export async function listDeliveryRouteSlots(request, env, url) {
@@ -851,6 +1148,7 @@ export async function listDeliveryRouteSlots(request, env, url) {
     SELECT zone.id, zone.locality, zone.postal_code
     FROM delivery_zones zone JOIN retail_locations location ON location.id = zone.retail_location_id
     WHERE zone.status = 'active' AND zone.effective_at <= ?
+      AND zone.postal_code GLOB '803[0-9][0-9]'
       AND (zone.expires_at IS NULL OR zone.expires_at > ?)
       AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
     ORDER BY zone.locality, zone.postal_code
@@ -918,6 +1216,7 @@ export async function createDeliveryRouteSlot(request, env) {
     SELECT zone.id FROM delivery_zones zone
     JOIN retail_locations location ON location.id = zone.retail_location_id
     WHERE zone.id = ? AND zone.status = 'active' AND zone.effective_at <= ?
+      AND zone.postal_code GLOB '803[0-9][0-9]'
       AND (zone.expires_at IS NULL OR zone.expires_at > ?)
       AND location.status = 'active' AND location.license_expires_at > ? AND location.delivery_permit_expires_at > ?
   `).bind(zoneId, now, endsAt, endsAt, endsAt).first();
@@ -1367,6 +1666,15 @@ export async function getOperationsOrder(request, env, orderId) {
       delivery.assigned_employee_ref, delivery.scheduled_at, delivery.delivered_at, delivery.id_type_checked,
       delivery.recipient_age_checked_at, delivery.address_verified_at, delivery.failed_reason,
       delivery.route_slot_id, slot.starts_at AS route_starts_at, slot.ends_at AS route_ends_at, slot.cutoff_at AS route_cutoff_at,
+      subscription.status AS subscription_status,
+      subscription.manage_token_issued_at, subscription.manage_token_expires_at,
+      subscription.manage_token_revoked_at, subscription.manage_token_last_used_at,
+      (SELECT reissue.id FROM subscription_manage_token_reissues reissue
+        WHERE reissue.subscription_id = subscription.id AND reissue.status = 'pending' LIMIT 1) AS subscription_reissue_id,
+      (SELECT outbox.status FROM subscription_manage_token_reissues reissue
+        JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+          AND outbox.capability_kind = 'subscription_manage'
+        WHERE reissue.subscription_id = subscription.id AND reissue.status = 'pending' LIMIT 1) AS subscription_reissue_outbox_status,
       zone.id AS zone_id, zone.locality, zone.delivery_day, zone.order_cutoff, location.display_name AS retail_location
     FROM orders
     JOIN deliveries delivery ON delivery.order_id = orders.id
@@ -1392,8 +1700,8 @@ export async function getOperationsOrder(request, env, orderId) {
     `).bind(orderId).all(),
     env.DB.prepare(`
       SELECT action, actor_ref, metadata_json, occurred_at
-      FROM audit_events WHERE object_ref = ? ORDER BY occurred_at
-    `).bind(orderId).all(),
+      FROM audit_events WHERE object_ref = ? OR object_ref = ? ORDER BY occurred_at
+    `).bind(orderId, row.subscription_id || "").all(),
     env.DB.prepare(`
       SELECT slot.id, slot.starts_at, slot.ends_at, slot.cutoff_at, slot.stop_capacity,
         slot.assigned_employee_ref,
@@ -1426,6 +1734,20 @@ export async function getOperationsOrder(request, env, orderId) {
     serviceZip: row.service_zip,
     ageVerificationRef: row.age_verification_ref,
     retailLocation: row.retail_location,
+    subscription: row.subscription_id ? {
+      id: row.subscription_id,
+      status: row.subscription_status,
+      accessState: row.manage_token_revoked_at
+        ? "revoked"
+        : Number(row.manage_token_expires_at) <= Date.now() ? "expired" : "active",
+      issuedAt: row.manage_token_issued_at,
+      expiresAt: row.manage_token_expires_at,
+      revokedAt: row.manage_token_revoked_at,
+      lastUsedAt: row.manage_token_last_used_at,
+      reissuePending: Boolean(row.subscription_reissue_id),
+      reissueDeliveryStatus: row.subscription_reissue_outbox_status || null,
+      reissueAllowed: ["active", "paused", "past_due"].includes(row.subscription_status)
+    } : null,
     route: {
       locality: row.locality,
       deliveryDay: row.delivery_day,
@@ -1513,16 +1835,31 @@ export async function manageOperationsOrderStatusAccess(request, env, orderId, c
   if (!order) throw httpError(404, "order_not_found", "Order not found.");
 
   if (action === "revoke") {
+    const purposePredicate = purpose === "all" ? "" : " AND purpose = ?";
+    const purposeBindings = purpose === "all" ? [] : [purpose];
     const revokeStatement = purpose === "all"
       ? env.DB.prepare(`
           UPDATE order_status_tokens SET revoked_at = ?
-          WHERE order_id = ? AND revoked_at IS NULL
+          WHERE order_id = ? AND revoked_at IS NULL AND delivery_pending = 0
         `).bind(now, orderId)
       : env.DB.prepare(`
           UPDATE order_status_tokens SET revoked_at = ?
-          WHERE order_id = ? AND purpose = ? AND revoked_at IS NULL
+          WHERE order_id = ? AND purpose = ? AND revoked_at IS NULL AND delivery_pending = 0
         `).bind(now, orderId, purpose);
-    const revokeStatements = [revokeStatement];
+    const revokeStatements = [
+      env.DB.prepare(`
+        DELETE FROM commerce_outbox
+        WHERE capability_token_id IN (
+          SELECT id FROM order_status_tokens
+          WHERE order_id = ? AND delivery_pending = 1${purposePredicate}
+        )
+      `).bind(orderId, ...purposeBindings),
+      env.DB.prepare(`
+        DELETE FROM order_status_tokens
+        WHERE order_id = ? AND delivery_pending = 1${purposePredicate}
+      `).bind(orderId, ...purposeBindings),
+      revokeStatement
+    ];
     if (["all", "browser"].includes(purpose)) {
       revokeStatements.push(env.DB.prepare(`
         UPDATE orders SET browser_status_access_disabled_at = ?
@@ -1536,8 +1873,86 @@ export async function manageOperationsOrderStatusAccess(request, env, orderId, c
       `).bind(crypto.randomUUID(), orderId, JSON.stringify({ purpose }), now)
     );
     const revoked = await env.DB.batch(revokeStatements);
-    const count = Number(revoked[0]?.meta?.changes || 0);
-    return jsonResponse({ orderId, action, purpose, revoked: count });
+    const cancelledPending = Number(revoked[1]?.meta?.changes || 0);
+    const count = Number(revoked[2]?.meta?.changes || 0);
+    return jsonResponse({ orderId, action, purpose, revoked: count, cancelledPending });
+  }
+
+  let pendingReissue = await env.DB.prepare(`
+    SELECT token.id AS token_id, token.expires_at, outbox.id AS outbox_id, outbox.status AS outbox_status,
+      outbox.kind AS outbox_kind, outbox.attempts AS outbox_attempts,
+      outbox.last_error_code AS outbox_error_code, outbox.created_at AS outbox_created_at
+    FROM order_status_tokens token
+    LEFT JOIN commerce_outbox outbox ON outbox.capability_token_id = token.id
+    WHERE token.order_id = ? AND token.purpose = 'email'
+      AND token.delivery_pending = 1 AND token.revoked_at IS NULL
+    ORDER BY token.issued_at DESC LIMIT 1
+  `).bind(orderId).first();
+  if (pendingReissue && (Number(pendingReissue.expires_at) <= now || !pendingReissue.outbox_id)) {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM commerce_outbox WHERE capability_token_id = ?").bind(pendingReissue.token_id),
+      env.DB.prepare("DELETE FROM order_status_tokens WHERE id = ? AND delivery_pending = 1").bind(pendingReissue.token_id)
+    ]);
+    pendingReissue = null;
+  }
+  if (pendingReissue) {
+    let requeued = false;
+    if (pendingReissue.outbox_status === "failed") {
+      const incidentId = notificationIncidentId("commerce", pendingReissue.outbox_id);
+      const resolutionId = notificationResolutionId("commerce", pendingReissue.outbox_id);
+      const retry = await env.DB.batch([
+        terminalNotificationIncidentStatement(env.DB, {
+          queue: "commerce",
+          outboxId: pendingReissue.outbox_id,
+          kind: pendingReissue.outbox_kind,
+          attempts: pendingReissue.outbox_attempts,
+          errorCode: pendingReissue.outbox_error_code || "legacy_terminal_failure",
+          queuedAt: pendingReissue.outbox_created_at,
+          terminalAt: now
+        }),
+        env.DB.prepare(`
+          UPDATE commerce_outbox
+          SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error_code = NULL
+          WHERE id = ? AND capability_token_id = ? AND status = 'failed'
+            AND EXISTS (SELECT 1 FROM audit_events WHERE id = ? AND action = ?)
+            AND NOT EXISTS (SELECT 1 FROM audit_events WHERE id = ? AND action = ?)
+        `).bind(
+          now, pendingReissue.outbox_id, pendingReissue.token_id,
+          incidentId, NOTIFICATION_TERMINAL_ACTION, resolutionId, NOTIFICATION_RESOLVED_ACTION
+        ),
+        env.DB.prepare(`
+          INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+          SELECT ?, 'operator:route-desk', 'order.status_access_reissue_retry_queued', 'order', ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM commerce_outbox WHERE id = ? AND status = 'pending' AND next_attempt_at = ?)
+          ON CONFLICT(id) DO NOTHING
+        `).bind(
+          `order:status-reissue-retry:${pendingReissue.outbox_id}`,
+          orderId,
+          JSON.stringify({ purpose: "email", outboxId: pendingReissue.outbox_id }),
+          now,
+          pendingReissue.outbox_id,
+          now
+        )
+      ]);
+      requeued = Number(retry[1]?.meta?.changes || 0) === 1;
+      if (!requeued) {
+        const resolved = await env.DB.prepare("SELECT 1 AS found FROM audit_events WHERE id = ? AND action = ?")
+          .bind(resolutionId, NOTIFICATION_RESOLVED_ACTION).first();
+        if (resolved) throw httpError(409, "notification_already_resolved", "That delivery incident was manually resolved. Revoke the staged link before issuing another.");
+        throw httpError(409, "notification_changed", "That staged delivery changed. Refresh the desk.");
+      }
+    }
+    if (pendingReissue.outbox_status === "pending" || requeued) {
+      ctx?.waitUntil(processCommerceOutbox(env, pendingReissue.outbox_id));
+    }
+    return jsonResponse({
+      orderId,
+      action,
+      purpose: "email",
+      expiresAt: Number(pendingReissue.expires_at),
+      customerNotificationQueued: true,
+      duplicate: true
+    });
   }
 
   const email = await decryptOptional(
@@ -1560,36 +1975,544 @@ export async function manageOperationsOrderStatusAccess(request, env, orderId, c
     email,
     orderReference,
     statusUrl,
-    message: "A new secure order-status link was issued by support. The prior email link no longer works."
+    message: "A new secure order-status link was issued by support. The prior email link stops working after this message is accepted for delivery."
   }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
-  const results = await env.DB.batch([
-    env.DB.prepare(`
-      UPDATE order_status_tokens SET revoked_at = ?
-      WHERE order_id = ? AND purpose = 'email' AND revoked_at IS NULL
-    `).bind(now, orderId),
-    env.DB.prepare(`
-      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at)
-      VALUES (?, ?, ?, 'email', ?, ?)
-    `).bind(tokenId, orderId, await sha256(token), now, expiresAt),
-    env.DB.prepare(`
-      INSERT INTO commerce_outbox (
-        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
-        status, attempts, next_attempt_at, created_at
-      ) VALUES (?, ?, 'order_confirmation', ?, ?, ?, 'pending', 0, ?, ?)
-    `).bind(
-      outboxId, `${orderId}:status-reissue:${outboxId}`, payload.cipher, payload.iv,
-      Number(env.PII_KEY_VERSION || 1), now, now
-    ),
-    env.DB.prepare(`
-      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
-      VALUES (?, 'operator:route-desk', 'order.status_access_reissued', 'order', ?, ?, ?)
-    `).bind(crypto.randomUUID(), orderId, JSON.stringify({ purpose: "email", expiresAt }), now)
-  ]);
-  if (Number(results[1]?.meta?.changes || 0) !== 1) {
+  let results;
+  try {
+    results = await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO order_status_tokens (
+          id, order_id, token_hash, purpose, issued_at, expires_at, delivery_pending
+        ) VALUES (?, ?, ?, 'email', ?, ?, 1)
+      `).bind(tokenId, orderId, await sha256(token), now, expiresAt),
+      env.DB.prepare(`
+        INSERT INTO commerce_outbox (
+          id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+          status, attempts, next_attempt_at, created_at, capability_token_id, capability_kind
+        ) VALUES (?, ?, 'order_confirmation', ?, ?, ?, 'pending', 0, ?, ?, ?, 'order_status')
+      `).bind(
+        outboxId, `${orderId}:status-reissue:${outboxId}`, payload.cipher, payload.iv,
+        Number(env.PII_KEY_VERSION || 1), now, now, tokenId
+      ),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'order.status_access_reissue_queued', 'order', ?, ?, ?)
+      `).bind(crypto.randomUUID(), orderId, JSON.stringify({ purpose: "email", expiresAt, outboxId }), now)
+    ]);
+  } catch (error) {
+    const concurrent = await env.DB.prepare(`
+      SELECT token.expires_at, outbox.id AS outbox_id
+      FROM order_status_tokens token JOIN commerce_outbox outbox ON outbox.capability_token_id = token.id
+      WHERE token.order_id = ? AND token.purpose = 'email' AND token.delivery_pending = 1
+        AND token.revoked_at IS NULL AND token.expires_at > ?
+      LIMIT 1
+    `).bind(orderId, now).first();
+    if (!concurrent) throw error;
+    return jsonResponse({
+      orderId,
+      action,
+      purpose: "email",
+      expiresAt: Number(concurrent.expires_at),
+      customerNotificationQueued: true,
+      duplicate: true
+    });
+  }
+  if (Number(results[0]?.meta?.changes || 0) !== 1 || Number(results[1]?.meta?.changes || 0) !== 1) {
     throw httpError(409, "order_status_reissue_raced", "Status access changed. Refresh before trying again.");
   }
   ctx?.waitUntil(processCommerceOutbox(env, outboxId));
-  return jsonResponse({ orderId, action, purpose: "email", expiresAt, customerNotificationQueued: true });
+  return jsonResponse({ orderId, action, purpose: "email", expiresAt, customerNotificationQueued: true, duplicate: false });
+}
+
+export async function manageOperationsSubscriptionAccess(request, env, subscriptionId, ctx) {
+  await requireOperator(request, env);
+  validateId(subscriptionId, "subscription");
+  const input = await readJson(request);
+  const action = String(input?.action || "").trim().toLowerCase();
+  if (!new Set(["reissue", "revoke"]).has(action)) {
+    throw httpError(400, "invalid_subscription_access_action", "Choose reissue or revoke.");
+  }
+  const now = Date.now();
+  const subscription = await env.DB.prepare(`
+    SELECT id, status, manage_token_hash, manage_token_issued_at, manage_token_expires_at,
+      manage_token_revoked_at, customer_email_cipher, customer_email_iv, pii_key_version
+    FROM subscriptions WHERE id = ?
+  `).bind(subscriptionId).first();
+  if (!subscription) throw httpError(404, "subscription_not_found", "Subscription not found.");
+
+  if (action === "revoke") {
+    const results = await env.DB.batch([
+      env.DB.prepare(`
+        UPDATE commerce_outbox
+        SET status = 'cancelled', next_attempt_at = ?, last_error_code = 'subscription_manage_reissue_revoked'
+        WHERE capability_kind = 'subscription_manage'
+          AND capability_token_id IN (
+            SELECT id FROM subscription_manage_token_reissues
+            WHERE subscription_id = ? AND status = 'pending'
+          ) AND status IN ('pending', 'sending', 'failed')
+      `).bind(now, subscriptionId),
+      env.DB.prepare(`
+        UPDATE subscription_manage_token_reissues
+        SET status = 'revoked', revoked_at = ?, updated_at = ?
+        WHERE subscription_id = ? AND status = 'pending'
+      `).bind(now, now, subscriptionId),
+      env.DB.prepare(`
+        UPDATE subscriptions SET manage_token_revoked_at = ?, updated_at = ?
+        WHERE id = ? AND manage_token_revoked_at IS NULL
+      `).bind(now, now, subscriptionId),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'subscription.manage_access_revoked', 'subscription', ?, ?, ?)
+      `).bind(crypto.randomUUID(), subscriptionId, JSON.stringify({
+        subscriptionStatus: subscription.status,
+        pendingDeliveryCancelled: true,
+        secretExposed: false
+      }), now)
+    ]);
+    return jsonResponse({
+      subscriptionId,
+      action,
+      revoked: Number(results[2]?.meta?.changes || 0),
+      cancelledPending: Number(results[1]?.meta?.changes || 0)
+    });
+  }
+
+  if (!["active", "paused", "past_due"].includes(subscription.status)) {
+    throw httpError(409, "subscription_manage_reissue_forbidden", "Management access cannot be reissued for a cancelled or ended subscription.");
+  }
+  let pending = await env.DB.prepare(`
+    SELECT reissue.id, reissue.candidate_expires_at, outbox.id AS outbox_id,
+      outbox.status AS outbox_status, outbox.kind AS outbox_kind,
+      outbox.attempts AS outbox_attempts, outbox.last_error_code AS outbox_error_code,
+      outbox.created_at AS outbox_created_at
+    FROM subscription_manage_token_reissues reissue
+    LEFT JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+      AND outbox.capability_kind = 'subscription_manage'
+    WHERE reissue.subscription_id = ? AND reissue.status = 'pending'
+    LIMIT 1
+  `).bind(subscriptionId).first();
+  if (pending && (Number(pending.candidate_expires_at) <= now || !pending.outbox_id)) {
+    await env.DB.batch([
+      env.DB.prepare(`
+        UPDATE commerce_outbox SET status = 'cancelled', last_error_code = 'subscription_manage_reissue_expired'
+        WHERE capability_kind = 'subscription_manage' AND capability_token_id = ?
+          AND status IN ('pending', 'sending', 'failed')
+      `).bind(pending.id),
+      env.DB.prepare(`
+        UPDATE subscription_manage_token_reissues
+        SET status = 'expired', revoked_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'pending'
+      `).bind(now, now, pending.id)
+    ]);
+    pending = null;
+  }
+  if (pending) {
+    let requeued = false;
+    if (pending.outbox_status === "failed") {
+      const incidentId = notificationIncidentId("commerce", pending.outbox_id);
+      const resolutionId = notificationResolutionId("commerce", pending.outbox_id);
+      const retry = await env.DB.batch([
+        terminalNotificationIncidentStatement(env.DB, {
+          queue: "commerce",
+          outboxId: pending.outbox_id,
+          kind: pending.outbox_kind,
+          attempts: pending.outbox_attempts,
+          errorCode: pending.outbox_error_code || "legacy_terminal_failure",
+          queuedAt: pending.outbox_created_at,
+          terminalAt: now
+        }),
+        env.DB.prepare(`
+          UPDATE commerce_outbox SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error_code = NULL
+          WHERE id = ? AND capability_token_id = ? AND capability_kind = 'subscription_manage'
+            AND status = 'failed'
+            AND EXISTS (SELECT 1 FROM audit_events WHERE id = ? AND action = ?)
+            AND NOT EXISTS (SELECT 1 FROM audit_events WHERE id = ? AND action = ?)
+        `).bind(
+          now, pending.outbox_id, pending.id,
+          incidentId, NOTIFICATION_TERMINAL_ACTION, resolutionId, NOTIFICATION_RESOLVED_ACTION
+        ),
+        env.DB.prepare(`
+          INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+          SELECT ?, 'operator:route-desk', 'subscription.manage_access_reissue_retry_queued', 'subscription', ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM commerce_outbox WHERE id = ? AND status = 'pending' AND next_attempt_at = ?)
+          ON CONFLICT(id) DO NOTHING
+        `).bind(
+          `subscription:manage-reissue-retry:${pending.outbox_id}`,
+          subscriptionId,
+          JSON.stringify({ outboxId: pending.outbox_id, secretExposed: false }),
+          now,
+          pending.outbox_id,
+          now
+        )
+      ]);
+      requeued = Number(retry[1]?.meta?.changes || 0) === 1;
+      if (!requeued) {
+        const resolved = await env.DB.prepare("SELECT 1 AS found FROM audit_events WHERE id = ? AND action = ?")
+          .bind(resolutionId, NOTIFICATION_RESOLVED_ACTION).first();
+        if (resolved) throw httpError(409, "notification_already_resolved", "That delivery incident was manually resolved. Revoke the staged link before issuing another.");
+        throw httpError(409, "notification_changed", "That staged delivery changed. Refresh the desk.");
+      }
+    }
+    if (pending.outbox_status === "pending" || requeued) ctx?.waitUntil(processCommerceOutbox(env, pending.outbox_id));
+    return jsonResponse({
+      subscriptionId,
+      action,
+      expiresAt: Number(pending.candidate_expires_at),
+      customerNotificationQueued: true,
+      duplicate: true
+    });
+  }
+
+  const email = await decryptText(
+    subscription.customer_email_cipher,
+    subscription.customer_email_iv,
+    piiKeyForVersion(env, subscription.pii_key_version),
+    `subscription:${subscriptionId}:email`
+  );
+  if (!email || email === "redacted@example.invalid") {
+    throw httpError(409, "subscription_email_unavailable", "The retained subscription email is unavailable. Do not issue a replacement link.");
+  }
+  const candidateToken = `smt_${randomToken()}`;
+  const candidateId = crypto.randomUUID();
+  const outboxId = crypto.randomUUID();
+  const candidateExpiresAt = now + SUBSCRIPTION_MANAGE_TOKEN_TTL_MS;
+  const publicOrigin = validatedPublicOrigin(env.PUBLIC_ORIGIN);
+  const manageUrl = `${publicOrigin}/subscription.html#token=${encodeURIComponent(candidateToken)}`;
+  const payload = await encryptText(JSON.stringify({
+    template: "snus-subscription-management-link",
+    email,
+    subscriptionReference: `MONTHLY-${subscriptionId.replace(/-/g, "").slice(0, 10).toUpperCase()}`,
+    manageUrl,
+    message: "A replacement subscription-management link was requested by support. Your previous link remains unchanged until this message is accepted for delivery."
+  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
+  try {
+    const results = await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO subscription_manage_token_reissues (
+          id, subscription_id, prior_token_hash, prior_issued_at, prior_expires_at,
+          prior_revoked_at, candidate_token_hash, candidate_issued_at,
+          candidate_expires_at, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      `).bind(
+        candidateId, subscriptionId, subscription.manage_token_hash,
+        subscription.manage_token_issued_at, subscription.manage_token_expires_at,
+        subscription.manage_token_revoked_at, await sha256(candidateToken), now,
+        candidateExpiresAt, now, now
+      ),
+      env.DB.prepare(`
+        INSERT INTO commerce_outbox (
+          id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+          status, attempts, next_attempt_at, created_at, capability_token_id, capability_kind
+        ) VALUES (?, ?, 'subscription_manage_link', ?, ?, ?, 'pending', 0, ?, ?, ?, 'subscription_manage')
+      `).bind(
+        outboxId, `${subscriptionId}:manage-reissue:${outboxId}`,
+        payload.cipher, payload.iv, Number(env.PII_KEY_VERSION || 1), now, now, candidateId
+      ),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        VALUES (?, 'operator:route-desk', 'subscription.manage_access_reissue_queued', 'subscription', ?, ?, ?)
+      `).bind(crypto.randomUUID(), subscriptionId, JSON.stringify({
+        outboxId,
+        expiresAt: candidateExpiresAt,
+        priorAccessState: subscription.manage_token_revoked_at ? "revoked" : Number(subscription.manage_token_expires_at) <= now ? "expired" : "active",
+        secretExposed: false
+      }), now)
+    ]);
+    if (Number(results[0]?.meta?.changes || 0) !== 1 || Number(results[1]?.meta?.changes || 0) !== 1) {
+      throw httpError(409, "subscription_manage_reissue_raced", "Management access changed. Refresh before trying again.");
+    }
+  } catch (error) {
+    const concurrent = await env.DB.prepare(`
+      SELECT reissue.candidate_expires_at, outbox.id AS outbox_id
+      FROM subscription_manage_token_reissues reissue
+      JOIN commerce_outbox outbox ON outbox.capability_token_id = reissue.id
+        AND outbox.capability_kind = 'subscription_manage'
+      WHERE reissue.subscription_id = ? AND reissue.status = 'pending'
+      LIMIT 1
+    `).bind(subscriptionId).first();
+    if (!concurrent) throw error;
+    return jsonResponse({
+      subscriptionId,
+      action,
+      expiresAt: Number(concurrent.candidate_expires_at),
+      customerNotificationQueued: true,
+      duplicate: true
+    });
+  }
+  ctx?.waitUntil(processCommerceOutbox(env, outboxId));
+  return jsonResponse({
+    subscriptionId,
+    action,
+    expiresAt: candidateExpiresAt,
+    customerNotificationQueued: true,
+    duplicate: false
+  });
+}
+
+export async function reassignDeliveryRoute(request, env, deliveryId, ctx) {
+  await requireOperator(request, env);
+  validateId(deliveryId, "delivery");
+  const input = await readJson(request);
+  const toSlotId = String(input?.toSlotId || "").trim();
+  const reasonCode = String(input?.reasonCode || "").trim().toLowerCase();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const idempotencyKey = String(input?.idempotencyKey || "").trim().toLowerCase();
+  if (input?.confirmed !== true) {
+    throw httpError(400, "route_reassignment_confirmation_required", "Confirm the evidenced route move before continuing.");
+  }
+  if (!/^[A-Za-z0-9._:-]{2,80}$/.test(toSlotId)) {
+    throw httpError(400, "route_reassignment_slot_invalid", "Choose a valid replacement route slot.");
+  }
+  if (!/^[a-z0-9][a-z0-9._:-]{2,79}$/.test(reasonCode)) {
+    throw httpError(400, "route_reassignment_reason_invalid", "Enter a stable route-unavailability reason code between 3 and 80 characters.");
+  }
+  if (evidenceRef.length < 8 || evidenceRef.length > 200) {
+    throw httpError(400, "route_reassignment_evidence_required", "Attach the reviewed route-unavailability evidence reference.");
+  }
+  if (!/^[a-z0-9][a-z0-9._:-]{11,99}$/.test(idempotencyKey)) {
+    throw httpError(400, "route_reassignment_idempotency_required", "Use a stable 12–100 character route-move idempotency key.");
+  }
+
+  const recordedAt = Date.now();
+  const existing = await env.DB.prepare(`
+    SELECT id, payload_digest, delivery_id, from_slot_id, to_slot_id, occurred_at, recorded_at
+    FROM delivery_route_reassignments WHERE idempotency_key = ?
+  `).bind(idempotencyKey).first();
+  const occurredAt = input?.occurredAt == null ? Number(existing?.occurred_at || recordedAt) : parseTimestamp(input.occurredAt);
+  if (!existing && (occurredAt < recordedAt - 24 * 60 * 60 * 1000 || occurredAt > recordedAt + 5 * 60 * 1000)) {
+    throw httpError(400, "route_reassignment_occurrence_invalid", "Record the route move within 24 hours of the operational event and not in the future.");
+  }
+  const canonical = JSON.stringify({ deliveryId, toSlotId, reasonCode, evidenceRef, occurredAt });
+  const payloadDigest = await sha256(canonical);
+  if (existing) {
+    if (existing.delivery_id !== deliveryId || existing.to_slot_id !== toSlotId || existing.payload_digest !== payloadDigest) {
+      throw httpError(409, "route_reassignment_idempotency_conflict", "That idempotency key already records a different route move.");
+    }
+    return jsonResponse({
+      recorded: false,
+      duplicate: true,
+      reassignmentId: existing.id,
+      deliveryId,
+      fromSlotId: existing.from_slot_id,
+      toSlotId: existing.to_slot_id,
+      recordedAt: existing.recorded_at
+    });
+  }
+
+  const current = await env.DB.prepare(`
+    SELECT delivery.id, delivery.order_id, delivery.status AS delivery_status,
+      delivery.route_slot_id, delivery.assigned_employee_ref, delivery.scheduled_at,
+      orders.status AS order_status, orders.checkout_id, orders.subscription_id,
+      orders.recipient_name_cipher, orders.recipient_name_iv,
+      orders.customer_email_cipher, orders.customer_email_iv, orders.pii_key_version,
+      checkout.delivery_zone_id AS checkout_zone_id,
+      subscription.delivery_zone_id AS subscription_zone_id,
+      source_slot.status AS source_slot_status, source_slot.starts_at AS source_starts_at,
+      source_reservation.id AS source_reservation_id, source_reservation.checkout_id AS reservation_checkout_id,
+      source_reservation.renewal_attempt_id AS reservation_renewal_attempt_id
+    FROM deliveries delivery
+    JOIN orders ON orders.id = delivery.order_id
+    LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
+    LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
+    JOIN delivery_route_slots source_slot ON source_slot.id = delivery.route_slot_id
+    JOIN delivery_route_reservations source_reservation
+      ON source_reservation.delivery_id = delivery.id
+      AND source_reservation.order_id = orders.id
+      AND source_reservation.slot_id = source_slot.id
+      AND source_reservation.status = 'confirmed'
+    WHERE delivery.id = ?
+  `).bind(deliveryId).first();
+  if (!current) {
+    throw httpError(409, "route_reassignment_unavailable", "This delivery no longer has one confirmed route reservation to move.");
+  }
+  const statePairAllowed =
+    (current.delivery_status === "pending" && current.order_status === "paid_pending_review") ||
+    (current.delivery_status === "scheduled" && current.order_status === "scheduled");
+  if (!statePairAllowed || !["open", "closed"].includes(current.source_slot_status) || Number(current.source_starts_at) <= recordedAt) {
+    throw httpError(409, "route_reassignment_unavailable", "Only a paid, pre-dispatch delivery on a future route can be moved.");
+  }
+  if (current.route_slot_id === toSlotId) {
+    throw httpError(409, "route_reassignment_same_slot", "Choose a different replacement route slot.");
+  }
+  const zoneId = current.checkout_zone_id || current.subscription_zone_id;
+  if (!zoneId) throw httpError(409, "route_reassignment_zone_unavailable", "The paid delivery has no authoritative service zone.");
+  const target = await env.DB.prepare(`
+    SELECT slot.id, slot.zone_id, slot.starts_at, slot.ends_at, slot.cutoff_at,
+      slot.assigned_employee_ref, slot.stop_capacity, zone.delivery_day
+    FROM delivery_route_slots slot
+    JOIN delivery_zones zone ON zone.id = slot.zone_id
+    JOIN retail_locations location ON location.id = zone.retail_location_id
+    WHERE slot.id = ? AND slot.zone_id = ? AND slot.status = 'open'
+      AND zone.postal_code GLOB '803[0-9][0-9]'
+      AND slot.cutoff_at > ? AND slot.starts_at > ? AND slot.ends_at <= ?
+      AND zone.status = 'active' AND zone.effective_at <= ?
+      AND (zone.expires_at IS NULL OR zone.expires_at > slot.ends_at)
+      AND location.status = 'active' AND location.license_expires_at > slot.ends_at
+      AND location.delivery_permit_expires_at > slot.ends_at
+      AND (SELECT COUNT(*) FROM compliance_controls control
+        WHERE control.control IN ('state_retail_license', 'delivery_permit', 'service_zone')
+          AND control.approved = 1 AND control.approved_at <= slot.starts_at
+          AND (control.expires_at IS NULL OR control.expires_at > slot.ends_at)) = 3
+      AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
+        WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
+  `).bind(
+    toSlotId, zoneId,
+    recordedAt + 15 * 60 * 1000, recordedAt + 15 * 60 * 1000,
+    recordedAt + OPERATING_HORIZON_MS, recordedAt
+  ).first();
+  if (!target) {
+    throw httpError(409, "route_reassignment_target_unavailable", "Choose an open, compatible future Boulder route with available capacity.");
+  }
+  const targetEmployeeRef = validateEmployeeRef(target.assigned_employee_ref, env);
+
+  let outboxId = null;
+  let outboxSubjectRef = null;
+  let encryptedNotification = null;
+  const currentKeyVersion = Number(env.PII_KEY_VERSION);
+  if (current.delivery_status === "scheduled") {
+    const orderKey = piiKeyForVersion(env, current.pii_key_version);
+    const [recipientName, email] = await Promise.all([
+      decryptOptional(current.recipient_name_cipher, current.recipient_name_iv, orderKey, `order:${current.order_id}:recipient-name`),
+      decryptOptional(current.customer_email_cipher, current.customer_email_iv, orderKey, `order:${current.order_id}:email`)
+    ]);
+    if (!recipientName || !email) {
+      throw httpError(409, "delivery_contact_unavailable", "Customer contact details are unavailable. Reconcile this order before moving its scheduled route.");
+    }
+    outboxId = crypto.randomUUID();
+    outboxSubjectRef = `${deliveryId}:route-reassigned:${idempotencyKey}`;
+    encryptedNotification = await encryptText(JSON.stringify({
+      template: "snus-delivery-update",
+      email,
+      recipientName,
+      orderReference: publicOrderReference(current.order_id),
+      deliveryStatus: "scheduled",
+      scheduledAt: Number(target.starts_at),
+      deliveryDay: target.delivery_day || null,
+      message: `Your attended delivery was moved to ${new Intl.DateTimeFormat("en-US", { timeZone: "America/Denver", dateStyle: "full", timeStyle: "short" }).format(new Date(Number(target.starts_at)))} Mountain Time. The verified recipient must be present with government ID.`
+    }), piiKeyForVersion(env, currentKeyVersion), `commerce-outbox:${outboxId}`);
+  }
+
+  const reassignmentId = crypto.randomUUID();
+  const replacementReservationId = crypto.randomUUID();
+  const statements = [
+    env.DB.prepare(`
+      UPDATE delivery_route_reservations SET status = 'cancelled', updated_at = ?
+      WHERE id = ? AND delivery_id = ? AND order_id = ? AND slot_id = ? AND status = 'confirmed'
+    `).bind(recordedAt, current.source_reservation_id, deliveryId, current.order_id, current.route_slot_id),
+    env.DB.prepare(`
+      INSERT INTO delivery_route_reservations (
+        id, slot_id, checkout_id, renewal_attempt_id, order_id, delivery_id,
+        status, hold_expires_at, created_at, updated_at
+      )
+      SELECT ?, ?, checkout_id, renewal_attempt_id, order_id, delivery_id,
+        'confirmed', ?, ?, ?
+      FROM delivery_route_reservations
+      WHERE id = ? AND status = 'cancelled' AND order_id = ? AND delivery_id = ?
+    `).bind(
+      replacementReservationId, target.id, Number(target.starts_at), recordedAt, recordedAt,
+      current.source_reservation_id, current.order_id, deliveryId
+    ),
+    env.DB.prepare(`
+      UPDATE deliveries
+      SET route_slot_id = ?,
+        assigned_employee_ref = CASE WHEN status = 'scheduled' THEN ? ELSE NULL END,
+        scheduled_at = CASE WHEN status = 'scheduled' THEN ? ELSE NULL END,
+        updated_at = ?
+      WHERE id = ? AND order_id = ? AND route_slot_id = ? AND status = ?
+        AND EXISTS (
+          SELECT 1 FROM delivery_route_reservations reservation
+          WHERE reservation.id = ? AND reservation.delivery_id = deliveries.id
+            AND reservation.slot_id = ? AND reservation.status = 'confirmed'
+        )
+    `).bind(
+      target.id, targetEmployeeRef, Number(target.starts_at), recordedAt,
+      deliveryId, current.order_id, current.route_slot_id, current.delivery_status,
+      replacementReservationId, target.id
+    ),
+    env.DB.prepare(`
+      INSERT INTO delivery_route_reassignments (
+        id, idempotency_key, payload_digest, order_id, delivery_id,
+        from_reservation_id, to_reservation_id, from_slot_id, to_slot_id,
+        reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'operator:route-desk', ?, ?)
+    `).bind(
+      reassignmentId, idempotencyKey, payloadDigest, current.order_id, deliveryId,
+      current.source_reservation_id, replacementReservationId, current.route_slot_id, target.id,
+      reasonCode, evidenceRef, occurredAt, recordedAt
+    ),
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      VALUES (?, 'operator:route-desk', 'delivery.route_reassigned', 'order', ?, ?, ?)
+    `).bind(crypto.randomUUID(), current.order_id, JSON.stringify({
+      reassignmentId,
+      deliveryId,
+      fromSlotId: current.route_slot_id,
+      toSlotId: target.id,
+      fromEmployeeRef: current.assigned_employee_ref || null,
+      toEmployeeRef: targetEmployeeRef,
+      reasonCode,
+      evidenceRef,
+      scheduledAt: current.delivery_status === "scheduled" ? Number(target.starts_at) : null
+    }), recordedAt)
+  ];
+  if (outboxId && outboxSubjectRef && encryptedNotification) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO commerce_outbox (
+        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+        status, attempts, next_attempt_at, created_at
+      ) VALUES (?, ?, 'delivery_update', ?, ?, ?, 'pending', 0, ?, ?)
+    `).bind(
+      outboxId, outboxSubjectRef, encryptedNotification.cipher, encryptedNotification.iv,
+      currentKeyVersion, recordedAt, recordedAt
+    ));
+  }
+
+  try {
+    const results = await env.DB.batch(statements);
+    if (results.slice(0, 4).some((result) => Number(result?.meta?.changes || 0) !== 1)) {
+      throw httpError(409, "route_reassignment_changed", "The route assignment changed. Refresh the route desk before trying again.");
+    }
+  } catch (error) {
+    if (/delivery_route_reassignments\.idempotency_key|uq_route_reassignment_idempotency/i.test(String(error?.message || error))) {
+      const raced = await env.DB.prepare(`
+        SELECT id, payload_digest, delivery_id, from_slot_id, to_slot_id, recorded_at
+        FROM delivery_route_reassignments WHERE idempotency_key = ?
+      `).bind(idempotencyKey).first();
+      if (raced?.payload_digest === payloadDigest && raced.delivery_id === deliveryId && raced.to_slot_id === toSlotId) {
+        return jsonResponse({
+          recorded: false,
+          duplicate: true,
+          reassignmentId: raced.id,
+          deliveryId,
+          fromSlotId: raced.from_slot_id,
+          toSlotId: raced.to_slot_id,
+          recordedAt: raced.recorded_at
+        });
+      }
+      throw httpError(409, "route_reassignment_idempotency_conflict", "That idempotency key already records a different route move.");
+    }
+    if (/route_capacity_unavailable|uq_active_route_reservation|uq_route_reservation_(?:checkout|renewal)_slot/i.test(String(error?.message || error))) {
+      throw httpError(409, "route_reassignment_target_unavailable", "The replacement route changed or no longer has capacity. Refresh and choose another route.");
+    }
+    if (/route_reassignment_invalid|route_reservation_transition_invalid/i.test(String(error?.message || error))) {
+      throw httpError(409, "route_reassignment_changed", "The route assignment changed. Refresh the route desk before trying again.");
+    }
+    throw error;
+  }
+
+  if (outboxId) ctx?.waitUntil(processCommerceOutbox(env, outboxId));
+  return jsonResponse({
+    recorded: true,
+    duplicate: false,
+    reassignmentId,
+    deliveryId,
+    fromSlotId: current.route_slot_id,
+    toSlotId: target.id,
+    assignedEmployeeRef: current.delivery_status === "scheduled" ? targetEmployeeRef : null,
+    scheduledAt: current.delivery_status === "scheduled" ? Number(target.starts_at) : null,
+    customerNotificationQueued: Boolean(outboxId),
+    recordedAt
+  }, 201);
 }
 
 export async function transitionDelivery(request, env, deliveryId, ctx) {

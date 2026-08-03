@@ -38,27 +38,76 @@ test("the hosted Drizzle journal covers every checked-in migration in order", ()
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 31);
+  assert.equal(migrations.length, 36);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 41);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 45);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.equal(database.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").get().commerce_paused, 1);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_order_status_token_hash' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_order_status_token_pending_email' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_commerce_outbox_capability_token' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_payment_events_due'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'idx_subscriptions_manage_token_expiry'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_invite_code_hmac'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_member_payable'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_member_active'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_delivery_zone_boulder_insert'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_waitlist_boulder_insert'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'inventory_lot_receipts'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_slot_transitions'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_reassignments'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'provider_probe_results'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'provider_webhook_signature_verifications'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'subscription_renewal_attempts'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'subscription_renewal_inventory_reservations'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'checkout_exception_financials'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'checkout_exception_financial_events'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_checkout_exception_financial_update_evidenced'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'subscription_manage_token_reissues'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_subscription_manage_reissue_pending'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_commerce_outbox_capability_insert_valid'").get()?.ok, 1);
   database.close();
+});
+
+test("Boulder boundary migration refuses active out-of-area state and guards future writes", () => {
+  const legacy = createMigratedD1({ through: "0030_bound_member_consent_and_grants.sql" }).native;
+  legacy.exec(`
+    INSERT INTO retail_locations VALUES (
+      'location_boundary', 'Snus Supply', 'active', 'license_ref', 9999999999999,
+      'permit_ref', 9999999999999, 1, 1
+    );
+    INSERT INTO delivery_zones VALUES (
+      'zone_denver', 'location_boundary', '80202', 'Denver', 'zone-v1', 'active',
+      'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL
+    );
+  `);
+  assert.throws(
+    () => applyD1Migrations(legacy, { after: "0030_bound_member_consent_and_grants.sql" }),
+    /_0031_boulder_zone_guard|CHECK constraint failed/
+  );
+  assert.equal(legacy.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_%_boulder_%'").get().count, 0);
+  legacy.close();
+
+  const { native: guarded } = createMigratedD1();
+  guarded.exec(`
+    INSERT INTO retail_locations VALUES (
+      'location_guarded', 'Snus Supply', 'active', 'license_ref', 9999999999999,
+      'permit_ref', 9999999999999, 1, 1
+    );
+  `);
+  assert.throws(
+    () => guarded.exec(`
+      INSERT INTO delivery_zones VALUES (
+        'zone_vail', 'location_guarded', '81657', 'Vail', 'zone-v1', 'active',
+        'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL
+      )
+    `),
+    /delivery_zone_not_boulder/
+  );
+  guarded.close();
 });
 
 test("precharge migration refuses legacy subscriptions that could still collect automatically", () => {
@@ -225,7 +274,7 @@ test("subscription migration preserves a historical order, item, and delivery wi
     INSERT INTO delivery_zones (
       id, retail_location_id, postal_code, locality, zone_version, status, delivery_day, order_cutoff,
       delivery_fee_amount, effective_at, expires_at, created_at, updated_at
-    ) VALUES ('zone_history', 'loc_history', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1);
+    ) VALUES ('zone_history', 'loc_history', '80302', 'Boulder', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1);
     INSERT INTO catalog_skus VALUES (
       'SKU-HISTORY', 'Historic Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
       'authority_ref', 1, 9999999999999, 'distributor_sku', 'txcd_123', 1, 1
@@ -257,7 +306,7 @@ test("subscription migration preserves a historical order, item, and delivery wi
     ) VALUES (
       'order_history', 'checkout_history', 'stripe', 'pi_history123', 'name_cipher', 'name_iv',
       'email_cipher', 'email_iv', 'phone_cipher', 'phone_iv', 'address_cipher', 'address_iv', 1,
-      '80202', 'age_ref_history', 'loc_history', 'paid_pending_review', 1000, 0, 500, 100, 1600,
+      '80302', 'age_ref_history', 'loc_history', 'paid_pending_review', 1000, 0, 500, 100, 1600,
       'usd', 'privacy-2026-08-02', 'terms-2026-08-02', 1, 2, 9999999999999
     );
     INSERT INTO order_items VALUES ('order_history', 'SKU-HISTORY', 'Historic Mint', 1, 1000, 'lot_history');
@@ -286,7 +335,10 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0023_delivery_route_capacity.sql", "0024_inventory_custody_ledger.sql",
     "0025_inventory_receipts_and_route_lifecycle.sql", "0026_provider_runtime_probe.sql",
     "0027_emergency_commerce_pause.sql", "0028_subscription_precharge_capacity.sql",
-    "0029_private_member_checkout.sql", "0030_bound_member_consent_and_grants.sql"
+    "0029_private_member_checkout.sql", "0030_bound_member_consent_and_grants.sql",
+    "0031_boulder_service_boundary.sql", "0032_evidenced_route_reassignment.sql",
+    "0033_unmaterialized_exception_financials.sql", "0034_two_phase_order_status_reissue.sql",
+    "0035_two_phase_subscription_manage_reissue.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at
@@ -334,12 +386,35 @@ test("subscription migration preserves a historical order, item, and delivery wi
     VALUES ('status_token_history', 'order_history', 'status_hash_history', 10, 20)
   `).run();
   assert.equal(database.prepare("SELECT purpose FROM order_status_tokens WHERE id = 'status_token_history'").get().purpose, "email");
+  assert.equal(database.prepare("SELECT delivery_pending FROM order_status_tokens WHERE id = 'status_token_history'").get().delivery_pending, 0);
   assert.throws(
     () => database.prepare(`
       INSERT INTO order_status_tokens (id, order_id, token_hash, issued_at, expires_at)
       VALUES ('status_token_duplicate', 'order_history', 'status_hash_history', 10, 20)
     `).run(),
     /UNIQUE constraint failed/
+  );
+  database.prepare(`
+    INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at, delivery_pending)
+    VALUES ('status_email_pending', 'order_history', 'status_pending_hash', 'email', 10, 20, 1)
+  `).run();
+  assert.throws(
+    () => database.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at, delivery_pending)
+      VALUES ('status_email_pending_duplicate', 'order_history', 'status_pending_hash_2', 'email', 10, 20, 1)
+    `).run(),
+    /UNIQUE constraint failed/
+  );
+  assert.throws(
+    () => database.prepare(`
+      INSERT INTO order_status_tokens (id, order_id, token_hash, purpose, issued_at, expires_at, delivery_pending)
+      VALUES ('status_browser_pending', 'order_history', 'status_browser_pending_hash', 'browser', 10, 20, 1)
+    `).run(),
+    /order_status_pending_delivery_requires_email/
+  );
+  assert.throws(
+    () => database.prepare("UPDATE order_status_tokens SET delivery_pending = 1 WHERE id = 'status_token_history'").run(),
+    /order_status_delivery_pending_reopen_forbidden/
   );
   assert.throws(
     () => database.prepare(`
@@ -538,7 +613,7 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   const { native: database } = createMigratedD1();
   database.exec(`
     INSERT INTO retail_locations VALUES ('loc_1', 'Snus Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
-    INSERT INTO delivery_zones VALUES ('zone_1', 'loc_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL);
+    INSERT INTO delivery_zones VALUES ('zone_1', 'loc_1', '80302', 'Boulder', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL);
     INSERT INTO catalog_skus (
       sku, display_name, brand, country_of_manufacture, product_class, flavor, format,
       strength_mg, pouches_per_can, max_quantity, active, marketing_authority_ref,
@@ -814,7 +889,7 @@ function seedCheckoutInvariantBase(database) {
       'permit_ref', 9999999999999, 1, 1
     );
     INSERT INTO delivery_zones VALUES (
-      'zone_invariants', 'loc_invariants', '80202', 'Denver', 'zone-v1', 'active',
+      'zone_invariants', 'loc_invariants', '80302', 'Boulder', 'zone-v1', 'active',
       'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, 'price_deliveryMonthly'
     );
   `);

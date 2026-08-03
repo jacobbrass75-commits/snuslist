@@ -1,7 +1,7 @@
 {
   "name": "Snus Supply",
   "short_name": "Snus Supply",
-  "description": "A Colorado availability list and local-delivery concept for verified adults 21+.",
+  "description": "A private, 100-person Boulder availability club and attended local-delivery service for verified adults 21+.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

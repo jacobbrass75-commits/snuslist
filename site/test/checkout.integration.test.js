@@ -5,6 +5,7 @@ import { encryptText, hmac, hmacText, sha256 } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
 import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../worker/provider-readiness.js";
+import { processCommerceOutbox } from "../worker/notifications.js";
 
 const ORIGIN = "https://shop.example.com";
 
@@ -128,7 +129,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
       age_attested_at, consent_version, consent_at, unsubscribe_token_hash,
       confirmed_at, status, created_at, updated_at
     ) VALUES (
-      'member_checkout', ?, 1, 1, 1, 'cipher', 'iv', '80202', '["mint"]', 'drops',
+      'member_checkout', ?, 1, 1, 1, 'cipher', 'iv', '80302', '["mint"]', 'drops',
       ?, 'checkout-test-campaign', ?, ?, ?, ?, ?, 'unsubscribe-checkout-member',
       ?, 'active', ?, ?
     )
@@ -323,6 +324,22 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   native.prepare("UPDATE site_settings SET commerce_paused = 0 WHERE id = 1").run();
   native.prepare("UPDATE inventory_lots SET quantity_available = 5 WHERE id IN ('lot_bad', 'lot_bad_sku')").run();
 
+  const validInviteStatus = await callApi(worker, env, "/api/v1/member-invites/status", {
+    method: "POST", body: { memberInvite }
+  });
+  assert.equal(validInviteStatus.status, 200);
+  assert.deepEqual(await validInviteStatus.json(), { valid: true });
+  const forgedInviteStatus = await callApi(worker, env, "/api/v1/member-invites/status", {
+    method: "POST", body: { memberInvite: "f".repeat(64) }
+  });
+  assert.deepEqual(await forgedInviteStatus.json(), { valid: false });
+  native.prepare("UPDATE waitlist_members SET invite_expires_at = ? WHERE id = 'member_checkout'").run(now - 1);
+  const expiredInviteStatus = await callApi(worker, env, "/api/v1/member-invites/status", {
+    method: "POST", body: { memberInvite }
+  });
+  assert.deepEqual(await expiredInviteStatus.json(), { valid: false });
+  native.prepare("UPDATE waitlist_members SET invite_expires_at = ? WHERE id = 'member_checkout'").run(now + 7 * 24 * 60 * 60 * 1000);
+
   const missingBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: {} });
   assert.equal(missingBotCheck.status, 400);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_flows").get().count, 0);
@@ -369,9 +386,9 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     phone: "303-555-0199",
     line1: "123 Main Street",
     line2: "4B",
-    city: "Denver",
+    city: "Boulder",
     state: "CO",
-    postalCode: "80202",
+    postalCode: "80302",
     country: "US",
     acceptPolicies: true,
     privacyPolicyVersion: "privacy-2026-08-02",
@@ -405,7 +422,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(delivery.route.scheduledStart, now + 2 * 24 * 60 * 60 * 1000);
   assert.equal(delivery.route.scheduledEnd, now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000);
   assert.deepEqual(delivery.normalizedAddress, {
-    line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US"
+    line1: "123 Main Street", line2: "4B", city: "Boulder", state: "CO", postalCode: "80302", country: "US"
   });
   assert.equal(providerState.addressCalls, 2);
   const reusedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
@@ -465,19 +482,58 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     recurringConsent: false,
     subscriptionTermsVersion: null
   };
-  const retryFlow = native.prepare("SELECT id, expires_at FROM checkout_flows WHERE id = ?").get(flowId);
+  providerState.ageResponseStatus = 503;
+  const ambiguousAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
+  assert.equal(ambiguousAgeStart.status, 503);
+  assert.equal((await ambiguousAgeStart.json()).error, "age_provider_reconciliation_pending");
+  const ambiguousAgeRetry = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
+  assert.equal(ambiguousAgeRetry.status, 409);
+  assert.equal((await ambiguousAgeRetry.json()).error, "age_verification_pending");
+  assert.equal(providerState.ageCalls, 1);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, failure_code FROM verification_grants
+    WHERE flow_id = ? AND kind = 'age' ORDER BY rowid DESC LIMIT 1
+  `).get(flowId) }, { status: "pending", failure_code: "provider_http_503" });
   native.prepare(`
-    INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, failure_code, expires_at)
-    VALUES ('old-failed-age-grant', ?, 'age', 'age-test', 'age_old_failed', 'failed', 'provider_retry', ?)
-  `).run(retryFlow.id, retryFlow.expires_at);
-  const ageStartResponse = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
+    UPDATE verification_grants SET expires_at = ?
+    WHERE flow_id = ? AND kind = 'age' AND status = 'pending'
+  `).run(now - 1, flowId);
+  providerState.ageResponseStatus = null;
+  const retryFlow = native.prepare("SELECT id, expires_at FROM checkout_flows WHERE id = ?").get(flowId);
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const historicalFlowId = crypto.randomUUID();
+    native.prepare(`
+      INSERT INTO checkout_flows (id, member_id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
+      VALUES (?, 'member_checkout', ?, 'expired', ?, ?, ?)
+    `).run(historicalFlowId, `historical-age-flow-${attempt}`, now - 1000, now - 1000, retryFlow.expires_at);
+    native.prepare(`
+      INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, failure_code, expires_at)
+      VALUES (?, ?, 'age', 'age-test', ?, 'failed', 'provider_retry', ?)
+    `).run(`old-failed-age-grant-${attempt}`, historicalFlowId, `age_old_failed_${attempt}`, retryFlow.expires_at);
+  }
+  let markAgeStarted;
+  let releaseAgeProvider;
+  providerState.ageStarted = new Promise((resolve) => { markAgeStarted = resolve; });
+  providerState.markAgeStarted = markAgeStarted;
+  providerState.ageRelease = new Promise((resolve) => { releaseAgeProvider = resolve; });
+  const ageStartPromise = callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
+  await providerState.ageStarted;
+  const concurrentAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
+  assert.equal(concurrentAgeStart.status, 409);
+  assert.equal((await concurrentAgeStart.json()).error, "age_verification_pending");
+  assert.equal(providerState.ageCalls, 2);
+  releaseAgeProvider();
+  const ageStartResponse = await ageStartPromise;
   assert.equal(ageStartResponse.status, 201);
   const ageStart = await ageStartResponse.json();
   assert.equal(ageStart.url, "https://age.example.test/verify/session_123");
   assert.ok(providerState.ageState);
+  assert.equal(providerState.ageIdempotencyKey, providerState.ageRequest.idempotencyKey);
+  assert.match(providerState.ageIdempotencyKey, /^[0-9a-f-]{36}$/i);
   const duplicateAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
   assert.equal(duplicateAgeStart.status, 409);
   assert.equal((await duplicateAgeStart.json()).error, "age_verification_pending");
+  assert.equal(providerState.ageCalls, 2);
 
   const ageEvent = JSON.stringify({
     providerRef: "age_ref_123",
@@ -496,6 +552,15 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     body: ageEvent
   }), env, testContext());
   assert.equal(ageWebhook.status, 200);
+  const budgetedAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
+  assert.equal(budgetedAgeStart.status, 429);
+  assert.equal((await budgetedAgeStart.json()).error, "age_verification_limit");
+  assert.equal(providerState.ageCalls, 2);
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM verification_grants grant
+    JOIN checkout_flows flow ON flow.id = grant.flow_id
+    WHERE flow.member_id = 'member_checkout' AND grant.kind = 'age'
+  `).get().count, 6);
 
   const flowStatus = await callApi(worker, env, "/api/v1/checkout/status", { method: "GET", cookie });
   const verifiedFlow = await flowStatus.json();
@@ -508,7 +573,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(typeof verifiedFlow.delivery.expiresAt, "number");
   assert.equal(typeof verifiedFlow.age.expiresAt, "number");
   assert.deepEqual(verifiedFlow.delivery.route, {
-    locality: "Denver",
+    locality: "Boulder",
     deliveryDay: "Friday",
     orderCutoff: "Thursday 5 PM",
     scheduledStart: now + 2 * 24 * 60 * 60 * 1000,
@@ -765,7 +830,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.match(emailStatusToken, /^ost_[A-Za-z0-9_-]{40,100}$/);
   const operatorAlert = providerState.emails.find((email) => email.template === "snus-operator-new-order");
   assert.equal(operatorAlert.email, "operations@example.com");
-  assert.equal(operatorAlert.serviceZip, "80202");
+  assert.equal(operatorAlert.serviceZip, "80302");
 
   const orderResponse = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
   assert.equal(orderResponse.status, 200);
@@ -830,9 +895,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const operationsDetail = await callApi(worker, env, `/api/v1/internal/orders/${orderId}`, { method: "GET", headers: operatorHeaders });
   assert.equal(operationsDetail.status, 200);
   const detail = await operationsDetail.json();
-  const routeSlotId = detail.route.slotId;
+  const originalRouteSlotId = detail.route.slotId;
+  let routeSlotId = originalRouteSlotId;
   assert.deepEqual(detail.recipient, { name: "Ada Lovelace", email: "ada@example.com", phone: "+13035550199" });
-  assert.equal(detail.address.postalCode, "80202");
+  assert.equal(detail.address.postalCode, "80302");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'operations.order_viewed'").get(orderId).count, 1);
 
   native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'delivery_permit'").run();
@@ -857,6 +923,128 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     assigned_employee_ref: "employee_7",
     scheduled_at: now + 2 * 24 * 60 * 60 * 1000
   });
+  const replacementStartsAt = now + 3 * 24 * 60 * 60 * 1000;
+  const replacementRouteSlotId = "route_slot_reassignment_1";
+  native.prepare(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES (?, 'zone_1', ?, ?, ?, 1, 'open', 'employee_8',
+      'replacement-route-evidence-0001', 'replacement-route-slot-0001', ?, ?)
+  `).run(
+    replacementRouteSlotId,
+    replacementStartsAt,
+    replacementStartsAt + 3 * 60 * 60 * 1000,
+    replacementStartsAt - 30 * 60 * 1000,
+    now,
+    now
+  );
+  const originalRoster = env.DELIVERY_EMPLOYEE_REFS;
+  env.DELIVERY_EMPLOYEE_REFS = "employee_8";
+  const financialBeforeRouteMove = { ...native.prepare(`
+    SELECT status, subtotal_amount, discount_amount, delivery_amount, tax_amount,
+      total_amount, refunded_amount FROM orders WHERE id = ?
+  `).get(orderId) };
+  const inventoryBeforeRouteMove = native.prepare(`
+    SELECT id, quantity_available FROM inventory_lots ORDER BY id
+  `).all().map((row) => ({ ...row }));
+  const inventoryReservationsBeforeRouteMove = native.prepare(`
+    SELECT lot_id, quantity, status FROM inventory_reservations
+    WHERE checkout_id = (SELECT checkout_id FROM orders WHERE id = ?) ORDER BY lot_id
+  `).all(orderId).map((row) => ({ ...row }));
+  const routeMoveBody = {
+    toSlotId: replacementRouteSlotId,
+    reasonCode: "driver-unavailable",
+    evidenceRef: "driver-callout-record-0001",
+    idempotencyKey: "route-reassignment-0001",
+    occurredAt: now,
+    confirmed: true
+  };
+  const unauthorizedRouteMove = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/route-reassignments`, {
+    method: "POST", body: routeMoveBody
+  });
+  assert.equal(unauthorizedRouteMove.status, 401);
+  const routeMove = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/route-reassignments`, {
+    method: "POST", headers: operatorHeaders, body: routeMoveBody
+  });
+  assert.equal(routeMove.status, 201, await routeMove.clone().text());
+  const routeMoveResult = await routeMove.json();
+  assert.deepEqual({
+    recorded: routeMoveResult.recorded,
+    duplicate: routeMoveResult.duplicate,
+    fromSlotId: routeMoveResult.fromSlotId,
+    toSlotId: routeMoveResult.toSlotId,
+    assignedEmployeeRef: routeMoveResult.assignedEmployeeRef,
+    scheduledAt: routeMoveResult.scheduledAt,
+    customerNotificationQueued: routeMoveResult.customerNotificationQueued
+  }, {
+    recorded: true,
+    duplicate: false,
+    fromSlotId: originalRouteSlotId,
+    toSlotId: replacementRouteSlotId,
+    assignedEmployeeRef: "employee_8",
+    scheduledAt: replacementStartsAt,
+    customerNotificationQueued: true
+  });
+  const duplicateRouteMove = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/route-reassignments`, {
+    method: "POST", headers: operatorHeaders, body: routeMoveBody
+  });
+  assert.equal(duplicateRouteMove.status, 200);
+  assert.equal((await duplicateRouteMove.json()).duplicate, true);
+  const conflictingRouteMove = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/route-reassignments`, {
+    method: "POST", headers: operatorHeaders,
+    body: { ...routeMoveBody, evidenceRef: "different-driver-evidence-0001" }
+  });
+  assert.equal(conflictingRouteMove.status, 409);
+  assert.deepEqual(native.prepare(`
+    SELECT slot_id, status FROM delivery_route_reservations WHERE delivery_id = ?
+    ORDER BY CASE status WHEN 'cancelled' THEN 0 ELSE 1 END, slot_id
+  `).all(deliveryId).map((row) => ({ ...row })), [
+    { slot_id: originalRouteSlotId, status: "cancelled" },
+    { slot_id: replacementRouteSlotId, status: "confirmed" }
+  ]);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT from_slot_id, to_slot_id, reason_code, evidence_ref, actor_ref
+    FROM delivery_route_reassignments WHERE delivery_id = ?
+  `).get(deliveryId) }, {
+    from_slot_id: originalRouteSlotId,
+    to_slot_id: replacementRouteSlotId,
+    reason_code: "driver-unavailable",
+    evidence_ref: "driver-callout-record-0001",
+    actor_ref: "operator:route-desk"
+  });
+  assert.throws(
+    () => native.prepare("UPDATE delivery_route_reassignments SET evidence_ref = 'rewritten-evidence' WHERE delivery_id = ?").run(deliveryId),
+    /route_reassignment_update_forbidden/
+  );
+  assert.throws(
+    () => native.prepare("DELETE FROM delivery_route_reassignments WHERE delivery_id = ?").run(deliveryId),
+    /route_reassignment_delete_forbidden/
+  );
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, subtotal_amount, discount_amount, delivery_amount, tax_amount,
+      total_amount, refunded_amount FROM orders WHERE id = ?
+  `).get(orderId) }, financialBeforeRouteMove);
+  assert.deepEqual(native.prepare(`
+    SELECT id, quantity_available FROM inventory_lots ORDER BY id
+  `).all().map((row) => ({ ...row })), inventoryBeforeRouteMove);
+  assert.deepEqual(native.prepare(`
+    SELECT lot_id, quantity, status FROM inventory_reservations
+    WHERE checkout_id = (SELECT checkout_id FROM orders WHERE id = ?) ORDER BY lot_id
+  `).all(orderId).map((row) => ({ ...row })), inventoryReservationsBeforeRouteMove);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT route_slot_id, status, assigned_employee_ref, scheduled_at FROM deliveries WHERE id = ?
+  `).get(deliveryId) }, {
+    route_slot_id: replacementRouteSlotId,
+    status: "scheduled",
+    assigned_employee_ref: "employee_8",
+    scheduled_at: replacementStartsAt
+  });
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM commerce_outbox
+    WHERE subject_ref = ? AND kind = 'delivery_update'
+  `).get(`${deliveryId}:route-reassigned:${routeMoveBody.idempotencyKey}`).count, 1);
+  routeSlotId = replacementRouteSlotId;
   const routeCloseBody = {
     action: "close",
     reasonCode: "booking-cutoff",
@@ -888,21 +1076,21 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const earlyStart = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
-    body: { action: "start", employeeRef: "employee_7" }
+    body: { action: "start", employeeRef: "employee_8" }
   });
   assert.equal(earlyStart.status, 409);
   assert.equal((await earlyStart.json()).error, "route_dispatch_window_closed");
-  Date.now = () => Number(detail.route.startsAt) - 45 * 60 * 1000;
+  Date.now = () => replacementStartsAt - 45 * 60 * 1000;
   const beforeCutoffStart = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
-    method: "POST", headers: operatorHeaders, body: { action: "start", employeeRef: "employee_7" }
+    method: "POST", headers: operatorHeaders, body: { action: "start", employeeRef: "employee_8" }
   });
   assert.equal(beforeCutoffStart.status, 409);
   assert.equal((await beforeCutoffStart.json()).error, "route_dispatch_not_ready");
-  Date.now = () => now + 2 * 24 * 60 * 60 * 1000;
+  Date.now = () => replacementStartsAt;
   const start = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
-    body: { action: "start", employeeRef: "employee_7" }
+    body: { action: "start", employeeRef: "employee_8" }
   });
   assert.equal(start.status, 200, await start.clone().text());
   native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'delivery_permit'").run();
@@ -911,7 +1099,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     headers: operatorHeaders,
     body: {
       action: "delivered",
-      employeeRef: "employee_7",
+      employeeRef: "employee_8",
       idTypeChecked: "driver_license",
       recipientAgeConfirmed: true,
       addressConfirmed: true
@@ -925,7 +1113,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     headers: operatorHeaders,
     body: {
       action: "delivered",
-      employeeRef: "employee_7",
+      employeeRef: "employee_8",
       idTypeChecked: "driver_license",
       recipientAgeConfirmed: true,
       addressConfirmed: true
@@ -935,16 +1123,24 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   Date.now = originalDateNow;
   assert.equal(native.prepare("SELECT status FROM orders WHERE id = ?").get(orderId).status, "delivered");
   assert.equal(native.prepare("SELECT id_type_checked FROM deliveries WHERE id = ?").get(deliveryId).id_type_checked, "driver_license");
-  assert.equal(native.prepare("SELECT status FROM delivery_route_reservations WHERE delivery_id = ?").get(deliveryId).status, "completed");
+  assert.deepEqual(native.prepare(`
+    SELECT slot_id, status FROM delivery_route_reservations WHERE delivery_id = ?
+    ORDER BY CASE status WHEN 'cancelled' THEN 0 ELSE 1 END, slot_id
+  `).all(deliveryId).map((row) => ({ ...row })), [
+    { slot_id: originalRouteSlotId, status: "cancelled" },
+    { slot_id: replacementRouteSlotId, status: "completed" }
+  ]);
+  assert.equal(native.prepare("SELECT status FROM delivery_route_slots WHERE id = ?").get(originalRouteSlotId).status, "open");
   assert.equal(native.prepare("SELECT status FROM delivery_route_slots WHERE id = ?").get(routeSlotId).status, "completed");
   assert.throws(
     () => native.prepare("UPDATE delivery_route_reservations SET order_id = 'rewritten-order' WHERE delivery_id = ?").run(deliveryId),
     /route_reservation_identity_immutable/
   );
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'delivery.%'").get(orderId).count, 3);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'delivery.%'").get(orderId).count, 4);
   const routeAudit = native.prepare("SELECT actor_ref, metadata_json FROM audit_events WHERE object_ref = ? AND action = 'delivery.out_for_delivery'").get(orderId);
   assert.equal(routeAudit.actor_ref, "operator:route-desk");
-  assert.equal(JSON.parse(routeAudit.metadata_json).assignedEmployeeRef, "employee_7");
+  assert.equal(JSON.parse(routeAudit.metadata_json).assignedEmployeeRef, "employee_8");
+  env.DELIVERY_EMPLOYEE_REFS = originalRoster;
   const normalCustodyItem = native.prepare("SELECT lot_id FROM order_items WHERE order_id = ? ORDER BY lot_id LIMIT 1").get(orderId);
   const normalReturn = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
     method: "POST", headers: operatorHeaders,
@@ -1012,13 +1208,125 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     headers: { Authorization: `Bearer ost_${"x".repeat(43)}` }
   });
   assert.equal(randomTokenStatus.status, 401);
+  native.prepare("UPDATE order_status_tokens SET expires_at = ? WHERE token_hash = ?")
+    .run(Date.now() + 60 * 60 * 1000, await sha256(emailStatusToken));
+  const restoredEmailTokenStatus = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${emailStatusToken}` }
+  });
+  assert.equal(restoredEmailTokenStatus.status, 200);
+  providerState.loseStatusReissueResponseOnce = true;
+  const reissueTasks = [];
   const reissuedStatusAccess = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/status-access`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: { action: "reissue", purpose: "email" },
+    pendingTasks: reissueTasks
+  });
+  assert.equal(reissuedStatusAccess.status, 200, await reissuedStatusAccess.clone().text());
+  assert.equal((await reissuedStatusAccess.json()).duplicate, false);
+  await Promise.all(reissueTasks);
+  const pendingReplacement = native.prepare(`
+    SELECT token.id, token.delivery_pending, token.revoked_at, outbox.id AS outbox_id,
+      outbox.status AS outbox_status, outbox.last_error_code
+    FROM order_status_tokens token JOIN commerce_outbox outbox ON outbox.capability_token_id = token.id
+    WHERE token.order_id = ? AND token.purpose = 'email' AND token.delivery_pending = 1
+  `).get(orderId);
+  assert.ok(pendingReplacement, JSON.stringify({
+    tokens: native.prepare("SELECT id, purpose, delivery_pending, revoked_at FROM order_status_tokens WHERE order_id = ?").all(orderId),
+    outboxes: native.prepare("SELECT id, status, capability_token_id, last_error_code FROM commerce_outbox WHERE capability_token_id IS NOT NULL").all()
+  }));
+  assert.deepEqual({
+    delivery_pending: pendingReplacement.delivery_pending,
+    revoked_at: pendingReplacement.revoked_at,
+    outbox_status: pendingReplacement.outbox_status,
+    last_error_code: pendingReplacement.last_error_code
+  }, {
+    delivery_pending: 1,
+    revoked_at: null,
+    outbox_status: "pending",
+    last_error_code: "email_response_lost_after_acceptance"
+  });
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM order_status_tokens
+    WHERE order_id = ? AND purpose = 'email' AND revoked_at IS NULL
+  `).get(orderId).count, 2);
+  const replacementMessage = providerState.emails.findLast((email) => email.template === "snus-order-status-link");
+  const replacementToken = new URLSearchParams(new URL(replacementMessage.statusUrl).hash.slice(1)).get("token");
+  const oldBeforeAcceptance = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET", headers: { Authorization: `Bearer ${emailStatusToken}` }
+  });
+  const newBeforeAcceptance = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET", headers: { Authorization: `Bearer ${replacementToken}` }
+  });
+  assert.equal(oldBeforeAcceptance.status, 200);
+  assert.equal(newBeforeAcceptance.status, 401);
+  const providerCallsBeforeDuplicate = providerState.emails.length;
+  const duplicateReissue = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/status-access`, {
     method: "POST",
     headers: operatorHeaders,
     body: { action: "reissue", purpose: "email" }
   });
-  assert.equal(reissuedStatusAccess.status, 200, await reissuedStatusAccess.clone().text());
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM order_status_tokens WHERE order_id = ? AND purpose = 'email' AND revoked_at IS NULL").get(orderId).count, 1);
+  assert.equal(duplicateReissue.status, 200);
+  assert.equal((await duplicateReissue.json()).duplicate, true);
+  assert.equal(providerState.emails.length, providerCallsBeforeDuplicate);
+  providerState.loseStatusReissueResponseOnce = true;
+  native.prepare("UPDATE commerce_outbox SET attempts = 11, next_attempt_at = ? WHERE id = ?")
+    .run(Date.now(), pendingReplacement.outbox_id);
+  await processCommerceOutbox(env, pendingReplacement.outbox_id);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT token.delivery_pending, outbox.status AS outbox_status, outbox.attempts, outbox.last_error_code
+    FROM order_status_tokens token JOIN commerce_outbox outbox ON outbox.capability_token_id = token.id
+    WHERE token.id = ?
+  `).get(pendingReplacement.id) }, {
+    delivery_pending: 1,
+    outbox_status: "failed",
+    attempts: 12,
+    last_error_code: "email_response_lost_after_acceptance"
+  });
+  const statusIncident = native.prepare("SELECT metadata_json FROM audit_events WHERE id = ?")
+    .get(`notification:terminal:commerce:${pendingReplacement.outbox_id}`);
+  assert.ok(statusIncident);
+  assert.deepEqual(JSON.parse(statusIncident.metadata_json), {
+    queue: "commerce",
+    kind: "order_confirmation",
+    outboxRef: pendingReplacement.outbox_id,
+    errorCode: "email_response_lost_after_acceptance",
+    attempts: 12,
+    queuedAt: JSON.parse(statusIncident.metadata_json).queuedAt,
+    terminalAt: JSON.parse(statusIncident.metadata_json).terminalAt
+  });
+  assert.doesNotMatch(statusIncident.metadata_json, new RegExp(`${replacementToken}|${pendingReplacement.id}`));
+  const statusRetry = await callApi(worker, env, `/api/v1/internal/notifications/commerce/${pendingReplacement.outbox_id}/retry`, {
+    method: "POST", headers: operatorHeaders
+  });
+  assert.equal(statusRetry.status, 200, await statusRetry.clone().text());
+  await processCommerceOutbox(env, pendingReplacement.outbox_id);
+  const reissueProviderKeys = providerState.emailIdempotencyKeys.slice(-2);
+  assert.equal(reissueProviderKeys.length, 2);
+  assert.equal(reissueProviderKeys[0], reissueProviderKeys[1]);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT token.delivery_pending, token.revoked_at, outbox.status AS outbox_status, outbox.last_error_code
+    FROM order_status_tokens token JOIN commerce_outbox outbox ON outbox.capability_token_id = token.id
+    WHERE token.id = ?
+  `).get(pendingReplacement.id) }, {
+    delivery_pending: 0,
+    revoked_at: null,
+    outbox_status: "sent",
+    last_error_code: null
+  });
+  const statusResolution = native.prepare("SELECT metadata_json FROM audit_events WHERE id = ?")
+    .get(`notification:resolution:commerce:${pendingReplacement.outbox_id}`);
+  assert.equal(JSON.parse(statusResolution.metadata_json).resolution, "provider_accepted");
+  assert.doesNotMatch(statusResolution.metadata_json, new RegExp(`${replacementToken}|${pendingReplacement.id}`));
+  const oldAfterAcceptance = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET", headers: { Authorization: `Bearer ${emailStatusToken}` }
+  });
+  const newAfterAcceptance = await callApi(worker, env, "/api/v1/orders/status", {
+    method: "GET", headers: { Authorization: `Bearer ${replacementToken}` }
+  });
+  assert.equal(oldAfterAcceptance.status, 401);
+  assert.equal(newAfterAcceptance.status, 200);
   const ambiguousReissue = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/status-access`, {
     method: "POST",
     headers: operatorHeaders,
@@ -1066,7 +1374,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   assert.equal(revokedAccess.status, 200, await revokedAccess.clone().text());
   assert.equal((await revokedAccess.json()).revoked, 2);
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'order.status_access_%'").get(orderId).count, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'order.status_access_%'").get(orderId).count, 3);
   assert.ok(native.prepare("SELECT browser_status_access_disabled_at FROM orders WHERE id = ?").get(orderId).browser_status_access_disabled_at > 0);
   const revokedFlowStatus = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
   assert.equal(revokedFlowStatus.status, 403);
@@ -1639,6 +1947,234 @@ test("paid exceptions do not label a local fallback total as provider-reported",
   assert.equal(status.totals.reportedChargedAmount, null);
 });
 
+test("unmaterialized paid exceptions converge through refund and dispute events without fabricating an order", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 35).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "unmaterialized123");
+  native.prepare("UPDATE checkout_attempts SET status = 'creating', route_slot_id = 'route_slot_1' WHERE id = ?").run(seeded.checkoutId);
+  native.prepare(`
+    INSERT INTO delivery_route_reservations (
+      id, slot_id, checkout_id, renewal_attempt_id, order_id, delivery_id,
+      status, hold_expires_at, created_at, updated_at
+    ) VALUES (?, 'route_slot_1', ?, NULL, NULL, NULL, 'held', ?, ?, ?)
+  `).run(crypto.randomUUID(), seeded.checkoutId, now + 10 * 60 * 1000, now, now);
+  native.prepare("UPDATE checkout_attempts SET status = 'created' WHERE id = ?").run(seeded.checkoutId);
+
+  const providerState = {
+    emails: [],
+    charge: {
+      id: "ch_unmaterialized123",
+      payment_intent: "pi_unmaterialized123",
+      amount: 2700,
+      amount_refunded: 0,
+      refunded: false,
+      currency: "eur",
+      livemode: false
+    }
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const target = String(url);
+    if (target === env.EMAIL_PROVIDER_ENDPOINT) {
+      providerState.emails.push(JSON.parse(options.body));
+      return Response.json({ queued: true });
+    }
+    if (target.endsWith(`/v1/checkout/sessions/${seeded.sessionId}`) && options.method === "GET") {
+      return Response.json({
+        id: seeded.sessionId,
+        client_reference_id: seeded.checkoutId,
+        metadata: { checkout_id: seeded.checkoutId, flow_id: seeded.flowId },
+        customer: seeded.customerRef,
+        customer_details: { email: "ada@example.com" },
+        payment_intent: "pi_unmaterialized123",
+        payment_status: "paid",
+        mode: "payment",
+        status: "complete",
+        livemode: false,
+        automatic_tax: { enabled: true, status: "complete" },
+        currency: "eur",
+        amount_subtotal: 2500,
+        amount_total: 2700,
+        total_details: { amount_discount: 0, amount_tax: 200 }
+      });
+    }
+    if (target.endsWith("/v1/charges/ch_unmaterialized123") && options.method === "GET") {
+      return Response.json(providerState.charge);
+    }
+    throw new Error(`Unexpected provider request: ${options.method || "GET"} ${target}`);
+  };
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const maintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST", headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }, body: {}
+  });
+  assert.equal(maintenance.status, 200, await maintenance.clone().text());
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 0);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT provider_payment_ref, provider_currency, amount_total, amount_authority,
+      refunded_amount, refund_status, dispute_status, financial_status, resolution_state,
+      claims_released_at, last_event_id
+    FROM checkout_exception_financials WHERE checkout_id = ?
+  `).get(seeded.checkoutId) }, {
+    provider_payment_ref: "pi_unmaterialized123",
+    provider_currency: "eur",
+    amount_total: 2700,
+    amount_authority: "provider_session",
+    refunded_amount: 0,
+    refund_status: "none",
+    dispute_status: "none",
+    financial_status: "paid",
+    resolution_state: "manual_review",
+    claims_released_at: null,
+    last_event_id: null
+  });
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "consumed");
+  assert.equal(native.prepare("SELECT status FROM delivery_route_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "released");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
+
+  const partialRefundEvent = JSON.stringify({
+    id: "evt_unmaterializedpartial123",
+    type: "charge.refunded",
+    livemode: false,
+    data: { object: { ...providerState.charge, amount_refunded: 400, refunded: false } }
+  });
+  const partialRefund = await signedStripeRequest(worker, env, partialRefundEvent);
+  assert.equal(partialRefund.status, 200, await partialRefund.clone().text());
+  assert.deepEqual({ ...native.prepare(`
+    SELECT refunded_amount, refund_status, dispute_status, financial_status, resolution_state, claims_released_at
+    FROM checkout_exception_financials WHERE checkout_id = ?
+  `).get(seeded.checkoutId) }, {
+    refunded_amount: 400,
+    refund_status: "partial",
+    dispute_status: "none",
+    financial_status: "partially_refunded",
+    resolution_state: "partial_refund_review",
+    claims_released_at: null
+  });
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "consumed");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_exception_financial_events WHERE checkout_id = ?").get(seeded.checkoutId).count, 1);
+  const duplicatePartialRefund = await signedStripeRequest(worker, env, partialRefundEvent);
+  assert.equal(duplicatePartialRefund.status, 200);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_exception_financial_events WHERE checkout_id = ?").get(seeded.checkoutId).count, 1);
+
+  const staleRefundEvent = JSON.stringify({
+    id: "evt_unmaterializedstale123",
+    type: "charge.refunded",
+    livemode: false,
+    data: { object: { ...providerState.charge, amount_refunded: 200, refunded: false } }
+  });
+  const staleRefund = await signedStripeRequest(worker, env, staleRefundEvent);
+  assert.equal(staleRefund.status, 200, await staleRefund.clone().text());
+  assert.equal(native.prepare("SELECT refunded_amount FROM checkout_exception_financials WHERE checkout_id = ?").get(seeded.checkoutId).refunded_amount, 400);
+  assert.equal(native.prepare("SELECT stale_snapshot FROM checkout_exception_financial_events WHERE payment_event_id = 'evt_unmaterializedstale123'").get().stale_snapshot, 1);
+
+  providerState.charge = { ...providerState.charge, amount_refunded: 400, refunded: false };
+  const disputeCreatedEvent = JSON.stringify({
+    id: "evt_unmaterializeddispute123",
+    type: "charge.dispute.created",
+    livemode: false,
+    data: { object: { id: "dp_unmaterialized123", charge: "ch_unmaterialized123", payment_intent: "pi_unmaterialized123", status: "needs_response" } }
+  });
+  const disputed = await signedStripeRequest(worker, env, disputeCreatedEvent);
+  assert.equal(disputed.status, 200, await disputed.clone().text());
+  assert.deepEqual({ ...native.prepare(`
+    SELECT refunded_amount, provider_charge_ref, provider_dispute_ref, dispute_status,
+      financial_status, resolution_state, claims_released_at
+    FROM checkout_exception_financials WHERE checkout_id = ?
+  `).get(seeded.checkoutId) }, {
+    refunded_amount: 400,
+    provider_charge_ref: "ch_unmaterialized123",
+    provider_dispute_ref: "dp_unmaterialized123",
+    dispute_status: "open",
+    financial_status: "disputed",
+    resolution_state: "dispute_open",
+    claims_released_at: native.prepare("SELECT claims_released_at FROM checkout_exception_financials WHERE checkout_id = ?").get(seeded.checkoutId).claims_released_at
+  });
+  assert.ok(native.prepare("SELECT claims_released_at FROM checkout_exception_financials WHERE checkout_id = ?").get(seeded.checkoutId).claims_released_at > 0);
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "disputed");
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "released");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
+
+  const disputeClosedEvent = JSON.stringify({
+    id: "evt_unmaterializeddisputeclosed123",
+    type: "charge.dispute.closed",
+    livemode: false,
+    data: { object: { id: "dp_unmaterialized123", charge: "ch_unmaterialized123", payment_intent: "pi_unmaterialized123", status: "won" } }
+  });
+  const disputeClosed = await signedStripeRequest(worker, env, disputeClosedEvent);
+  assert.equal(disputeClosed.status, 200, await disputeClosed.clone().text());
+  assert.deepEqual({ ...native.prepare(`
+    SELECT dispute_status, financial_status, resolution_state FROM checkout_exception_financials WHERE checkout_id = ?
+  `).get(seeded.checkoutId) }, {
+    dispute_status: "won",
+    financial_status: "partially_refunded",
+    resolution_state: "dispute_won_review"
+  });
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "paid_exception");
+  const unresolvedReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET", headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  assert.equal(unresolvedReadiness.status, 200, await unresolvedReadiness.clone().text());
+  const unresolvedReport = await unresolvedReadiness.json();
+  const exceptionDetail = unresolvedReport.paidExceptionCheckouts.find((item) => item.checkoutId === seeded.checkoutId);
+  assert.equal(unresolvedReport.summary.paidExceptions, 1);
+  assert.equal(exceptionDetail.blocking, true);
+  assert.equal(exceptionDetail.resolutionState, "dispute_won_review");
+  assert.equal(exceptionDetail.inventoryClaimsHeld, 0);
+  assert.equal(exceptionDetail.inventoryClaimsReleased, 1);
+  assert.equal(exceptionDetail.routeClaimsReleased, 1);
+  assert.equal(exceptionDetail.providerDisputeRef, "dp_unmaterialized123");
+  assert.match(exceptionDetail.action, /Complete the remaining refund in Stripe/);
+
+  const fullRefundEvent = JSON.stringify({
+    id: "evt_unmaterializedfull123",
+    type: "charge.refunded",
+    livemode: false,
+    data: { object: { ...providerState.charge, amount_refunded: 2700, refunded: true } }
+  });
+  const fullRefund = await signedStripeRequest(worker, env, fullRefundEvent);
+  assert.equal(fullRefund.status, 200, await fullRefund.clone().text());
+  assert.deepEqual({ ...native.prepare(`
+    SELECT refunded_amount, refund_status, dispute_status, financial_status, resolution_state
+    FROM checkout_exception_financials WHERE checkout_id = ?
+  `).get(seeded.checkoutId) }, {
+    refunded_amount: 2700,
+    refund_status: "full",
+    dispute_status: "won",
+    financial_status: "refunded",
+    resolution_state: "fully_refunded"
+  });
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "refunded");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 0);
+  const resolvedReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET", headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  const resolvedReport = await resolvedReadiness.json();
+  assert.equal(resolvedReport.summary.paidExceptions, 0);
+  assert.equal(resolvedReport.paidExceptionCheckouts.find((item) => item.checkoutId === seeded.checkoutId).blocking, false);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM payment_events WHERE checkout_id = ? AND status = 'processed'").get(seeded.checkoutId).count, 5);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'checkout.exception_%'").get(seeded.checkoutId).count, 5);
+  assert.throws(
+    () => native.prepare("UPDATE checkout_exception_financial_events SET stale_snapshot = 0 WHERE checkout_id = ?").run(seeded.checkoutId),
+    /checkout_exception_event_update_forbidden/
+  );
+  assert.throws(
+    () => native.prepare("UPDATE checkout_exception_financials SET resolution_state = 'manual_review' WHERE checkout_id = ?").run(seeded.checkoutId),
+    /checkout_exception_financial_update_unevidenced/
+  );
+  assert.throws(
+    () => native.prepare("DELETE FROM checkout_exception_financials WHERE checkout_id = ?").run(seeded.checkoutId),
+    /checkout_exception_financial_delete_forbidden/
+  );
+});
+
 test("maintenance preserves ambiguous provider sessions and readiness blocks on stale recovery", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
@@ -1857,9 +2393,9 @@ async function seedCreatedCheckout(database, encodedKey, now, suffix) {
     address: {
       line1: "123 Main Street",
       line2: "4B",
-      city: "Denver",
+      city: "Boulder",
       state: "CO",
-      postalCode: "80202",
+      postalCode: "80302",
       country: "US"
     }
   };
@@ -1968,7 +2504,7 @@ function seedCommerce(database, now, { lotQuantity = 10 } = {}) {
     INSERT INTO retail_locations VALUES ('location_1', 'Snus Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
   `).run(through, through, now, now);
   database.prepare(`
-    INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
+    INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80302', 'Boulder', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
   `).run(now - 2 * 60 * 60 * 1000, through, now, now);
   database.prepare(`
     INSERT INTO delivery_route_slots (
@@ -2103,18 +2639,33 @@ function providerFetch(state, now) {
         verified: state.addressVerified ?? true,
         reference: `address_ref_${state.addressCalls}`,
         expiresAt: now + 60 * 60 * 1000,
-        normalizedAddress: { line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US" }
+        normalizedAddress: { line1: "123 Main Street", line2: "4B", city: "Boulder", state: "CO", postalCode: "80302", country: "US" }
       });
     }
     if (target === "https://age.example.test/sessions") {
       const request = JSON.parse(options.body);
+      state.ageCalls = Number(state.ageCalls || 0) + 1;
+      state.ageRequest = request;
+      state.ageIdempotencyKey = options.headers?.["Idempotency-Key"];
       state.ageState = request.state;
       state.ageSubjectBinding = request.subjectBinding;
       assert.equal(request.expectedRecipientName, "Ada Lovelace");
+      if (state.ageResponseStatus) {
+        return Response.json({ error: "provider unavailable" }, { status: state.ageResponseStatus });
+      }
+      state.markAgeStarted?.();
+      if (state.ageRelease) await state.ageRelease;
       return Response.json({ url: "https://age.example.test/verify/session_123", reference: "age_ref_123", expiresAt: now + 20 * 60 * 1000 });
     }
     if (target === "https://email.example.test/send") {
-      state.emails.push(JSON.parse(options.body));
+      const message = JSON.parse(options.body);
+      state.emails.push(message);
+      state.emailIdempotencyKeys ||= [];
+      state.emailIdempotencyKeys.push(options.headers?.["Idempotency-Key"]);
+      if (message.template === "snus-order-status-link" && state.loseStatusReissueResponseOnce) {
+        state.loseStatusReissueResponseOnce = false;
+        throw new Error("email_response_lost_after_acceptance");
+      }
       return Response.json({ queued: true });
     }
     if (target.endsWith("/v1/coupons/BOGO_RARE_MINT")) {
@@ -2215,7 +2766,7 @@ async function callApi(targetWorker, env, path, options) {
     headers,
     body: hasBody ? JSON.stringify(options.body) : undefined
   });
-  return targetWorker.fetch(request, env, testContext());
+  return targetWorker.fetch(request, env, testContext(options.pendingTasks));
 }
 
 function testContext(pendingTasks) {

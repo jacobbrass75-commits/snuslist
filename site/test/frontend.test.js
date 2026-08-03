@@ -24,6 +24,8 @@ test("storefront metadata has durable absolute sharing references and app identi
 
   const manifest = JSON.parse(readFileSync(resolve(root, "public", "site.webmanifest"), "utf8"));
   assert.equal(manifest.name, "Snus Supply");
+  assert.match(manifest.description, /100-person Boulder availability club/);
+  assert.doesNotMatch(manifest.description, /concept/i);
   assert.equal(manifest.theme_color, "#0b1714");
   assert.equal(manifest.icons[0].src, "/icon-192.png");
   assert.equal(manifest.icons[1].src, "/icon-512.png");
@@ -110,8 +112,44 @@ test("customer callbacks persist visibly and subscription credentials are fragme
   assert.match(app, /sessionStore\.setItem\("snus-member-invite", invite\)/);
   assert.match(app, /memberInvite: state\.memberInvite/);
   assert.doesNotMatch(app, /searchParams\.get\("invite"\)/);
-  assert.match(app, /function hasMemberCheckoutAccess\(\)[\s\S]*state\.memberInvite \|\| state\.checkout\.flowReady/);
-  assert.match(app, /if \(!state\.memberInvite && state\.commerceAvailable\)[\s\S]*hydrateExistingFlow\(\)/);
+  assert.match(app, /function hasMemberCheckoutAccess\(\)[\s\S]*state\.memberInviteStatus === "valid" \|\| state\.checkout\.flowReady/);
+  assert.match(app, /apiFetch\("\/member-invites\/status"/);
+  assert.match(app, /clearMemberInvite\("invalid"\)/);
+  assert.match(app, /if \(state\.commerceAvailable\)[\s\S]*validateMemberInvite\(\)[\s\S]*hydrateExistingFlow\(\)/);
+});
+
+test("conversion controls and accessible status updates fail closed", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const story = readFileSync(resolve(root, "scroll-world.js"), "utf8");
+  const styles = readFileSync(resolve(root, "styles.css"), "utf8");
+  const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  const commerce = readFileSync(resolve(root, "worker", "commerce.js"), "utf8");
+
+  assert.match(worker, /member-invites\/status/);
+  assert.match(commerce, /memberInviteStatus[\s\S]*activeMemberForInvite/);
+  assert.match(app, /document\.querySelectorAll\("\[data-open-list\]"\)[\s\S]*button instanceof HTMLElement/);
+  assert.doesNotMatch(app, /if \(!\(button instanceof HTMLButtonElement\)\) return;/);
+  assert.ok(story.indexOf("if (reducedMotion)") < story.indexOf('container.classList.add("sw-root")'));
+  assert.match(index, /data-open-list>Join The Snus List<\/a>/);
+  assert.match(index, /Receive a private drop link/);
+  assert.match(index, /valid link opens member checkout subject to current stock and an approved Boulder route/);
+
+  assert.doesNotMatch(index, /id="catalog"[^>]*aria-live/);
+  assert.doesNotMatch(index, /id="route-lines"[^>]*aria-live/);
+  assert.match(index, /id="cart-announcement"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+  assert.match(app, /function announceCart\(message\)/);
+  assert.match(app, /controls\.find\(\(button\) => Number\(button\.dataset\.quantity\) === direction && !button\.disabled\)[\s\S]*controls\.find\(\(button\) => !button\.disabled\)/);
+
+  assert.doesNotMatch(styles, /\.planned-card::before/);
+  assert.match(styles, /\.planned-card__status/);
+  assert.match(app, /status\.textContent = "Research only · not stocked"/);
+  assert.match(styles, /\.faq-grid summary \{ display: flex; min-height: 44px/);
+  assert.match(styles, /\.text-button \{[\s\S]*min-height: 44px/);
+  assert.match(styles, /\.microcopy--dark \{ color: rgb\(7 17 14 \/ 66%\)/);
+  assert.match(styles, /\.field em \{[\s\S]*opacity: 0\.72/);
+  assert.match(styles, /env\(safe-area-inset-top\)/);
+  assert.match(styles, /env\(safe-area-inset-right\)/);
+  assert.match(styles, /env\(safe-area-inset-bottom\)/);
 });
 
 test("customer support has an API-independent public configuration fallback", () => {
@@ -169,7 +207,7 @@ test("delivery verification freezes mutable fields and rejects stale provider re
   assert.ok(checkout.indexOf("deliveryFingerprint !==") < checkout.indexOf("state.checkout.deliveryVerified ="));
 });
 
-test("checkout shows the exact attended Denver route window before payment", () => {
+test("checkout shows the exact attended Boulder route window before payment", () => {
   const app = readFileSync(resolve(root, "app.js"), "utf8");
   assert.match(app, /formatRouteWindow\(state\.checkout\.route\.scheduledStart, state\.checkout\.route\.scheduledEnd\)/);
   assert.match(app, /exactRouteWindow \|\| state\.checkout\.route\.deliveryDay/);
@@ -330,8 +368,8 @@ test("checkout requires a private member capability and never restores a stale v
   const app = readFileSync(resolve(root, "app.js"), "utf8");
   const commerce = readFileSync(resolve(root, "worker", "commerce.js"), "utf8");
   assert.match(app, /Member invite required/);
-  assert.match(app, /Member drop link required/);
-  assert.match(app, /Drop preview · current member invite required/);
+  assert.match(app, /Valid drop link required/);
+  assert.match(app, /Drop preview · valid private drop link required/);
   assert.match(app, /event\.target\.matches\('\[name="recipientName"\][^']+\[name="postalCode"\]'\)/);
   assert.match(app, /deliveryInputDirty = true/);
   assert.match(app, /const preserveDeliveryDraft = state\.checkout\.deliveryInputDirty/);
@@ -377,6 +415,24 @@ test("route desk renders SKU-specific product-media blockers safely", () => {
   assert.match(opsHtml, /id="ops-payment-event-recoveries"/);
   assert.match(ops, /data-retry-payment-event/);
   assert.match(ops, /verified encrypted payload/i);
+  assert.match(opsHtml, /id="ops-paid-exception-checkouts"/);
+  assert.match(ops, /paidExceptionCheckouts/);
+  assert.match(ops, /Unmaterialized paid exceptions/);
+  assert.match(ops, /Stripe-authoritative · no local order/);
+  assert.match(ops, /Provider refs/);
+  assert.match(ops, /exception\.action/);
+  assert.match(ops, /data-subscription-access-panel/);
+  assert.match(ops, /Secure subscription-management link/);
+  assert.match(ops, /current link remains unchanged until the email provider accepts/i);
+  assert.match(ops, /internal\/subscriptions\/\$\{encodeURIComponent\(subscriptionId\)\}\/manage-access/);
+  assert.match(ops, /Reissue unavailable after cancellation or end/);
+  assert.match(ops, /Unresolved notification incidents/);
+  assert.match(ops, /Durable after encrypted outbox cleanup/);
+  assert.match(ops, /data-resolve-notification/);
+  assert.match(ops, /RESOLVE NOTIFICATION/);
+  assert.match(ops, /PROVIDER-EVENT/);
+  assert.match(ops, /This closes the incident and disables further retry/);
+  assert.match(ops, /internal\/notifications\/\$\{encodeURIComponent\(form\.dataset\.notificationQueue\)\}\/\$\{encodeURIComponent\(form\.dataset\.resolveNotification\)\}\/resolve/);
 });
 
 test("route desk exposes receipt-backed inventory and evidenced route lifecycle controls", () => {
@@ -391,6 +447,10 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(opsHtml, /Closing stops new bookings/);
   assert.match(ops, /availableActions/);
   assert.match(ops, /route-slots\/\$\{encodeURIComponent\(slotId\)\}\/transitions/);
+  assert.match(ops, /data-route-reassignment/);
+  assert.match(ops, /route-reassignments/);
+  assert.match(ops, /original slot, reservation history, payment, and inventory records remain preserved/i);
+  assert.match(ops, /Evidence reference/);
   assert.match(opsHtml, /id="ops-provider-probe"/);
   assert.match(ops, /provider-probes\/stripe-webhook/);
   assert.match(opsHtml, /id="ops-commerce-pause-form"/);
@@ -445,7 +505,8 @@ test("every displayed pouch uses an exact cited product package image", () => {
   assert.doesNotMatch(story, /product-reference\//);
   assert.equal(new Set([...index.matchAll(/href="https:\/\/snusme\.io\/(?:ca\/)?[^"#]+\.html"/g)].map((match) => match[0])).size, 15);
   assert.equal((index.match(/View source on SnusMe/g) || []).length, 15);
-  assert.match(readFileSync(resolve(root, "styles.css"), "utf8"), /Research only · not stocked/);
+  assert.match(readFileSync(resolve(root, "app.js"), "utf8"), /Research only · not stocked/);
+  assert.match(readFileSync(resolve(root, "styles.css"), "utf8"), /\.planned-card__status/);
   assert.doesNotMatch(`${index}\n${story}`, /BIRCH MINT|JUNIPER|DARK ROAST|NORTH STAR|HOUSE PICK/);
   assert.match(worker, /packageImageForCatalogRow/);
   assert.match(worker, /display_name[^}]+reference\[0\]/s);

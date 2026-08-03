@@ -61,6 +61,7 @@ document.getElementById("ops-refresh").addEventListener("click", refreshDesk);
 document.getElementById("ops-filter").addEventListener("change", () => loadOrders());
 document.getElementById("ops-load-more").addEventListener("click", () => loadOrders({ append: true }));
 document.getElementById("ops-notification-failures").addEventListener("click", retryNotification);
+document.getElementById("ops-notification-failures").addEventListener("submit", resolveNotification);
 document.getElementById("ops-payment-event-recoveries").addEventListener("click", retryPaymentEvent);
 document.getElementById("ops-checkout-recoveries").addEventListener("click", retryCheckoutRecovery);
 document.getElementById("ops-provider-probe").addEventListener("click", runProviderProbe);
@@ -79,8 +80,10 @@ orderList.addEventListener("click", (event) => {
   if (trigger) loadOrder(trigger.dataset.orderId);
 });
 detailPanel.addEventListener("submit", handleTransition);
+detailPanel.addEventListener("submit", handleRouteReassignment);
 detailPanel.addEventListener("submit", handleInventoryDisposition);
 detailPanel.addEventListener("click", handleStatusAccess);
+detailPanel.addEventListener("click", handleSubscriptionAccess);
 campaignForm.addEventListener("submit", handleCampaign);
 document.getElementById("ops-campaign-preview").addEventListener("click", () => submitCampaign(true));
 
@@ -429,6 +432,7 @@ function renderReadiness() {
     document.getElementById("ops-notification-failures").innerHTML = "";
     document.getElementById("ops-payment-event-recoveries").innerHTML = "";
     document.getElementById("ops-checkout-recoveries").innerHTML = "";
+    document.getElementById("ops-paid-exception-checkouts").innerHTML = "";
     document.getElementById("ops-provider-probe-detail").textContent = "No current read-only probe result.";
     document.getElementById("ops-commerce-pause-state").textContent = "Latch unavailable";
     document.getElementById("ops-commerce-pause").disabled = true;
@@ -468,9 +472,9 @@ function renderReadiness() {
   ` : "";
   const failures = state.readiness?.notificationFailures || [];
   document.getElementById("ops-notification-failures").innerHTML = failures.length ? `
-    <div class="ops-panel-heading"><h2>Failed notifications</h2><span>Manual review required</span></div>
+    <div class="ops-panel-heading"><div><h2>Unresolved notification incidents</h2><span>Durable after encrypted outbox cleanup</span></div><span>Provider acceptance or evidenced close required</span></div>
     <div class="ops-failure-list">${failures.map((failure) => `
-      <article><div><strong>${escapeHtml(statusLabel(failure.kind))}</strong><span>${escapeHtml(statusLabel(failure.queue))} · ${Number(failure.attempts)} attempts · ${escapeHtml(statusLabel(failure.errorCode))}</span><time>${escapeHtml(formatDateTime(failure.createdAt))}</time></div><button class="button button--cream" type="button" data-retry-notification="${escapeAttribute(failure.id)}" data-notification-queue="${escapeAttribute(failure.queue)}">Retry delivery</button></article>
+      <article class="is-blocking"><div><strong>${escapeHtml(statusLabel(failure.kind))}</strong><span>${escapeHtml(statusLabel(failure.queue))} · ${Number(failure.attempts)} attempts · ${escapeHtml(statusLabel(failure.errorCode))}</span><time>Queued ${escapeHtml(formatDateTime(failure.createdAt))} · terminal ${escapeHtml(formatDateTime(failure.terminalAt))}</time><small>Outbox ${escapeHtml(failure.id)}${failure.outboxPresent ? " is retained." : " was pruned; the non-PII incident remains."}</small></div><div class="ops-notification-actions">${failure.retryAvailable ? `<button class="button button--cream" type="button" data-retry-notification="${escapeAttribute(failure.id)}" data-notification-queue="${escapeAttribute(failure.queue)}">Retry delivery</button>` : '<em class="ops-manual-review">Retry unavailable</em>'}<details><summary>Resolve with evidence</summary><form data-resolve-notification="${escapeAttribute(failure.id)}" data-notification-queue="${escapeAttribute(failure.queue)}"><label class="field"><span>Resolution reason</span><select name="reason" required><option value="">Choose reason</option><option value="customer_contact_confirmed">Customer contact confirmed</option><option value="delivery_not_required">Delivery no longer required</option><option value="duplicate_notification">Duplicate notification</option><option value="provider_reconciled_out_of_band">Provider reconciled out of band</option><option value="approved_operational_exception">Approved operational exception</option></select></label><label class="field"><span>Non-secret evidence reference</span><input name="evidenceRef" minlength="8" maxlength="180" pattern="(?:INC|TICKET|CASE|RUNBOOK|PROVIDER-EVENT|OPS-LOG)-[A-Za-z0-9._/#-]{4,160}" placeholder="INC-2026-1042" autocomplete="off" required /></label><label class="check-row check-row--dark"><input name="confirmed" type="checkbox" required /><span>I verified the external evidence. This closes the incident and disables further retry.</span></label><button class="button button--danger" type="submit">Record durable resolution</button></form></details></div></article>
     `).join("")}</div>
   ` : "";
   const paymentRecoveries = state.readiness?.paymentEventRecoveries || [];
@@ -487,6 +491,18 @@ function renderReadiness() {
     <div class="ops-panel-heading"><h2>Unresolved checkout sessions</h2><span>${checkoutRecoveryTotal} reserved${state.readiness?.checkoutRecoveriesTruncated ? ` · showing first ${checkoutRecoveries.length}` : ""}</span></div>
     <div class="ops-failure-list">${checkoutRecoveries.map((recovery) => `
       <article class="${recovery.blocking ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.reference)}</strong><span>${recovery.blocking ? "Launch blocker" : "Retry window"} · ${escapeHtml(statusLabel(recovery.phase))} · ${Number(recovery.attempts)} provider attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` · ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe lookup: <code>${escapeHtml(recovery.lookupRef)}</code> · Updated ${escapeHtml(formatDateTime(recovery.updatedAt))}</time><small>${recovery.replayAvailable ? "Replay the exact saved request from this desk. Inventory remains reserved until Stripe returns an authoritative session." : "Legacy recovery has no saved request. Search Stripe by the full lookup value and preserve inventory until provider state is established."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-checkout="${escapeAttribute(recovery.lookupRef)}">Replay saved request</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
+    `).join("")}</div>
+  ` : "";
+  const paidExceptionCheckouts = state.readiness?.paidExceptionCheckouts || [];
+  document.getElementById("ops-paid-exception-checkouts").innerHTML = paidExceptionCheckouts.length ? `
+    <div class="ops-panel-heading"><h2>Unmaterialized paid exceptions</h2><span>Stripe-authoritative · no local order</span></div>
+    <div class="ops-failure-list">${paidExceptionCheckouts.map((exception) => `
+      <article class="${exception.blocking ? "is-blocking" : "is-retrying"}"><div>
+        <strong>${escapeHtml(exception.reference)} · ${escapeHtml(statusLabel(exception.resolutionState))}</strong>
+        <span>${escapeHtml(statusLabel(exception.financialStatus))} · ${exception.amountTotal == null ? "Provider amount unavailable" : `${escapeHtml(String(exception.currency || "").toUpperCase())} ${escapeHtml(formatMoney(exception.amountTotal, exception.currency || "usd"))}`} · refunded ${exception.amountTotal == null ? escapeHtml(String(exception.refundedAmount)) : escapeHtml(formatMoney(exception.refundedAmount, exception.currency || "usd"))}</span>
+        <time>Provider refs: Checkout <code>${escapeHtml(exception.checkoutId)}</code> · PaymentIntent <code>${escapeHtml(exception.providerPaymentRef || "missing")}</code>${exception.providerChargeRef ? ` · Charge <code>${escapeHtml(exception.providerChargeRef)}</code>` : ""}${exception.providerDisputeRef ? ` · Dispute <code>${escapeHtml(exception.providerDisputeRef)}</code>` : ""}</time>
+        <small>${escapeHtml(exception.action)} Inventory claims: ${Number(exception.inventoryClaimsHeld)} held / ${Number(exception.inventoryClaimsReleased)} released; route claims: ${Number(exception.routeClaimsHeld)} held / ${Number(exception.routeClaimsReleased)} released; ${Number(exception.financialEventCount)} immutable financial event${Number(exception.financialEventCount) === 1 ? "" : "s"}.</small>
+      </div><em class="ops-manual-review">${exception.blocking ? "Action required" : "Evidence retained"}</em></article>
     `).join("")}</div>
   ` : "";
 }
@@ -585,6 +601,39 @@ async function retryNotification(event) {
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     notificationStatus.className = "ops-inline-status is-error";
     notificationStatus.textContent = error.userMessage || "The notification could not be queued for retry.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function resolveNotification(event) {
+  const form = event.target.closest("[data-resolve-notification]");
+  if (!form) return;
+  event.preventDefault();
+  if (state.busy || !form.reportValidity()) return;
+  const formData = new FormData(form);
+  setBusy(true);
+  notificationStatus.className = "ops-inline-status";
+  notificationStatus.textContent = "Recording immutable resolution evidence…";
+  try {
+    const result = await opsFetch(`/internal/notifications/${encodeURIComponent(form.dataset.notificationQueue)}/${encodeURIComponent(form.dataset.resolveNotification)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({
+        reason: formData.get("reason"),
+        evidenceRef: formData.get("evidenceRef"),
+        confirmed: formData.get("confirmed") === "on",
+        confirmation: "RESOLVE NOTIFICATION"
+      })
+    });
+    notificationStatus.className = "ops-inline-status is-success";
+    notificationStatus.textContent = result.duplicate
+      ? "This incident already had durable resolution evidence."
+      : "The incident is closed with non-secret immutable evidence.";
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    notificationStatus.className = "ops-inline-status is-error";
+    notificationStatus.textContent = error.userMessage || "The incident could not be resolved.";
   } finally {
     setBusy(false);
   }
@@ -737,8 +786,10 @@ function renderDetail(order) {
     </div>
     ${renderInventoryCustody(order)}
     ${renderStatusAccessActions(order)}
+    ${renderSubscriptionAccessActions(order)}
+    ${renderRouteReassignment(order)}
     ${renderActions(order)}
-    <div class="ops-history"><h3>Audit trail</h3>${order.events.map((event) => `<div><span>${escapeHtml(statusLabel(event.action))}<small>Actor: ${escapeHtml(statusLabel(event.actorRef))}${event.metadata?.assignedEmployeeRef ? ` · Assigned: ${escapeHtml(event.metadata.assignedEmployeeRef)}` : ""}</small></span><time>${escapeHtml(formatDateTime(event.occurredAt))}</time></div>`).join("") || "<p>No events recorded.</p>"}</div>
+    <div class="ops-history"><h3>Audit trail</h3>${order.events.map((event) => `<div><span>${escapeHtml(statusLabel(event.action))}<small>Actor: ${escapeHtml(statusLabel(event.actorRef))}${event.metadata?.assignedEmployeeRef ? ` · Assigned: ${escapeHtml(event.metadata.assignedEmployeeRef)}` : ""}${event.metadata?.fromSlotId && event.metadata?.toSlotId ? ` · ${escapeHtml(event.metadata.fromSlotId)} → ${escapeHtml(event.metadata.toSlotId)}` : ""}${event.metadata?.evidenceRef ? ` · Evidence: ${escapeHtml(event.metadata.evidenceRef)}` : ""}</small></span><time>${escapeHtml(formatDateTime(event.occurredAt))}</time></div>`).join("") || "<p>No events recorded.</p>"}</div>
   `;
 }
 
@@ -805,10 +856,88 @@ async function handleInventoryDisposition(event) {
 function renderStatusAccessActions(order) {
   return `<div class="ops-action" data-status-access-panel>
     <h3>Secure customer status link</h3>
-    <p>Reissuing emails a fresh 90-day link and revokes earlier email links. Revoking all access also signs out any browser status link.</p>
+    <p>Reissuing queues a fresh 90-day link. Earlier email links remain usable until the provider accepts the replacement message, then they are revoked atomically. Revoking all access also signs out any browser status link.</p>
     <div class="ops-row"><button class="button button--ink" type="button" data-status-access="reissue" data-order-id-value="${escapeAttribute(order.id)}">Reissue email link</button><button class="button button--ghost" type="button" data-status-access="revoke" data-order-id-value="${escapeAttribute(order.id)}">Revoke all links</button></div>
     <p class="form-error" role="status" aria-live="polite"></p>
   </div>`;
+}
+
+function renderSubscriptionAccessActions(order) {
+  const subscription = order.subscription;
+  if (!subscription) return "";
+  const lifecycle = `${statusLabel(subscription.status)} · ${statusLabel(subscription.accessState)}`;
+  const timing = subscription.revokedAt
+    ? `Revoked ${formatDateTime(subscription.revokedAt)}`
+    : `Current window ends ${formatDateTime(subscription.expiresAt)}`;
+  return `<div class="ops-action" data-subscription-access-panel>
+    <h3>Secure subscription-management link</h3>
+    <p>${escapeHtml(lifecycle)} · ${escapeHtml(timing)}. Reissuing sends a fresh 400-day link without displaying it here. The current link remains unchanged until the email provider accepts the replacement; then the token hash and window swap atomically.</p>
+    ${subscription.reissuePending ? `<p class="ops-note">A replacement delivery is ${escapeHtml(statusLabel(subscription.reissueDeliveryStatus || "pending"))}. Reissue again to reuse that same delivery and provider idempotency key.</p>` : ""}
+    <div class="ops-row">
+      ${subscription.reissueAllowed ? `<button class="button button--ink" type="button" data-subscription-access="reissue" data-subscription-id-value="${escapeAttribute(subscription.id)}">${subscription.reissuePending ? "Retry pending link" : "Reissue management link"}</button>` : '<em class="ops-manual-review">Reissue unavailable after cancellation or end</em>'}
+      <button class="button button--ghost" type="button" data-subscription-access="revoke" data-subscription-id-value="${escapeAttribute(subscription.id)}">Revoke management access</button>
+    </div>
+    <p class="form-error" role="status" aria-live="polite"></p>
+  </div>`;
+}
+
+function renderRouteReassignment(order) {
+  const delivery = order.delivery;
+  if (!["pending", "scheduled"].includes(delivery.status) || !order.route?.slotId) return "";
+  const targets = (order.availableRouteSlots || []).filter((slot) => slot.id !== order.route.slotId);
+  if (!targets.length) {
+    return `<div class="ops-action ops-action--warning" data-route-reassignment-panel><h3>Move a paid route reservation</h3><p>No compatible future Boulder route currently has capacity. Open an evidenced replacement route before moving this paid delivery; do not alter payment or inventory records.</p></div>`;
+  }
+  const occurredAt = Date.now();
+  return `<form class="ops-action" data-route-reassignment data-delivery-id="${escapeAttribute(delivery.id)}">
+    <h3>Move paid route reservation</h3>
+    <p>Use only when the booked future route is unavailable before dispatch. The original slot, reservation history, payment, and inventory records remain preserved.</p>
+    <input name="idempotencyKey" type="hidden" value="${escapeAttribute(`route-move-${delivery.id}-${occurredAt}`.toLowerCase())}" />
+    <input name="occurredAt" type="hidden" value="${occurredAt}" />
+    <div class="ops-action__fields">
+      <label class="field"><span>Compatible Boulder route</span><select name="toSlotId" required>${targets.map((slot) => `<option value="${escapeAttribute(slot.id)}">${escapeHtml(formatDateTime(slot.startsAt))} · ${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.remainingStops)} stop${Number(slot.remainingStops) === 1 ? "" : "s"} left</option>`).join("")}</select></label>
+      <label class="field"><span>Reason code</span><input name="reasonCode" value="driver-unavailable" minlength="3" maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:-]{2,79}" required /></label>
+      <label class="field"><span>Evidence reference</span><input name="evidenceRef" minlength="8" maxlength="200" placeholder="callout-record-2026-..." required /></label>
+    </div>
+    <label class="check-row check-row--light"><input name="confirmed" type="checkbox" required /><span>I reviewed the route evidence and confirmed this paid delivery has not been dispatched.</span></label>
+    <button class="button button--ink" type="submit">Move confirmed reservation</button><p class="form-error" role="alert"></p>
+  </form>`;
+}
+
+async function handleRouteReassignment(event) {
+  const form = event.target.closest("form[data-route-reassignment]");
+  if (!form) return;
+  event.preventDefault();
+  const error = form.querySelector(".form-error");
+  error.textContent = "";
+  if (!form.checkValidity()) {
+    form.reportValidity();
+    return;
+  }
+  if (state.busy) return;
+  const values = new FormData(form);
+  setBusy(true);
+  try {
+    await opsFetch(`/internal/deliveries/${encodeURIComponent(form.dataset.deliveryId)}/route-reassignments`, {
+      method: "POST",
+      body: JSON.stringify({
+        toSlotId: values.get("toSlotId"),
+        reasonCode: values.get("reasonCode"),
+        evidenceRef: values.get("evidenceRef"),
+        idempotencyKey: values.get("idempotencyKey"),
+        occurredAt: Number(values.get("occurredAt")),
+        confirmed: values.get("confirmed") === "on"
+      })
+    });
+    await loadOrdersAfterMutation(state.selectedOrderId);
+    await loadRouteSlots();
+    await loadReadiness({ soft: true });
+  } catch (requestError) {
+    if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
+    error.textContent = requestError.userMessage || "The paid route reservation was not moved.";
+  } finally {
+    setBusy(false);
+  }
 }
 
 function renderActions(order) {
@@ -905,11 +1034,40 @@ async function handleStatusAccess(event) {
       body: JSON.stringify({ action, purpose: action === "reissue" ? "email" : "all" })
     });
     message.textContent = action === "reissue"
-      ? "A replacement link is queued for the retained customer email."
+      ? "A replacement link is queued. The current email link remains usable until delivery is accepted."
       : `${Number(result.revoked || 0)} active link${Number(result.revoked || 0) === 1 ? "" : "s"} revoked.`;
   } catch (requestError) {
     if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
     message.textContent = requestError.userMessage || "Status access could not be changed.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function handleSubscriptionAccess(event) {
+  const trigger = event.target.closest("[data-subscription-access]");
+  if (!trigger || state.busy) return;
+  const action = trigger.dataset.subscriptionAccess;
+  const subscriptionId = trigger.dataset.subscriptionIdValue;
+  const panel = trigger.closest("[data-subscription-access-panel]");
+  const message = panel.querySelector(".form-error");
+  if (action === "revoke" && !window.confirm("Revoke the current subscription-management link and cancel any pending replacement delivery?")) return;
+  message.textContent = "";
+  setBusy(true);
+  try {
+    const result = await opsFetch(`/internal/subscriptions/${encodeURIComponent(subscriptionId)}/manage-access`, {
+      method: "POST",
+      body: JSON.stringify({ action })
+    });
+    message.textContent = action === "reissue"
+      ? result.duplicate
+        ? "The pending replacement was reused. The current link is unchanged until provider acceptance."
+        : "A replacement link is queued. The current link is unchanged until provider acceptance."
+      : `Management access revoked${Number(result.cancelledPending || 0) ? " and the pending replacement was cancelled" : ""}.`;
+    await loadOrder(state.selectedOrderId);
+  } catch (requestError) {
+    if (requestError.status === 401) return lockDesk("Credential expired or invalid.");
+    message.textContent = requestError.userMessage || "Subscription management access could not be changed.";
   } finally {
     setBusy(false);
   }

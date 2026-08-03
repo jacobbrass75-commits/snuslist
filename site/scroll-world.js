@@ -18,6 +18,10 @@
     const crossfade = config.crossfade == null ? 0.2 : config.crossfade;
 
     if (!sections.length) return;
+    if (reducedMotion) {
+      container.dataset.motion = "reduced";
+      return;
+    }
 
     container.classList.add("sw-root");
 

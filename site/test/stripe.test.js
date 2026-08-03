@@ -19,7 +19,8 @@ import {
 const env = {
   PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
   PAYMENT_PROVIDER_API_VERSION: "2025-02-24.acacia",
-  STRIPE_DELIVERY_TAX_CODE: "txcd_99999999"
+  STRIPE_DELIVERY_TAX_CODE: "txcd_99999999",
+  PUBLIC_ORIGIN: "https://preview.example.com"
 };
 
 const input = {
@@ -381,6 +382,15 @@ test("Stripe invoice retrieval and hosted portal stay server authenticated", asy
   const portalForm = new URLSearchParams(calls[1].options.body);
   assert.equal(portalForm.get("customer"), "cus_monthly123");
   assert.equal(portalForm.get("configuration"), "bpc_monthly123");
+  assert.equal(portalForm.get("return_url"), "https://preview.example.com/subscription.html");
+  await assert.rejects(
+    () => createStripePortalSession({
+      customerRef: "cus_monthly123",
+      configurationRef: "bpc_monthly123",
+      returnUrl: "https://preview.example.com/subscription.html#token=secret-capability"
+    }, env, fakeFetch),
+    (error) => error.code === "stripe_invalid_portal_return"
+  );
 });
 
 test("Stripe invoice retrieval paginates every authoritative line", async () => {
