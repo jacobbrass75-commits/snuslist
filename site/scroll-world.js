@@ -1,0 +1,443 @@
+/*
+ * Snooze Supply's DOM-scene adaptation of oso95/scroll-world.
+ * The original toolkit is MIT licensed; see ./THIRD_PARTY_NOTICES.md.
+ */
+(function () {
+  "use strict";
+
+  function mountScrollWorld(container, config) {
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const coarsePointer = window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+    const mobileQuery = window.matchMedia("(max-width: 860px)");
+    const isMobile = () => coarsePointer || mobileQuery.matches;
+    const sections = config.sections || [];
+    const connectors = config.connectors || [];
+    const connectorMobile = config.connectorsMobile || [];
+    const sceneWeight = config.sceneScroll || 1.55;
+    const connectorWeight = config.connectorScroll || 0.8;
+    const crossfade = config.crossfade == null ? 0.2 : config.crossfade;
+
+    if (!sections.length) return;
+
+    container.classList.add("sw-root");
+
+    const segments = [];
+    sections.forEach((section, index) => {
+      const scene = {
+        kind: "scene",
+        sectionIndex: index,
+        clip: section.clip,
+        clipMobile: section.clipMobile,
+        weight: section.scroll || sceneWeight,
+        linger: section.linger || 0,
+        accent: section.accent,
+        art: section.art
+      };
+      segments.push(scene);
+      section._segment = scene;
+
+      if (index < sections.length - 1 && connectors[index]) {
+        segments.push({
+          kind: "connector",
+          sectionIndex: index,
+          clip: connectors[index],
+          clipMobile: connectorMobile[index],
+          weight: connectorWeight,
+          accent: sections[index + 1].accent,
+          art: sections[index + 1].art
+        });
+      }
+    });
+
+    const sky = element("div", "sw-sky");
+    sky.innerHTML = '<div class="sw-sky__grid"></div><div class="sw-sky__glow"></div><div class="sw-grain"></div>';
+    const progress = element("div", "sw-progress");
+    const progressFill = element("span");
+    progress.appendChild(progressFill);
+
+    const topbar = element("header", "sw-topbar");
+    const brand = element("a", "sw-brand");
+    brand.href = config.brand?.href || "#world";
+    brand.setAttribute("aria-label", "Snooze Supply home");
+    brand.innerHTML = '<span class="sw-brand__stamp" aria-hidden="true">SS<br><i>CO</i></span><span class="sw-brand__words"><strong>Snooze Supply</strong><small>The Snooze List</small></span>';
+    topbar.appendChild(brand);
+
+    const nav = element("nav", "sw-nav");
+    nav.setAttribute("aria-label", "Story sections");
+    topbar.appendChild(nav);
+
+    const topActions = element("div", "sw-top-actions");
+    topActions.innerHTML = '<button class="sw-bag" type="button" data-open-route><span>CART</span><b data-route-badge>0</b></button>';
+    const joinButton = element("button", "sw-topcta");
+    joinButton.type = "button";
+    joinButton.dataset.openList = "";
+    joinButton.textContent = config.cta?.label || "Join the List";
+    topActions.appendChild(joinButton);
+    topbar.appendChild(topActions);
+
+    const stage = element("div", "sw-stage");
+    const copyLayer = element("div", "sw-copylayer");
+    const route = element("div", "sw-route");
+    route.setAttribute("aria-label", "Journey progress");
+    const hint = element("div", "sw-hint");
+    hint.innerHTML = '<span>SCROLL THE SUPPLY RUN</span><i aria-hidden="true"></i>';
+    const track = element("div", "sw-track");
+
+    [sky, progress, topbar, stage, copyLayer, route, hint, track].forEach((node) => container.appendChild(node));
+
+    segments.forEach((segment) => {
+      const scene = element("div", "sw-scene");
+      scene.style.setProperty("--scene-accent", segment.accent || "#c8d58a");
+      const art = buildArt(segment.art || { type: "origin" });
+      scene.appendChild(art);
+      stage.appendChild(scene);
+
+      segment.element = scene;
+      segment.artElement = art;
+      segment.video = null;
+      segment.loading = false;
+      segment.ready = false;
+      segment.current = 0;
+      segment.target = 0;
+      segment.visible = false;
+    });
+
+    const copies = [];
+    const dots = [];
+    sections.forEach((section, index) => {
+      const article = element("article", "sw-copy");
+      article.style.setProperty("--scene-accent", section.accent || "#c8d58a");
+      const titleTag = index === 0 ? "h1" : "h2";
+      article.innerHTML =
+        `<div class="sw-copy__meta"><span>${pad(index + 1)} / ${pad(sections.length)}</span><i></i><span>${escapeHtml(section.label || "")}</span></div>` +
+        (section.eyebrow ? `<p class="sw-copy__eyebrow">${escapeHtml(section.eyebrow)}</p>` : "") +
+        (section.title ? `<${titleTag} class="sw-copy__title">${escapeHtml(section.title)}</${titleTag}>` : "") +
+        (section.body ? `<p class="sw-copy__body">${escapeHtml(section.body)}</p>` : "") +
+        (section.tags?.length ? `<ul class="sw-copy__tags">${section.tags.map((tag) => `<li>${escapeHtml(tag)}</li>`).join("")}</ul>` : "") +
+        (section.cta ? `<div class="sw-copy__cta">${ctaMarkup(section.cta)}</div>` : "");
+      copyLayer.appendChild(article);
+      article.inert = index !== 0;
+      article.setAttribute("aria-hidden", index === 0 ? "false" : "true");
+      copies.push(article);
+
+      const dot = element("button", "sw-route__dot");
+      dot.type = "button";
+      dot.setAttribute("aria-label", `Go to ${section.label}`);
+      dot.style.setProperty("--scene-accent", section.accent || "#c8d58a");
+      dot.innerHTML = `<span>${pad(index + 1)}</span><i></i><em>${escapeHtml(section.label || "")}</em>`;
+      dot.addEventListener("click", () => jumpTo(index));
+      route.appendChild(dot);
+      dots.push(dot);
+
+      const navButton = element("button", "sw-nav__item");
+      navButton.type = "button";
+      navButton.textContent = section.navLabel || section.label || "";
+      navButton.addEventListener("click", () => jumpTo(index));
+      nav.appendChild(navButton);
+    });
+
+    const clamp = (value, min = 0, max = 1) => Math.min(max, Math.max(min, value));
+    const smooth = (value) => {
+      const x = clamp(value);
+      return x * x * (3 - 2 * x);
+    };
+    const lingerEase = (value, amount) => {
+      const center = value - 0.5;
+      return (1 - amount) * value + amount * (4 * center * center * center + 0.5);
+    };
+
+    let viewportHeight = window.innerHeight;
+    let totalWeight = 0;
+    let activeIndex = -1;
+    let ticking = false;
+    let layoutWidth = window.innerWidth;
+    let userReady = false;
+
+    function layout() {
+      viewportHeight = window.innerHeight;
+      layoutWidth = window.innerWidth;
+      let offset = 0;
+      segments.forEach((segment) => {
+        segment.start = offset * viewportHeight;
+        offset += segment.weight;
+        segment.end = offset * viewportHeight;
+      });
+      totalWeight = offset;
+      track.style.height = `${totalWeight * viewportHeight + viewportHeight}px`;
+      read();
+    }
+
+    function jumpTo(index) {
+      const segment = sections[index]._segment;
+      window.scrollTo({
+        top: segment.start + (segment.end - segment.start) * 0.48,
+        behavior: reducedMotion ? "auto" : "smooth"
+      });
+    }
+
+    function loadClip(segment) {
+      if (reducedMotion || segment.loading || !segment.clip) return;
+      segment.loading = true;
+      const url = isMobile() && segment.clipMobile ? segment.clipMobile : segment.clip;
+
+      fetch(url)
+        .then((response) => (response.ok ? response.blob() : Promise.reject(new Error("clip unavailable"))))
+        .then((blob) => {
+          const video = document.createElement("video");
+          video.className = "sw-scene__video";
+          video.muted = true;
+          video.playsInline = true;
+          video.preload = "auto";
+          video.setAttribute("muted", "");
+          video.setAttribute("playsinline", "");
+          video.src = URL.createObjectURL(blob);
+          video.addEventListener("loadedmetadata", () => {
+            segment.ready = true;
+            read();
+          });
+          video.addEventListener("seeked", () => sceneHasVideo(segment), { once: true });
+          video.addEventListener("loadeddata", () => {
+            video.pause();
+            if (userReady) primeVideo(video);
+          });
+          segment.element.appendChild(video);
+          segment.video = video;
+        })
+        .catch(() => {
+          segment.loading = false;
+        });
+    }
+
+    function sceneHasVideo(segment) {
+      segment.element.classList.add("has-video");
+    }
+
+    function read() {
+      const y = window.scrollY || window.pageYOffset;
+      const fade = Math.max(crossfade * viewportHeight, 80);
+      let currentSegment = 0;
+
+      for (let index = 0; index < segments.length; index += 1) {
+        if (y >= segments[index].start) currentSegment = index;
+      }
+
+      segments.forEach((segment, index) => {
+        if (y > segment.start - viewportHeight * 1.5 && y < segment.end + viewportHeight * 1.5) loadClip(segment);
+        const local = clamp((y - segment.start) / (segment.end - segment.start));
+        segment.target = segment.linger ? lingerEase(local, segment.linger) : local;
+
+        let distance = 0;
+        if (y < segment.start) distance = segment.start - y;
+        if (y > segment.end) distance = y - segment.end;
+        const opacity = smooth(1 - distance / fade);
+        segment.element.style.opacity = opacity;
+        segment.element.style.zIndex = index === currentSegment ? "120" : String(100 + Math.round(opacity * 10));
+        segment.element.style.setProperty("--p", local.toFixed(4));
+        segment.visible = opacity > 0.001;
+
+        if (!segment.ready) {
+          const zoom = reducedMotion ? 1 : 0.96 + local * 0.18;
+          const drift = reducedMotion ? 0 : (0.5 - local) * 2.4;
+          const rotate = reducedMotion ? 0 : (local - 0.5) * 0.7;
+          segment.artElement.style.transform = `translate3d(${isMobile() ? 0 : 5}vw, ${drift}vh, 0) scale(${zoom}) rotate(${rotate}deg)`;
+        }
+      });
+
+      sections.forEach((section, index) => {
+        const segment = section._segment;
+        const position = clamp((y - segment.start) / (segment.end - segment.start));
+        const before = y < segment.start;
+        const after = y > segment.end;
+        let opacity;
+
+        if (index === 0) opacity = after ? 0 : smooth(1 - position / 0.7);
+        else if (index === sections.length - 1) opacity = before ? 0 : smooth(position / 0.38);
+        else opacity = before || after ? 0 : smooth(1 - Math.abs(position - 0.5) / 0.5);
+
+        copies[index].style.opacity = opacity;
+        copies[index].style.transform = reducedMotion ? "none" : `translateY(${(0.5 - position) * 3.2}vh)`;
+        copies[index].style.pointerEvents = opacity > 0.55 ? "auto" : "none";
+        copies[index].inert = opacity <= 0.55;
+        copies[index].setAttribute("aria-hidden", opacity > 0.05 ? "false" : "true");
+      });
+
+      const segment = segments[currentSegment];
+      const nextIndex = segment.kind === "scene"
+        ? segment.sectionIndex
+        : ((y - segment.start) / (segment.end - segment.start) > 0.5 ? segment.sectionIndex + 1 : segment.sectionIndex);
+      const nearest = clamp(nextIndex, 0, sections.length - 1);
+
+      if (nearest !== activeIndex) {
+        activeIndex = nearest;
+        dots.forEach((dot, index) => {
+          const current = index === nearest;
+          dot.classList.toggle("is-active", current);
+          if (current) dot.setAttribute("aria-current", "step");
+          else dot.removeAttribute("aria-current");
+        });
+        nav.querySelectorAll(".sw-nav__item").forEach((item, index) => {
+          const current = index === nearest;
+          item.classList.toggle("is-active", current);
+          if (current) item.setAttribute("aria-current", "page");
+          else item.removeAttribute("aria-current");
+        });
+        container.style.setProperty("--sw-accent", sections[nearest].accent || "#c8d58a");
+      }
+
+      progressFill.style.transform = `scaleX(${clamp(y / (totalWeight * viewportHeight))})`;
+      hint.style.opacity = String(clamp(1 - y / (0.52 * viewportHeight)));
+      ticking = false;
+    }
+
+    function animateVideos() {
+      const threshold = isMobile() ? 0.025 : 0.009;
+      segments.forEach((segment) => {
+        if (!segment.ready || !segment.video || segment.video.seeking) return;
+        if (!segment.visible && Math.abs(segment.current - segment.target) < 0.002) return;
+        segment.current += (segment.target - segment.current) * (reducedMotion ? 1 : 0.18);
+        const targetTime = clamp(segment.current, 0, 0.999) * (segment.video.duration || 1);
+        if (Math.abs(segment.video.currentTime - targetTime) > threshold) {
+          try { segment.video.currentTime = targetTime; } catch (_) { /* no-op */ }
+        }
+      });
+      requestAnimationFrame(animateVideos);
+    }
+
+    function primeVideo(video) {
+      if (!isMobile() || !video) return;
+      try {
+        const promise = video.play();
+        if (promise?.then) promise.then(() => video.pause()).catch(() => {});
+      } catch (_) { /* no-op */ }
+    }
+
+    function onFirstGesture() {
+      if (userReady) return;
+      userReady = true;
+      segments.forEach((segment) => primeVideo(segment.video));
+    }
+
+    function onResize() {
+      if (coarsePointer && window.innerWidth === layoutWidth) return;
+      layout();
+    }
+
+    window.addEventListener("pointerdown", onFirstGesture, { once: true, passive: true });
+    window.addEventListener("touchstart", onFirstGesture, { once: true, passive: true });
+    window.addEventListener("scroll", () => {
+      if (!ticking) {
+        ticking = true;
+        requestAnimationFrame(read);
+      }
+    }, { passive: true });
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", layout);
+    window.addEventListener("load", layout);
+
+    layout();
+    requestAnimationFrame(animateVideos);
+
+    return { jumpTo, sections };
+  }
+
+  function buildArt(art) {
+    const wrapper = element("div", `sw-art sw-art--${art.type || "origin"}`);
+    wrapper.setAttribute("aria-hidden", "true");
+    wrapper.innerHTML = ART_TEMPLATES[art.type] || ART_TEMPLATES.origin;
+    return wrapper;
+  }
+
+  function tin(label, number, tone, detail) {
+    return `<div class="tin tin--${tone}"><div class="tin__rim"></div><div class="tin__face"><small>NORDIC / ${number}</small><strong>${label}</strong><span>${detail}</span></div></div>`;
+  }
+
+  const ART_TEMPLATES = {
+    origin: `
+      <div class="scene-chip">57.7089° N → 39.7392° N</div>
+      <div class="sun-disc"></div>
+      <div class="mountain mountain--one"></div><div class="mountain mountain--two"></div><div class="mountain mountain--three"></div>
+      <div class="fjord"></div><div class="pier"></div>
+      <div class="cargo-crate"><i></i><span>STHLM<br>→ DEN</span></div>
+      <div class="route-arc"><i></i><b></b></div>
+      ${tin("BIRCH MINT", "01", "mint", "SLIM · 6 MG")}
+      <div class="manifest-card"><small>FIELD NOTE 001</small><strong>Small-batch finds.<br>Close-to-home drops.</strong></div>
+    `,
+    vault: `
+      <div class="scene-chip">THE SNOOZE LIST · 100 SPOTS</div>
+      <div class="vault-shell"><div class="vault-grid"></div><div class="vault-light vault-light--one"></div><div class="vault-light vault-light--two"></div></div>
+      <div class="display-shelf display-shelf--top"></div><div class="display-shelf display-shelf--bottom"></div>
+      <div class="vault-tins">
+        ${tin("BIRCH MINT", "01", "mint", "6 MG / POUCH")}
+        ${tin("JUNIPER", "04", "citrus", "3 MG / POUCH")}
+        ${tin("DARK ROAST", "07", "coffee", "6 MG / POUCH")}
+        ${tin("NORTH STAR", "09", "ice", "9 MG / POUCH")}
+      </div>
+      <div class="list-card"><span>FOUNDING MEMBER</span><strong>038</strong><small>NO. / 100</small></div>
+    `,
+    finder: `
+      <div class="scene-chip">FIND YOUR LANE</div>
+      <div class="flavor-board">
+        <div class="flavor-tile flavor-tile--mint"><span>01</span><strong>MINT</strong><small>CRISP / DRY</small></div>
+        <div class="flavor-tile flavor-tile--citrus"><span>02</span><strong>CITRUS</strong><small>BRIGHT / CLEAN</small></div>
+        <div class="flavor-tile flavor-tile--botanical"><span>03</span><strong>BOTANICAL</strong><small>GREEN / HERBAL</small></div>
+        <div class="flavor-tile flavor-tile--coffee"><span>04</span><strong>COFFEE</strong><small>ROAST / SPICE</small></div>
+      </div>
+      <div class="selector-dial"><i></i><span>YOUR<br>LANE</span></div>
+      ${tin("HOUSE PICK", "CO", "cream", "MATCHED FOR YOU")}
+      <div class="spec-card"><small>FORMAT</small><strong>SLIM</strong><small>STRENGTH</small><strong>6 MG</strong></div>
+    `,
+    route: `
+      <div class="scene-chip">THE ROUTE · COLORADO ONLY</div>
+      <div class="map-plate"><div class="map-grid"></div><span class="map-label">COLORADO</span></div>
+      <div class="route-road route-road--one"></div><div class="route-road route-road--two"></div>
+      <div class="map-pin map-pin--one"><i></i><span>DEN</span></div><div class="map-pin map-pin--two"><i></i><span>FOCO</span></div><div class="map-pin map-pin--three"><i></i><span>GOLDEN</span></div>
+      <div class="delivery-van"><div class="van-top"></div><div class="van-body"><b>SS / CO</b></div><i></i><i></i></div>
+      <div class="handoff-card"><small>ATTENDED DELIVERY</small><strong>WE CHECK ID<br>AT THE DOOR.</strong><span>21+ · NO DOORSTEP DROP</span></div>
+    `,
+    bogo: `
+      <div class="scene-chip">THE HOUSE PAIR · PREVIEW OFFER</div>
+      <div class="offer-ticket"><small>DROP 001 / TEST OFFER</small><strong>PAIR<br>THE<br>NORTH.</strong><span>FIXED-PRICE BUNDLE PREVIEW</span></div>
+      <div class="sleeve sleeve--one"><i></i>${tin("BIRCH MINT", "01", "mint", "6 MG / POUCH")}${tin("JUNIPER", "04", "citrus", "3 MG / POUCH")}</div>
+      <div class="sleeve sleeve--two"><i></i>${tin("DARK ROAST", "07", "coffee", "6 MG / POUCH")}${tin("NORTH STAR", "09", "ice", "9 MG / POUCH")}</div>
+      <div class="legal-tag"><span>PROMO STATUS</span><strong>PREVIEW</strong><small>NO LIVE OFFER</small></div>
+    `,
+    monthly: `
+      <div class="scene-chip">MONTHLY NORTHBOUND</div>
+      <div class="parcel"><div class="parcel__lid"><span>SNOOZE SUPPLY</span><small>PACKED FOR THE LIST</small></div><div class="parcel__base"></div></div>
+      <div class="parcel-tins">
+        ${tin("BIRCH", "01", "mint", "6 MG")}${tin("JUNIPER", "04", "citrus", "3 MG")}${tin("ROAST", "07", "coffee", "6 MG")}
+      </div>
+      <div class="calendar-card"><small>NEXT ROUTE</small><strong>SEP<br>03</strong><span>SKIP · PAUSE · CANCEL</span></div>
+      <div class="final-stamp"><span>SS</span><i>CO</i><small>FOUNDING LIST</small></div>
+    `
+  };
+
+  function element(tag, className) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (character) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
+    })[character]);
+  }
+
+  function pad(value) {
+    return String(value).padStart(2, "0");
+  }
+
+  function ctaMarkup(cta) {
+    let markup = "";
+    if (cta.primary) {
+      markup += `<a class="sw-btn sw-btn--primary" href="${escapeHtml(cta.primary.href || "#")}"${cta.primary.action ? ` data-${escapeHtml(cta.primary.action)}` : ""}>${escapeHtml(cta.primary.label)}</a>`;
+    }
+    if (cta.secondary) {
+      markup += `<a class="sw-btn sw-btn--ghost" href="${escapeHtml(cta.secondary.href || "#")}"${cta.secondary.action ? ` data-${escapeHtml(cta.secondary.action)}` : ""}>${escapeHtml(cta.secondary.label)}</a>`;
+    }
+    return markup;
+  }
+
+  window.mountScrollWorld = mountScrollWorld;
+})();

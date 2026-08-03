@@ -1,0 +1,21 @@
+{
+  "name": "snooze-supply-storefront",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build && node scripts/prepare-dist.mjs",
+    "check": "node --check app.js && node --check scroll-world.js && node --check worker/index.js && node --check worker/lib.js",
+    "test": "node --test",
+    "verify": "npm run check && npm test && npm run build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260801.1",
+    "vite": "8.2.0"
+  },
+  "dependencies": {
+    "drizzle-orm": "^0.45.2"
+  }
+}

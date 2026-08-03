@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1714" />
+    <meta
+      name="description"
+      content="Snooze Supply is a Colorado availability list and local-delivery concept for verified adults 21+."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Snooze Supply | Sweden-picked. Colorado-dropped." />
+    <meta property="og:description" content="Join The Snooze List for verified Colorado availability updates. Adults 21+ only." />
+    <meta property="og:image" content="./og.png" />
+    <meta property="og:image:alt" content="Snooze Supply tins and a Colorado delivery manifest on dark wool." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Snooze Supply | Sweden-picked. Colorado-dropped." />
+    <meta name="twitter:description" content="Join The Snooze List for verified Colorado availability updates. Adults 21+ only." />
+    <meta name="twitter:image" content="./og.png" />
+    <meta name="robots" content="noindex,nofollow" />
+    <title>Snooze Supply | Sweden-picked. Colorado-dropped.</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#shop">Skip to shop availability</a>
+
+    <a class="concept-flag" href="./legal.html" aria-label="Read launch status and requirements">
+      <span></span> Private preview | checkout is off
+    </a>
+
+    <main id="world" aria-label="Snooze Supply introduction"></main>
+
+    <section class="trust-rail" aria-label="Service principles">
+      <div><strong>21+ only</strong><span>Identity check required before purchase and at handoff.</span></div>
+      <div><strong>Colorado delivery</strong><span>Scheduled, attended delivery in approved service areas only.</span></div>
+      <div><strong>Verified catalog</strong><span>Only exact products cleared for sale can appear at checkout.</span></div>
+    </section>
+
+    <section class="store-section" id="shop" aria-labelledby="shop-title">
+      <div class="section-heading">
+        <div>
+          <p class="kicker">Current availability</p>
+          <h2 id="shop-title">Shop the verified drop.</h2>
+        </div>
+        <p id="catalog-status" class="availability-pill" aria-live="polite">Checking the drop...</p>
+      </div>
+
+      <div class="eligibility-card">
+        <div>
+          <p class="kicker">Colorado service check</p>
+          <h3>See whether delivery is available in your ZIP.</h3>
+          <p>We only need a ZIP here. A full delivery address is collected securely during checkout, never on the waitlist.</p>
+        </div>
+        <form id="delivery-check-form" class="zip-form" novalidate>
+          <label class="field field--compact">
+            <span>Delivery ZIP</span>
+            <input name="postalCode" inputmode="numeric" autocomplete="postal-code" pattern="[0-9]{5}" maxlength="5" required />
+          </label>
+          <button class="button button--cream" type="submit">Check my ZIP</button>
+          <p class="form-status" id="delivery-result" role="status"></p>
+        </form>
+      </div>
+
+      <div class="catalog catalog--page" id="catalog" aria-live="polite" aria-label="Verified product catalog">
+        <div class="catalog-empty">
+          <span class="catalog-empty__mark" aria-hidden="true">SS</span>
+          <h3>Loading verified availability.</h3>
+          <p>Products only appear after catalog, licensing, tax, inventory, age-verification, and payment controls are active.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="membership-section" id="list" aria-labelledby="membership-title">
+      <div class="membership-section__art" aria-hidden="true"><span>THE<br />SNOOZE<br />LIST</span></div>
+      <div class="membership-section__copy">
+        <p class="kicker">The Snooze List</p>
+        <h2 id="membership-title">A small Colorado list for hard-to-find drops.</h2>
+        <p>Join for availability and service-area updates. No payment, street address, or government ID is requested to join.</p>
+        <ul class="plain-checks">
+          <li>Colorado availability updates</li>
+          <li>Flavor preferences, not a purchase commitment</li>
+          <li>One-click unsubscribe</li>
+        </ul>
+        <button class="button button--ink" type="button" data-open-list>Join The Snooze List</button>
+      </div>
+    </section>
+
+    <section class="process-section" id="delivery" aria-labelledby="delivery-title">
+      <div class="section-heading section-heading--light">
+        <div><p class="kicker">How it works</p><h2 id="delivery-title">Local, attended, and deliberately simple.</h2></div>
+      </div>
+      <ol class="process-grid">
+        <li><span>01</span><h3>Check the drop</h3><p>See verified products and whether your ZIP is currently served.</p></li>
+        <li><span>02</span><h3>Verify 21+</h3><p>Complete identity and age verification before payment. A site gate alone never counts.</p></li>
+        <li><span>03</span><h3>Choose a window</h3><p>Select an eligible delivery window for your verified Colorado address.</p></li>
+        <li><span>04</span><h3>Show ID</h3><p>An adult 21+ employee checks your government ID at the attended handoff.</p></li>
+      </ol>
+    </section>
+
+    <section class="faq-section" id="faq" aria-labelledby="faq-title">
+      <p class="kicker">Straight answers</p>
+      <h2 id="faq-title">Before you join.</h2>
+      <div class="faq-grid">
+        <details><summary>Can anyone buy?</summary><p>No. Any future purchase is limited to verified adults 21+ in an active Colorado service area.</p></details>
+        <details><summary>Do you ship?</summary><p>No. The operating model is scheduled, attended local delivery only. No mail, doorstep drop, or third-party courier.</p></details>
+        <details><summary>Why is checkout off?</summary><p>This private preview stays fail-closed until the exact catalog, licenses, delivery permit, tax setup, age checks, inventory, and payment approval are recorded server-side.</p></details>
+        <details><summary>Are subscriptions or BOGO offers live?</summary><p>No. They remain off until their pricing, recurring terms, cancellation controls, tax treatment, and promotion rules are reviewed and implemented.</p></details>
+      </div>
+    </section>
+
+    <footer class="site-footer">
+      <div class="site-footer__brand"><strong>Snooze Supply</strong><span>Sweden-picked. Colorado-dropped.</span></div>
+      <nav aria-label="Policies">
+        <a href="./legal.html">Launch status</a>
+        <a href="./privacy.html">Privacy</a>
+        <a href="./terms.html">Terms</a>
+      </nav>
+      <p>Adults 21+ only. Nicotine is addictive. No health, safety, therapeutic, or cessation claims.</p>
+      <small>&copy; <span id="copyright-year"></span> Snooze Supply. Private preview; no live sales.</small>
+    </footer>
+
+    <dialog class="gate" id="age-gate" aria-labelledby="age-title">
+      <form class="gate__card" id="age-form" method="dialog" novalidate>
+        <div class="gate__stamp" aria-hidden="true">SS / CO</div>
+        <p class="kicker">Adults 21+ only</p>
+        <h2 id="age-title">Are you 21 or older?</h2>
+        <p class="gate__lede">Snooze Supply is intended only for adults 21+ who already use nicotine.</p>
+        <label class="check-row">
+          <input id="age-confirm" name="ageConfirmed" type="checkbox" required />
+          <span>I confirm that I am at least 21 years old.</span>
+        </label>
+        <p class="form-error" id="age-error" role="alert"></p>
+        <div class="gate__actions">
+          <button class="button button--cream" type="submit">Enter site</button>
+          <a class="text-button" id="leave-site" href="https://www.google.com/">I am under 21</a>
+        </div>
+        <p class="microcopy">This gate is not identity verification. Purchase requires a separate verified check.</p>
+      </form>
+    </dialog>
+
+    <dialog class="modal" id="list-modal" aria-labelledby="list-title">
+      <div class="modal__shell modal__shell--waitlist">
+        <button class="modal__close" type="button" data-close-dialog aria-label="Close">&times;</button>
+        <section class="modal__intro">
+          <p class="kicker">Colorado availability</p>
+          <h2 id="list-title">Join The Snooze List.</h2>
+          <p>Get drop and service-area updates. Joining does not reserve a product, create an order, or authorize a charge.</p>
+          <ol class="route-steps">
+            <li><span>01</span> Join</li>
+            <li><span>02</span> Confirm</li>
+            <li><span>03</span> Hear about verified drops</li>
+          </ol>
+        </section>
+
+        <form class="signup-form" id="signup-form" novalidate>
+          <label class="field"><span>Email</span><input name="email" type="email" autocomplete="email" maxlength="254" required /></label>
+          <div class="form-grid form-grid--two">
+            <label class="field"><span>First name <em>optional</em></span><input name="firstName" autocomplete="given-name" maxlength="50" /></label>
+            <label class="field"><span>Colorado ZIP</span><input name="postalCode" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" autocomplete="postal-code" required /></label>
+          </div>
+
+          <fieldset class="choice-group">
+            <legend>Flavor interests <em>optional</em></legend>
+            <label><input type="checkbox" name="lane" value="mint" /><span>Mint</span></label>
+            <label><input type="checkbox" name="lane" value="citrus" /><span>Citrus</span></label>
+            <label><input type="checkbox" name="lane" value="botanical" /><span>Botanical</span></label>
+            <label><input type="checkbox" name="lane" value="coffee" /><span>Coffee</span></label>
+          </fieldset>
+
+          <label class="field">
+            <span>Update preference</span>
+            <select name="cadence">
+              <option value="drops">Verified drop alerts</option>
+              <option value="monthly">Monthly availability summary</option>
+            </select>
+          </label>
+
+          <div class="sr-only" aria-hidden="true"><label>Website<input name="website" tabindex="-1" autocomplete="off" /></label></div>
+          <input name="turnstileToken" type="hidden" value="" />
+          <div id="turnstile-container" class="turnstile-container" hidden></div>
+
+          <label class="check-row check-row--light">
+            <input name="ageAttested" type="checkbox" required />
+            <span>I confirm I am at least 21 years old.</span>
+          </label>
+          <label class="check-row check-row--light">
+            <input name="marketingConsent" type="checkbox" required />
+            <span>I agree to receive availability emails and accept the <a href="./privacy.html">Privacy Notice</a>. I can unsubscribe anytime.</span>
+          </label>
+          <p class="form-error" id="signup-error" role="alert"></p>
+          <button class="button button--ink button--wide" type="submit">Join The Snooze List</button>
+          <p class="microcopy microcopy--dark">We collect only the details shown here. No street address, birth date, ID, or payment data is needed to join.</p>
+        </form>
+
+        <section class="success-panel" id="signup-success" hidden aria-live="polite">
+          <p class="kicker">Request received</p>
+          <h2>Check your inbox.</h2>
+          <p>If the address is eligible, you will receive a confirmation email. Nothing was ordered or charged.</p>
+          <button class="button button--ink" type="button" data-close-dialog>Done</button>
+        </section>
+      </div>
+    </dialog>
+
+    <dialog class="route-drawer" id="route-drawer" aria-labelledby="cart-title">
+      <div class="route-drawer__head">
+        <div><p class="kicker">Verified catalog only</p><h2 id="cart-title">Your cart</h2></div>
+        <button class="modal__close modal__close--dark" type="button" data-close-dialog aria-label="Close">&times;</button>
+      </div>
+      <div class="route-lines route-lines--drawer" id="route-lines" aria-live="polite"><p class="empty-state">Your cart is empty.</p></div>
+      <aside class="route-summary route-summary--cart">
+        <div class="route-summary__top">
+          <div><p class="kicker">Cart</p><strong id="route-count">0 items</strong></div>
+          <button class="text-button text-button--dark" id="clear-route" type="button">Clear</button>
+        </div>
+        <div class="route-total"><span>Subtotal</span><strong id="route-total">$0.00</strong></div>
+        <button class="button button--cream button--wide" id="checkout-button" type="button" disabled>Checkout unavailable</button>
+        <p class="checkout-note" id="checkout-note" aria-live="polite">Checkout remains off until every launch control is active.</p>
+      </aside>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./config.js"></script>
+    <script type="module" src="./scroll-world.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,485 @@
+import { sql } from "drizzle-orm";
+import { check, index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+const timestamps = {
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull()
+};
+
+export const siteSettings = sqliteTable(
+  "site_settings",
+  {
+    id: integer("id").primaryKey(),
+    waitlistCapacity: integer("waitlist_capacity").notNull().default(100),
+    waitlistOpen: integer("waitlist_open", { mode: "boolean" }).notNull().default(true),
+    marketingConsentVersion: text("marketing_consent_version").notNull(),
+    privacyPolicyVersion: text("privacy_policy_version").notNull(),
+    termsVersion: text("terms_version").notNull(),
+    ...timestamps
+  },
+  (table) => [
+    check("ck_site_settings_singleton", sql`${table.id} = 1`),
+    check("ck_site_settings_capacity", sql`${table.waitlistCapacity} BETWEEN 1 AND 10000`)
+  ]
+);
+
+export const waitlistMembers = sqliteTable(
+  "waitlist_members",
+  {
+    id: text("id").primaryKey(),
+    emailLookupHmac: text("email_lookup_hmac").notNull(),
+    piiKeyVersion: integer("pii_key_version").notNull(),
+    emailCipher: text("email_cipher").notNull(),
+    emailIv: text("email_iv").notNull(),
+    firstNameCipher: text("first_name_cipher"),
+    firstNameIv: text("first_name_iv"),
+    postalCode: text("postal_code").notNull(),
+    lanesJson: text("lanes_json").notNull().default("[]"),
+    cadence: text("cadence").notNull().default("drops"),
+    inviteCodeHmac: text("invite_code_hmac"),
+    ageAttestedAt: integer("age_attested_at", { mode: "timestamp_ms" }).notNull(),
+    consentVersion: text("consent_version").notNull(),
+    consentAt: integer("consent_at", { mode: "timestamp_ms" }).notNull(),
+    confirmationTokenHash: text("confirmation_token_hash"),
+    confirmationExpiresAt: integer("confirmation_expires_at", { mode: "timestamp_ms" }),
+    unsubscribeTokenHash: text("unsubscribe_token_hash").notNull(),
+    confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
+    status: text("status").notNull().default("pending"),
+    ...timestamps,
+    unsubscribedAt: integer("unsubscribed_at", { mode: "timestamp_ms" }),
+    retentionDeleteAt: integer("retention_delete_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    uniqueIndex("uq_waitlist_email_hmac").on(table.emailLookupHmac),
+    uniqueIndex("uq_waitlist_unsubscribe_token").on(table.unsubscribeTokenHash),
+    index("idx_waitlist_status_created").on(table.status, table.createdAt),
+    index("idx_waitlist_postal_code").on(table.postalCode),
+    check("ck_waitlist_postal_code", sql`length(${table.postalCode}) = 5`),
+    check("ck_waitlist_cadence", sql`${table.cadence} IN ('drops', 'monthly')`),
+    check("ck_waitlist_status", sql`${table.status} IN ('pending', 'active', 'unsubscribed', 'deleted')`),
+    check("ck_waitlist_lanes_json", sql`json_valid(${table.lanesJson})`)
+  ]
+);
+
+export const waitlistEvents = sqliteTable(
+  "waitlist_events",
+  {
+    id: text("id").primaryKey(),
+    memberId: text("member_id").notNull().references(() => waitlistMembers.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    consentVersion: text("consent_version"),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    index("idx_waitlist_events_member").on(table.memberId, table.occurredAt),
+    check("ck_waitlist_event_kind", sql`${table.kind} IN ('joined', 'confirmed', 'reconsented', 'unsubscribed', 'deleted')`)
+  ]
+);
+
+export const deliveryZones = sqliteTable(
+  "delivery_zones",
+  {
+    id: text("id").primaryKey(),
+    postalCode: text("postal_code").notNull(),
+    locality: text("locality").notNull(),
+    zoneVersion: text("zone_version").notNull(),
+    status: text("status").notNull().default("disabled"),
+    deliveryDay: text("delivery_day"),
+    orderCutoff: text("order_cutoff"),
+    effectiveAt: integer("effective_at", { mode: "timestamp_ms" }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("uq_delivery_zone_postal_version").on(table.postalCode, table.zoneVersion),
+    index("idx_delivery_zones_status").on(table.status, table.postalCode),
+    check("ck_delivery_zone_postal", sql`length(${table.postalCode}) = 5`),
+    check("ck_delivery_zone_status", sql`${table.status} IN ('active', 'disabled')`)
+  ]
+);
+
+export const catalogSkus = sqliteTable(
+  "catalog_skus",
+  {
+    sku: text("sku").primaryKey(),
+    displayName: text("display_name").notNull(),
+    brand: text("brand").notNull(),
+    countryOfManufacture: text("country_of_manufacture").notNull(),
+    productClass: text("product_class").notNull(),
+    flavor: text("flavor").notNull(),
+    format: text("format").notNull(),
+    strengthMg: integer("strength_mg").notNull(),
+    pouchesPerCan: integer("pouches_per_can").notNull(),
+    maxQuantity: integer("max_quantity").notNull().default(12),
+    active: integer("active", { mode: "boolean" }).notNull().default(false),
+    marketingAuthorityRef: text("marketing_authority_ref").notNull(),
+    authorityCheckedAt: integer("authority_checked_at", { mode: "timestamp_ms" }).notNull(),
+    authorityReviewExpiresAt: integer("authority_review_expires_at", { mode: "timestamp_ms" }).notNull(),
+    distributorSku: text("distributor_sku").notNull(),
+    taxClass: text("tax_class").notNull(),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("uq_catalog_distributor_sku").on(table.distributorSku),
+    index("idx_catalog_active_review").on(table.active, table.authorityReviewExpiresAt),
+    check("ck_catalog_strength", sql`${table.strengthMg} > 0`),
+    check("ck_catalog_pouch_count", sql`${table.pouchesPerCan} > 0`),
+    check("ck_catalog_max_quantity", sql`${table.maxQuantity} BETWEEN 1 AND 24`),
+    check("ck_catalog_class", sql`${table.productClass} IN ('nicotine_pouch', 'snus')`)
+  ]
+);
+
+export const catalogPrices = sqliteTable(
+  "catalog_prices",
+  {
+    sku: text("sku").notNull().references(() => catalogSkus.sku, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    mode: text("mode").notNull(),
+    priceRef: text("price_ref").notNull(),
+    unitAmount: integer("unit_amount").notNull(),
+    currency: text("currency").notNull().default("usd"),
+    taxRateRef: text("tax_rate_ref"),
+    active: integer("active", { mode: "boolean" }).notNull().default(false),
+    ...timestamps
+  },
+  (table) => [
+    primaryKey({ columns: [table.sku, table.provider, table.mode] }),
+    uniqueIndex("uq_catalog_prices_provider_ref").on(table.provider, table.priceRef),
+    check("ck_catalog_price_mode", sql`${table.mode} IN ('one_time', 'subscription')`),
+    check("ck_catalog_price_amount", sql`${table.unitAmount} > 0`),
+    check("ck_catalog_price_currency", sql`${table.currency} = 'usd'`)
+  ]
+);
+
+export const complianceControls = sqliteTable(
+  "compliance_controls",
+  {
+    control: text("control").primaryKey(),
+    approved: integer("approved", { mode: "boolean" }).notNull().default(false),
+    jurisdiction: text("jurisdiction").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    approvedAt: integer("approved_at", { mode: "timestamp_ms" }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+    lastReviewedAt: integer("last_reviewed_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [index("idx_compliance_controls_approved_expiry").on(table.approved, table.expiresAt)]
+);
+
+export const checkoutFlows = sqliteTable(
+  "checkout_flows",
+  {
+    id: text("id").primaryKey(),
+    cookieSecretHash: text("cookie_secret_hash").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [uniqueIndex("uq_checkout_flow_cookie_hash").on(table.cookieSecretHash)]
+);
+
+export const verificationGrants = sqliteTable(
+  "verification_grants",
+  {
+    id: text("id").primaryKey(),
+    flowId: text("flow_id").notNull().references(() => checkoutFlows.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    provider: text("provider").notNull(),
+    providerRef: text("provider_ref").notNull(),
+    status: text("status").notNull().default("pending"),
+    zoneId: text("zone_id").references(() => deliveryZones.id),
+    payloadKeyVersion: integer("payload_key_version"),
+    payloadCipher: text("payload_cipher"),
+    payloadIv: text("payload_iv"),
+    verifiedAt: integer("verified_at", { mode: "timestamp_ms" }),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    consumedAt: integer("consumed_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    uniqueIndex("uq_verification_provider_ref").on(table.provider, table.providerRef),
+    index("idx_verification_flow_kind_status").on(table.flowId, table.kind, table.status),
+    check("ck_verification_kind", sql`${table.kind} IN ('age', 'delivery')`),
+    check("ck_verification_status", sql`${table.status} IN ('pending', 'verified', 'failed', 'consumed', 'expired')`)
+  ]
+);
+
+export const checkoutAttempts = sqliteTable(
+  "checkout_attempts",
+  {
+    id: text("id").primaryKey(),
+    flowId: text("flow_id").notNull().references(() => checkoutFlows.id),
+    idempotencyHash: text("idempotency_hash").notNull(),
+    requestFingerprint: text("request_fingerprint").notNull(),
+    paymentProvider: text("payment_provider").notNull(),
+    providerSessionId: text("provider_session_id"),
+    providerSessionUrl: text("provider_session_url"),
+    status: text("status").notNull().default("pending"),
+    mode: text("mode").notNull(),
+    subtotalAmount: integer("subtotal_amount").notNull().default(0),
+    discountAmount: integer("discount_amount").notNull().default(0),
+    deliveryAmount: integer("delivery_amount").notNull().default(0),
+    taxAmount: integer("tax_amount").notNull().default(0),
+    totalAmount: integer("total_amount").notNull().default(0),
+    currency: text("currency").notNull().default("usd"),
+    ...timestamps,
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_checkout_idempotency_hash").on(table.idempotencyHash),
+    uniqueIndex("uq_checkout_provider_session").on(table.paymentProvider, table.providerSessionId),
+    index("idx_checkout_status_expiry").on(table.status, table.expiresAt),
+    check("ck_checkout_status", sql`${table.status} IN ('pending', 'created', 'paid', 'expired', 'failed', 'refunded')`),
+    check("ck_checkout_mode", sql`${table.mode} IN ('one_time', 'subscription')`),
+    check("ck_checkout_currency", sql`${table.currency} = 'usd'`),
+    check("ck_checkout_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} >= 0`)
+  ]
+);
+
+export const checkoutLines = sqliteTable(
+  "checkout_lines",
+  {
+    checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id, { onDelete: "cascade" }),
+    sku: text("sku").notNull().references(() => catalogSkus.sku),
+    quantity: integer("quantity").notNull(),
+    unitAmount: integer("unit_amount").notNull(),
+    priceRef: text("price_ref").notNull()
+  },
+  (table) => [
+    primaryKey({ columns: [table.checkoutId, table.sku] }),
+    check("ck_checkout_line_quantity", sql`${table.quantity} BETWEEN 1 AND 24`),
+    check("ck_checkout_line_amount", sql`${table.unitAmount} > 0`)
+  ]
+);
+
+export const inventoryLots = sqliteTable(
+  "inventory_lots",
+  {
+    id: text("id").primaryKey(),
+    sku: text("sku").notNull().references(() => catalogSkus.sku),
+    lotCode: text("lot_code").notNull(),
+    supplierInvoiceRef: text("supplier_invoice_ref").notNull(),
+    quantityReceived: integer("quantity_received").notNull(),
+    quantityAvailable: integer("quantity_available").notNull(),
+    receivedAt: integer("received_at", { mode: "timestamp_ms" }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("uq_inventory_lot_code").on(table.sku, table.lotCode),
+    index("idx_inventory_lots_available_expiry").on(table.sku, table.quantityAvailable, table.expiresAt),
+    check("ck_inventory_received", sql`${table.quantityReceived} >= 0`),
+    check("ck_inventory_available", sql`${table.quantityAvailable} >= 0 AND ${table.quantityAvailable} <= ${table.quantityReceived}`)
+  ]
+);
+
+export const inventoryReservations = sqliteTable(
+  "inventory_reservations",
+  {
+    id: text("id").primaryKey(),
+    checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id, { onDelete: "cascade" }),
+    lotId: text("lot_id").notNull().references(() => inventoryLots.id),
+    quantity: integer("quantity").notNull(),
+    status: text("status").notNull().default("reserved"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+    releasedAt: integer("released_at", { mode: "timestamp_ms" }),
+    consumedAt: integer("consumed_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    uniqueIndex("uq_inventory_reservation_checkout_lot").on(table.checkoutId, table.lotId),
+    index("idx_inventory_reservations_status_expiry").on(table.status, table.expiresAt),
+    check("ck_inventory_reservation_quantity", sql`${table.quantity} > 0`),
+    check("ck_inventory_reservation_status", sql`${table.status} IN ('reserved', 'released', 'consumed', 'expired')`)
+  ]
+);
+
+export const paymentEvents = sqliteTable(
+  "payment_events",
+  {
+    provider: text("provider").notNull(),
+    eventId: text("event_id").notNull(),
+    eventType: text("event_type").notNull(),
+    payloadHash: text("payload_hash").notNull(),
+    status: text("status").notNull().default("received"),
+    receivedAt: integer("received_at", { mode: "timestamp_ms" }).notNull(),
+    processedAt: integer("processed_at", { mode: "timestamp_ms" }),
+    errorCode: text("error_code")
+  },
+  (table) => [
+    primaryKey({ columns: [table.provider, table.eventId] }),
+    index("idx_payment_events_status_received").on(table.status, table.receivedAt),
+    check("ck_payment_event_status", sql`${table.status} IN ('received', 'processed', 'failed', 'ignored')`)
+  ]
+);
+
+export const orders = sqliteTable(
+  "orders",
+  {
+    id: text("id").primaryKey(),
+    checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id),
+    paymentProvider: text("payment_provider").notNull(),
+    providerPaymentRef: text("provider_payment_ref").notNull(),
+    customerEmailCipher: text("customer_email_cipher"),
+    customerEmailIv: text("customer_email_iv"),
+    customerPhoneCipher: text("customer_phone_cipher"),
+    customerPhoneIv: text("customer_phone_iv"),
+    deliveryAddressCipher: text("delivery_address_cipher").notNull(),
+    deliveryAddressIv: text("delivery_address_iv").notNull(),
+    piiKeyVersion: integer("pii_key_version").notNull(),
+    serviceZip: text("service_zip").notNull(),
+    ageVerificationRef: text("age_verification_ref").notNull(),
+    sourceRetailLocationId: text("source_retail_location_id").notNull(),
+    status: text("status").notNull().default("paid_pending_review"),
+    subtotalAmount: integer("subtotal_amount").notNull(),
+    discountAmount: integer("discount_amount").notNull().default(0),
+    deliveryAmount: integer("delivery_amount").notNull().default(0),
+    taxAmount: integer("tax_amount").notNull().default(0),
+    totalAmount: integer("total_amount").notNull(),
+    currency: text("currency").notNull().default("usd"),
+    privacyPolicyVersion: text("privacy_policy_version").notNull(),
+    termsVersion: text("terms_version").notNull(),
+    ...timestamps,
+    retentionDeleteAt: integer("retention_delete_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_orders_checkout").on(table.checkoutId),
+    uniqueIndex("uq_orders_provider_payment").on(table.paymentProvider, table.providerPaymentRef),
+    index("idx_orders_status_created").on(table.status, table.createdAt),
+    check("ck_orders_status", sql`${table.status} IN ('paid_pending_review', 'scheduled', 'out_for_delivery', 'delivered', 'failed_delivery', 'cancelled', 'refunded')`),
+    check("ck_orders_currency", sql`${table.currency} = 'usd'`),
+    check("ck_orders_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} >= 0`)
+  ]
+);
+
+export const orderItems = sqliteTable(
+  "order_items",
+  {
+    orderId: text("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    sku: text("sku").notNull(),
+    productName: text("product_name").notNull(),
+    quantity: integer("quantity").notNull(),
+    unitAmount: integer("unit_amount").notNull(),
+    lotId: text("lot_id").notNull().references(() => inventoryLots.id)
+  },
+  (table) => [
+    primaryKey({ columns: [table.orderId, table.sku, table.lotId] }),
+    check("ck_order_item_quantity", sql`${table.quantity} > 0`),
+    check("ck_order_item_amount", sql`${table.unitAmount} > 0`)
+  ]
+);
+
+export const deliveries = sqliteTable(
+  "deliveries",
+  {
+    id: text("id").primaryKey(),
+    orderId: text("order_id").notNull().references(() => orders.id),
+    invoiceNumber: text("invoice_number").notNull(),
+    orderReceivedAt: integer("order_received_at", { mode: "timestamp_ms" }).notNull(),
+    assignedEmployeeRef: text("assigned_employee_ref"),
+    scheduledAt: integer("scheduled_at", { mode: "timestamp_ms" }),
+    deliveredAt: integer("delivered_at", { mode: "timestamp_ms" }),
+    idTypeChecked: text("id_type_checked"),
+    status: text("status").notNull().default("pending"),
+    failedReason: text("failed_reason"),
+    deliveryAddressCipher: text("delivery_address_cipher").notNull(),
+    deliveryAddressIv: text("delivery_address_iv").notNull(),
+    piiKeyVersion: integer("pii_key_version").notNull(),
+    ...timestamps,
+    retentionDeleteAt: integer("retention_delete_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    uniqueIndex("uq_deliveries_order").on(table.orderId),
+    uniqueIndex("uq_deliveries_invoice").on(table.invoiceNumber),
+    index("idx_deliveries_status_scheduled").on(table.status, table.scheduledAt),
+    check("ck_deliveries_status", sql`${table.status} IN ('pending', 'scheduled', 'out_for_delivery', 'delivered', 'failed', 'cancelled')`)
+  ]
+);
+
+export const consents = sqliteTable(
+  "consents",
+  {
+    id: text("id").primaryKey(),
+    subjectRef: text("subject_ref").notNull(),
+    purpose: text("purpose").notNull(),
+    policyVersion: text("policy_version").notNull(),
+    grantedAt: integer("granted_at", { mode: "timestamp_ms" }).notNull(),
+    withdrawnAt: integer("withdrawn_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    index("idx_consents_subject_purpose").on(table.subjectRef, table.purpose),
+    check("ck_consent_purpose", sql`${table.purpose} IN ('email_marketing', 'sms_marketing', 'recurring_charge', 'privacy_terms')`)
+  ]
+);
+
+export const subscriptions = sqliteTable(
+  "subscriptions",
+  {
+    id: text("id").primaryKey(),
+    orderId: text("order_id").notNull().references(() => orders.id),
+    paymentProvider: text("payment_provider").notNull(),
+    providerSubscriptionRef: text("provider_subscription_ref").notNull(),
+    status: text("status").notNull(),
+    cadenceDays: integer("cadence_days").notNull().default(30),
+    termsVersion: text("terms_version").notNull(),
+    nextChargeAt: integer("next_charge_at", { mode: "timestamp_ms" }),
+    cancelAt: integer("cancel_at", { mode: "timestamp_ms" }),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("uq_subscriptions_provider_ref").on(table.paymentProvider, table.providerSubscriptionRef),
+    check("ck_subscription_status", sql`${table.status} IN ('active', 'paused', 'past_due', 'cancelled', 'ended')`),
+    check("ck_subscription_cadence", sql`${table.cadenceDays} BETWEEN 7 AND 365`)
+  ]
+);
+
+export const promotions = sqliteTable(
+  "promotions",
+  {
+    id: text("id").primaryKey(),
+    code: text("code").notNull(),
+    kind: text("kind").notNull(),
+    configurationJson: text("configuration_json").notNull(),
+    status: text("status").notNull().default("disabled"),
+    startsAt: integer("starts_at", { mode: "timestamp_ms" }),
+    endsAt: integer("ends_at", { mode: "timestamp_ms" }),
+    complianceEvidenceRef: text("compliance_evidence_ref").notNull(),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("uq_promotions_code").on(table.code),
+    index("idx_promotions_status_window").on(table.status, table.startsAt, table.endsAt),
+    check("ck_promotion_kind", sql`${table.kind} IN ('fixed_bundle', 'percent_off', 'amount_off')`),
+    check("ck_promotion_status", sql`${table.status} IN ('disabled', 'scheduled', 'active', 'ended')`),
+    check("ck_promotion_configuration", sql`json_valid(${table.configurationJson})`)
+  ]
+);
+
+export const auditEvents = sqliteTable(
+  "audit_events",
+  {
+    id: text("id").primaryKey(),
+    actorRef: text("actor_ref").notNull(),
+    action: text("action").notNull(),
+    objectType: text("object_type").notNull(),
+    objectRef: text("object_ref").notNull(),
+    metadataJson: text("metadata_json").notNull().default("{}"),
+    occurredAt: integer("occurred_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    index("idx_audit_object_occurred").on(table.objectType, table.objectRef, table.occurredAt),
+    check("ck_audit_metadata_json", sql`json_valid(${table.metadataJson})`)
+  ]
+);
+
+export const rateLimits = sqliteTable(
+  "rate_limits",
+  {
+    keyHash: text("key_hash").notNull(),
+    bucket: integer("bucket").notNull(),
+    hits: integer("hits").notNull().default(1),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    primaryKey({ columns: [table.keyHash, table.bucket] }),
+    check("ck_rate_limit_hits", sql`${table.hits} > 0`)
+  ]
+);
