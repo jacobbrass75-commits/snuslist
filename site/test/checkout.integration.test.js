@@ -10,6 +10,25 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const { db, native } = createMigratedD1();
   const now = Date.now();
   seedCommerce(native, now);
+  native.prepare("UPDATE inventory_lots SET quantity_received = 1, quantity_available = 1 WHERE id = 'lot_1'").run();
+  native.prepare(`
+    INSERT INTO inventory_lots VALUES ('lot_2', 'SKU-1', 'LOT-2', 'invoice_ref_2', 1, 1, ?, ?, ?, ?)
+  `).run(now + 1, now + 90 * 24 * 60 * 60 * 1000, now + 1, now + 1);
+  native.prepare(`
+    INSERT INTO inventory_lots VALUES ('lot_bad', 'SKU-1', '', '', 5, 5, ?, ?, ?, ?)
+  `).run(now - 1000, now + 30 * 24 * 60 * 60 * 1000, now, now);
+  native.prepare(`
+    INSERT INTO catalog_skus VALUES (
+      'SKU-BAD', 'Unevidenced Mint', 'Unknown Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
+      '', ?, ?, '', 'txcd_123', ?, ?
+    )
+  `).run(now, now + 45 * 24 * 60 * 60 * 1000, now, now);
+  native.prepare(`
+    INSERT INTO catalog_prices VALUES ('SKU-BAD', 'stripe', 'one_time', 'price_badABC', 1000, 'usd', NULL, 1, ?, ?)
+  `).run(now, now);
+  native.prepare(`
+    INSERT INTO inventory_lots VALUES ('lot_bad_sku', 'SKU-BAD', 'LOT-BAD-SKU', 'invoice_bad_sku', 5, 5, ?, ?, ?, ?)
+  `).run(now, now + 45 * 24 * 60 * 60 * 1000, now, now);
   const encodedKey = Buffer.alloc(32, 17).toString("base64");
   const env = {
     DB: db,
@@ -39,7 +58,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     PUBLIC_ORIGIN: ORIGIN,
     SOURCE_RETAIL_LOCATION_ID: "location_1"
   };
-  const providerState = { emails: [] };
+  const providerState = { emails: [], addressVerified: "false" };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = providerFetch(providerState, now);
   context.after(() => {
@@ -51,6 +70,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(storefrontResponse.status, 200);
   const storefront = await storefrontResponse.json();
   assert.equal(storefront.commerce.available, true);
+  assert.equal(storefront.products.length, 1);
+  assert.equal(storefront.products[0].maxQuantity, 2);
   assert.deepEqual(storefront.products[0].offer, {
     id: "promotion_bogo_1",
     code: "BOGO-RARE-MINT",
@@ -61,6 +82,19 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     kind: "bogo"
   });
 
+  const readinessResponse = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  assert.equal(readinessResponse.status, 200);
+  const readiness = await readinessResponse.json();
+  assert.equal(readiness.summary.checkoutAvailable, true);
+  assert.equal(readiness.summary.readyToEnable, false);
+  assert.equal(readiness.summary.sandboxReady, true);
+  assert.equal(readiness.summary.paymentMode, "test");
+  assert.equal(readiness.summary.blockerCount, 0);
+  assert.ok(readiness.checks.some((check) => check.id === "inventory" && check.status === "ready"));
+
   const flowResponse = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: {} });
   assert.equal(flowResponse.status, 201);
   const flowPayload = await flowResponse.json();
@@ -68,23 +102,33 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
   assert.match(cookie, /^__Host-snooze_flow=/);
 
+  const deliveryInput = {
+    recipientName: "Ada Lovelace",
+    email: "ada@example.com",
+    phone: "303-555-0199",
+    line1: "123 Main Street",
+    line2: "4B",
+    city: "Denver",
+    state: "CO",
+    postalCode: "80202",
+    country: "US",
+    acceptPolicies: true,
+    privacyPolicyVersion: "privacy-2026-08-02",
+    termsVersion: "terms-2026-08-02"
+  };
+  const malformedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
+    method: "POST",
+    cookie,
+    body: deliveryInput
+  });
+  assert.equal(malformedDeliveryResponse.status, 422);
+  assert.equal((await malformedDeliveryResponse.json()).error, "address_unverified");
+  providerState.addressVerified = true;
+
   const deliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
     method: "POST",
     cookie,
-    body: {
-      recipientName: "Ada Lovelace",
-      email: "ada@example.com",
-      phone: "303-555-0199",
-      line1: "123 Main Street",
-      line2: "4B",
-      city: "Denver",
-      state: "CO",
-      postalCode: "80202",
-      country: "US",
-      acceptPolicies: true,
-      privacyPolicyVersion: "privacy-2026-08-02",
-      termsVersion: "terms-2026-08-02"
-    }
+    body: deliveryInput
   });
   assert.equal(deliveryResponse.status, 201);
   const delivery = await deliveryResponse.json();
@@ -128,6 +172,15 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     currency: "usd"
   });
 
+  const unevidencedCheckout = await callApi(worker, env, "/api/v1/checkout/sessions", {
+    method: "POST",
+    cookie,
+    headers: { "Idempotency-Key": "checkout-unevidenced-key-001" },
+    body: { mode: "one_time", items: [{ sku: "SKU-BAD", quantity: 1 }] }
+  });
+  assert.equal(unevidencedCheckout.status, 409);
+  assert.equal((await unevidencedCheckout.json()).error, "catalog_changed");
+
   const checkoutResponse = await callApi(worker, env, "/api/v1/checkout/sessions", {
     method: "POST",
     cookie,
@@ -140,7 +193,29 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(checkout.url, "https://checkout.stripe.com/c/pay/cs_test_checkout123");
   assert.equal(providerState.couponRef, "BOGO_RARE_MINT");
   assert.equal(providerState.offerValidated, true);
-  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
+  assert.equal(native.prepare("SELECT SUM(quantity_available) AS quantity FROM inventory_lots WHERE id IN ('lot_1', 'lot_2')").get().quantity, 0);
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_bad'").get().quantity_available, 5);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations").get().count, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations WHERE lot_id = 'lot_bad'").get().count, 0);
+
+  const earlyRefundEvent = JSON.stringify({
+    id: "evt_earlypartial123",
+    type: "charge.refunded",
+    livemode: false,
+    data: {
+      object: {
+        id: "ch_earlypartial123",
+        payment_intent: "pi_checkout123",
+        amount: 1720,
+        amount_refunded: 100,
+        refunded: false,
+        currency: "usd"
+      }
+    }
+  });
+  const earlyRefund = await signedStripeRequest(worker, env, earlyRefundEvent);
+  assert.equal(earlyRefund.status, 503);
+  assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_earlypartial123'").get().status, "failed");
 
   const stripeEvent = JSON.stringify({
     id: "evt_checkout123",
@@ -165,13 +240,16 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     body: stripeEvent
   }), env, testContext());
   assert.equal(duplicateWebhook.status, 200);
+  const recoveredEarlyRefund = await signedStripeRequest(worker, env, earlyRefundEvent);
+  assert.equal(recoveredEarlyRefund.status, 200, await recoveredEarlyRefund.clone().text());
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 1);
+  assert.equal(native.prepare("SELECT refunded_amount FROM orders").get().refunded_amount, 100);
   assert.equal(native.prepare("SELECT status FROM checkout_attempts").get().status, "paid");
   const appliedPromotion = native.prepare("SELECT promotion_id, promotion_code, discount_amount FROM checkout_attempts").get();
   assert.equal(appliedPromotion.promotion_id, "promotion_bogo_1");
   assert.equal(appliedPromotion.promotion_code, "BOGO-RARE-MINT");
   assert.equal(appliedPromotion.discount_amount, 1000);
-  assert.equal(native.prepare("SELECT status FROM inventory_reservations").get().status, "consumed");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations WHERE status = 'consumed'").get().count, 2);
   assert.equal(native.prepare("SELECT payload_cipher FROM verification_grants WHERE kind = 'delivery'").get().payload_cipher, null);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM fulfillment_claims").get().count, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE status = 'sent'").get().count, 2);
@@ -181,7 +259,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   );
   const customerConfirmation = providerState.emails.find((email) => email.template === "snooze-order-confirmation");
   assert.equal(customerConfirmation.email, "ada@example.com");
-  assert.equal(customerConfirmation.items[0].quantity, 2);
+  assert.equal(customerConfirmation.items.reduce((sum, item) => sum + Number(item.quantity), 0), 2);
   assert.equal(customerConfirmation.totals.totalAmount, 1720);
   const operatorAlert = providerState.emails.find((email) => email.template === "snooze-operator-new-order");
   assert.equal(operatorAlert.email, "operations@example.com");
@@ -195,7 +273,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(order.deliveryStatus, "pending");
   assert.equal(order.totals.discountAmount, 1000);
   assert.equal(order.totals.totalAmount, 1720);
-  assert.equal(order.items[0].quantity, 2);
+  assert.equal(order.items.reduce((sum, item) => sum + Number(item.quantity), 0), 2);
 
   const unauthorizedOperations = await callApi(worker, env, "/api/v1/internal/orders", { method: "GET" });
   assert.equal(unauthorizedOperations.status, 401);
@@ -236,6 +314,21 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     body: { action: "start", employeeRef: "employee_7" }
   });
   assert.equal(start.status, 200, await start.clone().text());
+  native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'delivery_permit'").run();
+  const blockedHandoff = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: {
+      action: "delivered",
+      employeeRef: "employee_7",
+      idTypeChecked: "driver_license",
+      recipientAgeConfirmed: true,
+      addressConfirmed: true
+    }
+  });
+  assert.equal(blockedHandoff.status, 409);
+  assert.equal((await blockedHandoff.json()).error, "delivery_controls_inactive");
+  native.prepare("UPDATE compliance_controls SET approved = 1 WHERE control = 'delivery_permit'").run();
   const delivered = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
@@ -280,7 +373,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(partiallyRefundedOrder.refunded_amount, 500);
   assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(deliveryId).status, "delivered");
   assert.equal(native.prepare("SELECT status FROM checkout_attempts").get().status, "paid");
-  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.partial_refund'").get(orderId).count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.partial_refund'").get(orderId).count, 2);
 
   const fullRefundEvent = JSON.stringify({
     id: "evt_fullrefund123",
@@ -494,6 +587,82 @@ test("maintenance releases stock only after Stripe confirms an unpaid session is
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 0);
 });
 
+test("a paid Stripe webhook recovers an accepted session when local session persistence was interrupted", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 47).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "recovery123");
+  native.prepare(`
+    UPDATE checkout_attempts
+    SET status = 'creating', provider_session_id = NULL, provider_session_url = NULL,
+      provider_customer_ref = NULL, provider_payment_ref = NULL
+    WHERE id = ?
+  `).run(seeded.checkoutId);
+  native.prepare("UPDATE checkout_flows SET status = 'active' WHERE id = ?").run(seeded.flowId);
+  const providerState = { emails: [] };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = expiryProviderFetch(providerState, seeded, "paid");
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const payload = JSON.stringify({
+    id: "evt_recovery123",
+    type: "checkout.session.completed",
+    livemode: false,
+    data: { object: { id: seeded.sessionId } }
+  });
+  const pendingTasks = [];
+  const response = await signedStripeRequest(worker, env, payload, pendingTasks);
+  assert.equal(response.status, 200, await response.clone().text());
+  await Promise.all(pendingTasks);
+  const recovered = native.prepare("SELECT status, provider_session_id, provider_customer_ref FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId);
+  assert.equal(recovered.status, "paid");
+  assert.equal(recovered.provider_session_id, seeded.sessionId);
+  assert.equal(recovered.provider_customer_ref, seeded.customerRef);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 1);
+  assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_recovery123'").get().status, "processed");
+});
+
+test("an expired Stripe webhook recovers an accepted session and releases stock after local persistence was interrupted", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 53).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "failrecover123");
+  native.prepare(`
+    UPDATE checkout_attempts
+    SET status = 'creating', provider_session_id = NULL, provider_session_url = NULL,
+      provider_customer_ref = NULL, provider_payment_ref = NULL
+    WHERE id = ?
+  `).run(seeded.checkoutId);
+  native.prepare("UPDATE checkout_flows SET status = 'active' WHERE id = ?").run(seeded.flowId);
+  context.after(() => native.close());
+
+  const payload = JSON.stringify({
+    id: "evt_failrecover123",
+    type: "checkout.session.expired",
+    livemode: false,
+    data: {
+      object: {
+        id: seeded.sessionId,
+        client_reference_id: seeded.checkoutId,
+        metadata: { checkout_id: seeded.checkoutId, flow_id: seeded.flowId }
+      }
+    }
+  });
+  const response = await signedStripeRequest(worker, env, payload);
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "expired");
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "expired");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
+  assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_failrecover123'").get().status, "processed");
+});
+
 function lifecycleEnv(db, encodedKey) {
   return {
     DB: db,
@@ -687,7 +856,7 @@ function providerFetch(state, now) {
     const target = String(url);
     if (target === "https://address.example.test/verify") {
       return Response.json({
-        verified: true,
+        verified: state.addressVerified ?? true,
         reference: "address_ref_123",
         expiresAt: now + 60 * 60 * 1000,
         normalizedAddress: { line1: "123 Main Street", line2: "4B", city: "Denver", state: "CO", postalCode: "80202", country: "US" }

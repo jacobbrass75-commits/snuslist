@@ -1,6 +1,7 @@
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
 
-const state = { token: "", orders: [], selectedOrderId: null, busy: false };
+const INACTIVITY_LIMIT_MS = 15 * 60 * 1000;
+const state = { token: "", orders: [], selectedOrderId: null, readiness: null, nextBefore: null, busy: false, inactivityTimer: null };
 const auth = document.getElementById("ops-auth");
 const dashboard = document.getElementById("ops-dashboard");
 const authForm = document.getElementById("ops-auth-form");
@@ -19,11 +20,14 @@ authForm.addEventListener("submit", async (event) => {
   authError.textContent = "";
   try {
     await loadOrders();
+    await loadReadiness({ soft: true });
+    if (!state.token) throw Object.assign(new Error("operator_unauthorized"), { userMessage: "The operations credential was not accepted." });
     authForm.reset();
     auth.hidden = true;
     dashboard.hidden = false;
     document.getElementById("ops-lock").hidden = false;
     setConnection(true);
+    resetInactivityTimer();
   } catch (error) {
     state.token = "";
     authError.textContent = error.userMessage || "The route desk could not be unlocked.";
@@ -31,31 +35,88 @@ authForm.addEventListener("submit", async (event) => {
 });
 
 document.getElementById("ops-lock").addEventListener("click", lockDesk);
-document.getElementById("ops-refresh").addEventListener("click", loadOrders);
-document.getElementById("ops-filter").addEventListener("change", loadOrders);
+document.getElementById("ops-refresh").addEventListener("click", refreshDesk);
+document.getElementById("ops-filter").addEventListener("change", () => loadOrders());
+document.getElementById("ops-load-more").addEventListener("click", () => loadOrders({ append: true }));
+document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
+document.addEventListener("keydown", resetInactivityTimer);
 orderList.addEventListener("click", (event) => {
   const trigger = event.target.closest("[data-order-id]");
   if (trigger) loadOrder(trigger.dataset.orderId);
 });
 detailPanel.addEventListener("submit", handleTransition);
 
-async function loadOrders() {
+async function refreshDesk() {
+  if (!state.token || state.busy) return;
+  try {
+    await loadReadiness({ soft: true });
+    await loadOrders();
+  } catch (error) {
+    if (error.status === 401) lockDesk("Credential expired or invalid.");
+  }
+}
+
+async function loadReadiness({ soft = false } = {}) {
+  if (!state.token) return;
+  try {
+    state.readiness = await opsFetch("/internal/readiness");
+    renderReadiness();
+  } catch (error) {
+    if (!soft || error.status === 401) throw error;
+    state.readiness = null;
+    renderReadiness();
+  }
+}
+
+async function loadOrders({ append = false } = {}) {
   if (state.busy || !state.token) return;
   setBusy(true);
   try {
-    const query = statusQuery(document.getElementById("ops-filter").value);
+    const query = statusQuery(document.getElementById("ops-filter").value, append ? state.nextBefore : null);
     const payload = await opsFetch(`/internal/orders${query}`);
-    state.orders = payload.orders || [];
+    state.orders = append ? [...state.orders, ...(payload.orders || [])] : (payload.orders || []);
+    state.nextBefore = payload.nextBefore || null;
     renderOrders();
     renderMetrics();
     document.getElementById("ops-updated").textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
     if (state.selectedOrderId && state.orders.some((order) => order.id === state.selectedOrderId)) await loadOrder(state.selectedOrderId);
   } catch (error) {
-    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    if (error.status === 401) {
+      lockDesk("Credential expired or invalid.");
+      throw error;
+    }
     orderList.innerHTML = `<p class="ops-empty">${escapeHtml(error.userMessage || "The order queue is temporarily unavailable.")}</p>`;
   } finally {
     setBusy(false);
   }
+}
+
+function renderReadiness() {
+  const summary = state.readiness?.summary;
+  const checks = state.readiness?.checks || [];
+  const summaryElement = document.getElementById("ops-readiness-summary");
+  if (!summary) {
+    summaryElement.textContent = "Unavailable";
+    document.getElementById("ops-readiness-checks").innerHTML = '<p class="ops-empty">Readiness data is unavailable.</p>';
+    return;
+  }
+  const unsafeLive = summary.checkoutAvailable && summary.blockerCount > 0;
+  summaryElement.className = unsafeLive || (!summary.readyToEnable && !summary.sandboxReady) ? "is-blocked" : summary.checkoutAvailable ? "is-live" : "is-ready";
+  summaryElement.textContent = unsafeLive
+    ? `Checkout live — disable now · ${summary.blockerCount} blocker${summary.blockerCount === 1 ? "" : "s"}`
+    : summary.checkoutAvailable
+      ? summary.paymentMode === "live" ? "Live checkout active" : "Sandbox checkout active"
+      : summary.readyToEnable
+        ? "Ready for controlled live launch"
+        : summary.sandboxReady
+          ? "Sandbox preflight passes"
+          : `${summary.blockerCount} blocker${summary.blockerCount === 1 ? "" : "s"}`;
+  document.getElementById("ops-readiness-checks").innerHTML = checks.map((check) => `
+    <article class="ops-check ops-check--${escapeAttribute(check.status)}">
+      <div><i aria-hidden="true"></i><h3>${escapeHtml(check.label)}</h3><span>${escapeHtml(statusLabel(check.status))}</span></div>
+      <p>${escapeHtml(check.detail)}</p><small>${escapeHtml(check.action)}</small>
+    </article>
+  `).join("");
 }
 
 async function loadOrder(orderId) {
@@ -72,14 +133,16 @@ async function loadOrder(orderId) {
 }
 
 function renderOrders() {
+  document.getElementById("ops-load-more").hidden = !state.nextBefore;
   if (!state.orders.length) {
     orderList.innerHTML = '<p class="ops-empty">No orders match this view.</p>';
     return;
   }
   orderList.innerHTML = state.orders.map((order) => `
-    <button class="ops-order ${order.id === state.selectedOrderId ? "is-selected" : ""}" type="button" data-order-id="${escapeAttribute(order.id)}">
-      <span class="ops-order__top"><strong>${escapeHtml(order.reference)}</strong><em class="ops-status ops-status--${escapeAttribute(order.deliveryStatus)}">${escapeHtml(statusLabel(order.deliveryStatus))}</em></span>
+    <button class="ops-order ${order.id === state.selectedOrderId ? "is-selected" : ""} ${order.orderStatus === "paid_exception" ? "is-urgent" : ""}" type="button" data-order-id="${escapeAttribute(order.id)}">
+      <span class="ops-order__top"><strong>${escapeHtml(order.reference)}</strong><em class="ops-status ops-status--${escapeAttribute(order.orderStatus === "paid_exception" ? "paid_exception" : order.deliveryStatus)}">${escapeHtml(statusLabel(order.orderStatus === "paid_exception" ? "paid_exception" : order.deliveryStatus))}</em></span>
       <span class="ops-order__meta">${escapeHtml(order.serviceZip)} · ${Number(order.itemCount)} ${Number(order.itemCount) === 1 ? "item" : "items"} · ${formatMoney(order.totalAmount, order.currency)}</span>
+      <span class="ops-order__time">${escapeHtml(statusLabel(order.orderSource))}</span>
       ${order.refundedAmount ? `<span class="ops-order__time">${formatMoney(order.refundedAmount, order.currency)} refunded</span>` : ""}
       <span class="ops-order__time">${order.scheduledAt ? `Scheduled ${formatDateTime(order.scheduledAt)}` : `Received ${formatDateTime(order.createdAt)}`}</span>
     </button>
@@ -89,7 +152,7 @@ function renderOrders() {
 function renderMetrics() {
   const counts = Object.fromEntries(["pending", "scheduled", "out_for_delivery", "failed"].map((status) => [status, state.orders.filter((order) => order.deliveryStatus === status).length]));
   document.getElementById("ops-metrics").innerHTML = [
-    ["Awaiting review", counts.pending], ["Scheduled", counts.scheduled], ["On route", counts.out_for_delivery], ["Needs resolution", counts.failed]
+    ["Awaiting review", counts.pending], ["Scheduled", counts.scheduled], ["On route", counts.out_for_delivery], ["Route issues", counts.failed], ["Paid exceptions", Number(state.readiness?.summary?.paidExceptions || 0)]
   ].map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join("");
 }
 
@@ -100,11 +163,12 @@ function renderDetail(order) {
       <div><p class="kicker">${escapeHtml(order.delivery.invoiceNumber)}</p><h2>${escapeHtml(order.reference)}</h2></div>
       <em class="ops-status ops-status--${escapeAttribute(order.delivery.status)}">${escapeHtml(statusLabel(order.delivery.status))}</em>
     </div>
+    ${order.status === "paid_exception" ? '<div class="ops-urgent"><strong>Paid exception · stop and reconcile</strong><p>Confirm payment, inventory, address, and customer contact before assigning this order.</p></div>' : ""}
     <div class="ops-detail__grid">
       <section><h3>Recipient</h3><p><strong>${escapeHtml(order.recipient.name || "Not available")}</strong><br /><a href="mailto:${escapeAttribute(order.recipient.email || "")}">${escapeHtml(order.recipient.email || "")}</a><br /><a href="tel:${escapeAttribute(order.recipient.phone || "")}">${escapeHtml(formatPhone(order.recipient.phone))}</a></p></section>
       <section><h3>Verified address</h3><p>${escapeHtml(address.line1 || "")}${address.line2 ? `<br />${escapeHtml(address.line2)}` : ""}<br />${escapeHtml(address.city || "")}, CO ${escapeHtml(address.postalCode || "")}</p></section>
       <section><h3>Route</h3><p>${escapeHtml(order.route.locality || "")}${order.route.deliveryDay ? `<br />Typical route: ${escapeHtml(order.route.deliveryDay)}` : ""}${order.delivery.scheduledAt ? `<br /><strong>${escapeHtml(formatDateTime(order.delivery.scheduledAt))}</strong>` : ""}</p></section>
-      <section><h3>Assignment</h3><p>${escapeHtml(order.delivery.assignedEmployeeRef || "Not assigned")}${order.delivery.failedReason ? `<br />Reason: ${escapeHtml(statusLabel(order.delivery.failedReason))}` : ""}</p></section>
+      <section><h3>Assignment</h3><p>${escapeHtml(order.delivery.assignedEmployeeRef || "Not assigned")}<br />${escapeHtml(statusLabel(order.orderSource))}${order.delivery.failedReason ? `<br />Reason: ${escapeHtml(statusLabel(order.delivery.failedReason))}` : ""}</p></section>
     </div>
     <div class="ops-items">
       <h3>Manifest</h3>
@@ -215,16 +279,20 @@ async function opsFetch(path, options = {}) {
   return payload;
 }
 
-function statusQuery(filter) {
-  if (filter === "exceptions") return "?status=paid_exception&status=failed_delivery&status=refunded&status=disputed&refunded=partial";
+function statusQuery(filter, before = null) {
+  const query = new URLSearchParams();
+  if (filter === "exceptions") {
+    ["paid_exception", "failed_delivery", "refunded", "disputed"].forEach((status) => query.append("status", status));
+    query.set("refunded", "partial");
+  }
   const statuses = {
     delivered: ["delivered"],
     all: ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "delivered", "failed_delivery", "cancelled", "refunded", "disputed"]
   }[filter];
-  if (!statuses) return "";
-  const query = new URLSearchParams();
-  statuses.forEach((status) => query.append("status", status));
-  return `?${query}`;
+  if (statuses) statuses.forEach((status) => query.append("status", status));
+  if (before) query.set("before", String(before));
+  const value = query.toString();
+  return value ? `?${value}` : "";
 }
 
 function setBusy(busy) {
@@ -235,12 +303,16 @@ function setBusy(busy) {
 function setConnection(connected) {
   const connection = document.getElementById("ops-connection");
   connection.classList.toggle("is-online", connected);
-  connection.lastChild.textContent = connected ? " Connected" : " Locked";
+  connection.lastChild.textContent = connected ? " Desk unlocked" : " Locked";
 }
 
 function lockDesk(message = "") {
+  clearTimeout(state.inactivityTimer);
+  state.inactivityTimer = null;
   state.token = "";
   state.orders = [];
+  state.readiness = null;
+  state.nextBefore = null;
   state.selectedOrderId = null;
   dashboard.hidden = true;
   auth.hidden = false;
@@ -248,6 +320,12 @@ function lockDesk(message = "") {
   authError.textContent = message;
   setConnection(false);
   authForm.querySelector("input").focus();
+}
+
+function resetInactivityTimer() {
+  if (!state.token) return;
+  clearTimeout(state.inactivityTimer);
+  state.inactivityTimer = setTimeout(() => lockDesk("Desk locked after 15 minutes of inactivity."), INACTIVITY_LIMIT_MS);
 }
 
 function statusLabel(value) {

@@ -28,7 +28,7 @@ import {
   orderStatus,
   reconcileExpiredStripeCheckouts
 } from "./commerce.js";
-import { getOperationsOrder, listOperationsOrders, transitionDelivery } from "./operations.js";
+import { getOperationsOrder, getOperationsReadiness, listOperationsOrders, transitionDelivery } from "./operations.js";
 import { processDueCommerceOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
@@ -82,6 +82,10 @@ async function routeApi(request, env, ctx, url) {
     if (!supplied || suppliedHash !== expectedHash) throw httpError(401, "maintenance_unauthorized", "Unauthorized.");
     await runMaintenance(env);
     return jsonResponse({ ok: true });
+  }
+  if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/readiness`) {
+    await enforceRateLimit(request, env, "operations", 120, 15 * 60 * 1000);
+    return getOperationsReadiness(request, env);
   }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/orders`) {
     await enforceRateLimit(request, env, "operations", 120, 15 * 60 * 1000);
@@ -167,8 +171,11 @@ async function storefront(env) {
     JOIN catalog_prices p ON p.sku = s.sku AND p.provider = ? AND p.mode = 'one_time' AND p.active = 1
     LEFT JOIN catalog_prices recurring ON recurring.sku = s.sku AND recurring.provider = p.provider
       AND recurring.mode = 'subscription' AND recurring.active = 1
-    LEFT JOIN inventory_lots i ON i.sku = s.sku AND i.quantity_available > 0 AND (i.expires_at IS NULL OR i.expires_at > ?)
+    LEFT JOIN inventory_lots i ON i.sku = s.sku AND i.quantity_available > 0
+      AND length(trim(i.supplier_invoice_ref)) > 0 AND length(trim(i.lot_code)) > 0
+      AND (i.expires_at IS NULL OR i.expires_at > ?)
     WHERE s.active = 1 AND s.authority_review_expires_at > ?
+      AND length(trim(s.marketing_authority_ref)) > 0 AND length(trim(s.distributor_sku)) > 0
     GROUP BY s.sku, p.unit_amount, p.currency, recurring.unit_amount, recurring.currency
     HAVING available_quantity > 0
     ORDER BY s.display_name

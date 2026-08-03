@@ -485,6 +485,28 @@ function subscriptionProviderFetch(state, now) {
       state.emails.push(JSON.parse(options.body));
       return Response.json({ queued: true });
     }
+    if (target.endsWith("/v1/prices/price_recurringABC")) {
+      return Response.json({
+        id: "price_recurringABC",
+        active: true,
+        currency: "usd",
+        type: "recurring",
+        recurring: { interval: "month", interval_count: 1 },
+        unit_amount: 900,
+        product: "prod_rareMint"
+      });
+    }
+    if (target.endsWith("/v1/prices/price_deliveryMonthly")) {
+      return Response.json({
+        id: "price_deliveryMonthly",
+        active: true,
+        currency: "usd",
+        type: "recurring",
+        recurring: { interval: "month", interval_count: 1 },
+        unit_amount: 500,
+        product: "prod_delivery"
+      });
+    }
     if (target.endsWith("/v1/customers")) {
       const form = new URLSearchParams(options.body);
       state.checkoutId = form.get("metadata[checkout_id]");

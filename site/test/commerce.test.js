@@ -13,6 +13,10 @@ function configuredEnv(overrides = {}) {
   };
   const controls = overrides.controls || REQUIRED_COMMERCE_CONTROLS.map((control) => ({ control }));
   const location = overrides.location === undefined ? { id: "loc_1", display_name: "Snooze Supply" } : overrides.location;
+  const route = overrides.route === undefined ? { id: "zone_1" } : overrides.route;
+  const saleable = overrides.saleable === undefined ? { sku: "SKU-1" } : overrides.saleable;
+  const subscriptionPricing = overrides.subscriptionPricing === undefined ? { sku: "SKU-1" } : overrides.subscriptionPricing;
+  const subscriptionDeliveryPrice = overrides.subscriptionDeliveryPrice === undefined ? { id: "zone_1" } : overrides.subscriptionDeliveryPrice;
   return {
     LIVE_CHECKOUT_ENABLED: "true",
     PAYMENT_PROVIDER: "stripe",
@@ -48,6 +52,10 @@ function configuredEnv(overrides = {}) {
             return {
               async first() {
                 if (sql.includes("FROM retail_locations")) return location;
+                if (sql.includes("FROM delivery_zones") && sql.includes("subscription_delivery_price_ref")) return subscriptionDeliveryPrice;
+                if (sql.includes("FROM delivery_zones")) return route;
+                if (sql.includes("FROM catalog_skus") && sql.includes("mode = 'subscription'")) return subscriptionPricing;
+                if (sql.includes("FROM catalog_skus")) return saleable;
                 if (sql.includes("FROM compliance_controls")) return controls.find((row) => row.control === "subscription_approval") || null;
                 throw new Error(`Unexpected first query: ${sql}`);
               },
@@ -70,7 +78,7 @@ test("commerce is fail-closed behind the runtime kill switch", async () => {
   assert.deepEqual(state, { available: false, reason: "kill_switch" });
 });
 
-test("commerce requires final policies, every control, and an active licensed location", async () => {
+test("commerce requires final policies, every control, an active route, and saleable inventory", async () => {
   const env = configuredEnv();
   const ready = await getCommerceState(env, env.now, env.now + 1_800_000);
   assert.equal(ready.available, true);
@@ -84,6 +92,12 @@ test("commerce requires final policies, every control, and an active licensed lo
 
   const noLocationEnv = configuredEnv({ location: null });
   assert.equal((await getCommerceState(noLocationEnv, noLocationEnv.now)).reason, "retail_location");
+
+  const noRouteEnv = configuredEnv({ route: null });
+  assert.equal((await getCommerceState(noRouteEnv, noRouteEnv.now)).reason, "service_zone");
+
+  const noInventoryEnv = configuredEnv({ saleable: null });
+  assert.equal((await getCommerceState(noInventoryEnv, noInventoryEnv.now)).reason, "catalog_inventory");
 });
 
 test("monthly checkout has an independent kill switch, terms, portal, and approval gate", async () => {
@@ -97,4 +111,10 @@ test("monthly checkout has an independent kill switch, terms, portal, and approv
   assert.equal((await getSubscriptionState(env, commerce, env.now, env.now + 1_800_000)).available, true);
   assert.equal((await getSubscriptionState({ ...env, SUBSCRIPTIONS_ENABLED: "false" }, commerce, env.now)).reason, "kill_switch");
   assert.equal((await getSubscriptionState({ ...env, STRIPE_BILLING_PORTAL_CONFIGURATION_ID: "" }, commerce, env.now)).reason, "portal_configuration");
+  assert.equal((await getSubscriptionState(configuredEnv({
+    controls,
+    SUBSCRIPTIONS_ENABLED: "true",
+    STRIPE_BILLING_PORTAL_CONFIGURATION_ID: "bpc_monthly123",
+    subscriptionPricing: null
+  }), commerce, env.now)).reason, "subscription_pricing");
 });

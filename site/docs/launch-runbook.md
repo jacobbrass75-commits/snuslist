@@ -2,6 +2,25 @@
 
 This is an operational gate, not a legal opinion. Checkout must remain disabled until every required item has an owner, dated evidence, expiry or review date, staging test, and production rollback plan.
 
+## Owner launch card
+
+Complete this card for each release. Blank fields are a stop condition. The authenticated route desk at `/ops.html` provides the current read-only technical preflight; it never enables checkout.
+
+| Decision | Owner | Evidence / ticket | Reviewed | Expires / next review |
+| --- | --- | --- | --- | --- |
+| Colorado retail and delivery authority |  |  |  |  |
+| Processor approval for nicotine and local delivery |  |  |  |  |
+| Exact catalog, supplier invoices, lots, and authority review |  |  |  |  |
+| Tax configuration |  |  |  |  |
+| Identity and address providers |  |  |  |  |
+| Email, maintenance, and on-call operations |  |  |  |  |
+| Final privacy, sales, promotion, and renewal terms |  |  |  |  |
+| Go / no-go decision |  |  |  |  |
+
+Controlled launch sequence: keep subscriptions and promotions off; confirm the route desk reports no blockers; enable one-time checkout for one preselected verified adult; place one low-value sandbox/live-authorized order; verify provider payment, D1 order, inventory lot, both emails, route scheduling, attended handoff, and the audit trail; then decide whether to continue.
+
+Rollback immediately if there is a paid exception, provider/D1 mismatch, terminal notification, identity or address uncertainty, expired evidence, inventory mismatch, maintenance gap, or unexplained customer-status error. Disable `LIVE_CHECKOUT_ENABLED`, preserve payment and audit records, stop new scheduling, notify the owner/on-call operator, reconcile affected customers without requesting duplicate payment, and record the incident and restart approval.
+
 ## 1. Business and licensing
 
 - Record the operating entity, trade name, physical retail location, support contact, and responsible operator.

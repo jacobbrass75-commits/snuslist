@@ -1,13 +1,32 @@
 const STRIPE_API = "https://api.stripe.com/v1";
 const MAX_INVOICE_LINES = 500;
 const INVOICE_LINE_PAGE_SIZE = 100;
+const MIN_CHECKOUT_EXPIRY_MS = 30 * 60 * 1000;
+const MAX_CHECKOUT_EXPIRY_MS = 24 * 60 * 60 * 1000;
+const EXPIRY_ROUNDING_MARGIN_MS = 5 * 1000;
 
 export async function createStripeSession(input, env, fetchImpl = fetch) {
   if (!["one_time", "subscription"].includes(input.mode)) throw providerError("stripe_invalid_checkout_mode", "The checkout mode is not configured.");
   if (!Array.isArray(input.lines) || !input.lines.length || input.lines.some((line) =>
-    !/^price_[A-Za-z0-9]+$/.test(line.priceRef || "") || !Number.isInteger(line.quantity) || line.quantity < 1
+    !/^price_[A-Za-z0-9]+$/.test(line.priceRef || "") || !Number.isInteger(line.quantity) || line.quantity < 1 ||
+    !Number.isSafeInteger(line.unitAmount) || line.unitAmount < 0
   )) throw providerError("stripe_invalid_price_configuration", "A server-owned payment price is invalid.");
-  if (input.promotionCouponRef) await validateStripePromotion(input, env, fetchImpl);
+  if (input.mode === "subscription" && (
+    !/^[A-Za-z0-9._:-]{8,100}$/.test(String(input.subscriptionTermsVersion || "")) ||
+    !/^price_[A-Za-z0-9]+$/.test(String(input.subscriptionDeliveryPriceRef || "")) ||
+    !Number.isSafeInteger(input.deliveryAmount) || input.deliveryAmount < 0
+  )) throw providerError("stripe_invalid_subscription_configuration", "Monthly renewal is not configured.");
+  const providerNow = Date.now();
+  if (
+    !Number.isFinite(Number(input.expiresAt)) ||
+    Number(input.expiresAt) < providerNow + MIN_CHECKOUT_EXPIRY_MS + EXPIRY_ROUNDING_MARGIN_MS ||
+    Number(input.expiresAt) > providerNow + MAX_CHECKOUT_EXPIRY_MS
+  ) {
+    throw providerError("stripe_invalid_session_expiry", "The payment-session expiration is outside the provider window.");
+  }
+  const promotionCoupon = input.promotionCouponRef ? await loadStripePromotionCoupon(input, env, fetchImpl) : null;
+  const providerPrices = await validateStripePrices(input, env, fetchImpl);
+  if (promotionCoupon) validateStripePromotionScope(input, promotionCoupon, providerPrices);
   const customer = await createCustomer(input, env, fetchImpl);
   const form = new URLSearchParams();
   form.set("mode", input.mode === "subscription" ? "subscription" : "payment");
@@ -90,7 +109,7 @@ export async function createStripeSession(input, env, fetchImpl = fetch) {
   };
 }
 
-async function validateStripePromotion(input, env, fetchImpl) {
+async function loadStripePromotionCoupon(input, env, fetchImpl) {
   if (
     input.mode !== "one_time" ||
     !/^[A-Za-z0-9_-]{1,100}$/.test(input.promotionCouponRef || "") ||
@@ -105,18 +124,44 @@ async function validateStripePromotion(input, env, fetchImpl) {
     !Array.isArray(scopedProducts) || scopedProducts.length !== 1 || !/^prod_[A-Za-z0-9]+$/.test(scopedProducts[0])
   ) throw providerError("stripe_promotion_coupon_mismatch", "The configured offer does not match its payment-provider coupon.");
 
+  return coupon;
+}
+
+async function validateStripePrices(input, env, fetchImpl) {
+  const recurring = input.mode === "subscription";
   const prices = await Promise.all(input.lines.map((line) =>
     stripeRequest(`/prices/${encodeURIComponent(line.priceRef)}`, { method: "GET" }, env, fetchImpl)
   ));
-  const eligible = [];
   for (let index = 0; index < input.lines.length; index += 1) {
     const line = input.lines[index];
     const price = prices[index];
     if (
       price.id !== line.priceRef || price.active !== true || price.currency !== "usd" ||
-      price.type !== "one_time" || price.recurring != null || price.unit_amount !== line.unitAmount ||
-      !/^prod_[A-Za-z0-9]+$/.test(String(price.product || ""))
-    ) throw providerError("stripe_promotion_price_mismatch", "The configured offer price does not match the payment provider.");
+      price.unit_amount !== line.unitAmount || !/^prod_[A-Za-z0-9]+$/.test(String(price.product || "")) ||
+      (recurring
+        ? price.type !== "recurring" || price.recurring?.interval !== "month" || Number(price.recurring?.interval_count || 1) !== 1
+        : price.type !== "one_time" || price.recurring != null)
+    ) throw providerError("stripe_price_mismatch", "A configured product price does not match the payment provider.");
+  }
+
+  if (recurring) {
+    const deliveryPrice = await stripeRequest(`/prices/${encodeURIComponent(input.subscriptionDeliveryPriceRef)}`, { method: "GET" }, env, fetchImpl);
+    if (
+      deliveryPrice.id !== input.subscriptionDeliveryPriceRef || deliveryPrice.active !== true ||
+      deliveryPrice.currency !== "usd" || deliveryPrice.type !== "recurring" ||
+      deliveryPrice.recurring?.interval !== "month" || Number(deliveryPrice.recurring?.interval_count || 1) !== 1 ||
+      deliveryPrice.unit_amount !== input.deliveryAmount || !/^prod_[A-Za-z0-9]+$/.test(String(deliveryPrice.product || ""))
+    ) throw providerError("stripe_delivery_price_mismatch", "The recurring delivery price does not match the payment provider.");
+  }
+  return prices;
+}
+
+function validateStripePromotionScope(input, coupon, prices) {
+  const scopedProducts = coupon.applies_to.products;
+  const eligible = [];
+  for (let index = 0; index < input.lines.length; index += 1) {
+    const line = input.lines[index];
+    const price = prices[index];
     if (price.product === scopedProducts[0]) eligible.push(line);
   }
   if (

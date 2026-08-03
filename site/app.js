@@ -119,8 +119,15 @@ document.getElementById("copyright-year").textContent = String(new Date().getFul
 loadStorefront();
 
 const waitlistStatus = new URLSearchParams(window.location.search).get("waitlist");
-if (waitlistStatus === "confirmed") showToast("Your Snooze List email is confirmed.");
-if (waitlistStatus === "unsubscribed") showToast("You have been unsubscribed from The Snooze List.");
+const waitlistMessage = {
+  confirmed: "Your Snooze List email is confirmed.",
+  unsubscribed: "You have been unsubscribed from The Snooze List.",
+  invalid: "That Snooze List link is invalid or expired. Join again to request a new confirmation email."
+}[waitlistStatus];
+if (waitlistMessage) {
+  if (ageGate.open) ageGate.addEventListener("close", () => showToast(waitlistMessage), { once: true });
+  else showToast(waitlistMessage);
+}
 
 async function loadStorefront() {
   try {
@@ -171,8 +178,11 @@ function renderSiteStatus() {
 
 function renderCatalog(message = "") {
   const status = document.getElementById("catalog-status");
-  status.textContent = state.commerceAvailable ? "Checkout available" : "Checkout is off";
-  status.classList.toggle("is-live", state.commerceAvailable);
+  const hasVerifiedProducts = state.products.length > 0;
+  status.textContent = state.commerceAvailable
+    ? hasVerifiedProducts ? "Checkout available" : "No verified stock"
+    : "Checkout is off";
+  status.classList.toggle("is-live", state.commerceAvailable && hasVerifiedProducts);
 
   if (!state.products.length) {
     catalog.innerHTML = `

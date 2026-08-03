@@ -27,7 +27,10 @@ import {
 
 const FLOW_COOKIE = "__Host-snooze_flow";
 const FLOW_TTL_MS = 90 * 60 * 1000;
-const SESSION_TTL_MS = 30 * 60 * 1000;
+// Stripe measures its 30-minute minimum from provider-side Session creation.
+// Keep a 15-minute network/DB margin so the absolute timestamp remains valid
+// after local validation, reservation, Customer creation, and clock rounding.
+const SESSION_TTL_MS = 45 * 60 * 1000;
 const RESERVATION_GRACE_MS = 15 * 60 * 1000;
 const DELIVERY_OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
@@ -95,10 +98,37 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
   `).bind(env.SOURCE_RETAIL_LOCATION_ID, operationalThrough, operationalThrough).first();
   if (!location) return { available: false, reason: "retail_location" };
 
+  const route = await env.DB.prepare(`
+    SELECT id FROM delivery_zones
+    WHERE retail_location_id = ? AND status = 'active' AND effective_at <= ?
+      AND (expires_at IS NULL OR expires_at > ?)
+    LIMIT 1
+  `).bind(location.id, now, operationalThrough).first();
+  if (!route) return { available: false, reason: "service_zone" };
+
+  const saleable = await env.DB.prepare(`
+    SELECT sku.sku
+    FROM catalog_skus sku
+    JOIN catalog_prices price ON price.sku = sku.sku
+      AND price.provider = ? AND price.mode = 'one_time' AND price.active = 1
+      AND price.currency = 'usd' AND price.unit_amount > 0
+    JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
+      AND (lot.expires_at IS NULL OR lot.expires_at > ?)
+    WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
+      AND length(trim(sku.marketing_authority_ref)) > 0
+      AND length(trim(sku.distributor_sku)) > 0
+      AND length(trim(lot.supplier_invoice_ref)) > 0
+      AND length(trim(lot.lot_code)) > 0
+    LIMIT 1
+  `).bind(env.PAYMENT_PROVIDER, operationalThrough, operationalThrough).first();
+  if (!saleable) return { available: false, reason: "catalog_inventory" };
+
   return {
     available: true,
     reason: "ready",
     location,
+    route,
+    saleableSku: saleable.sku,
     operationalThrough,
     privacyPolicyVersion: settings.privacy_policy_version,
     termsVersion: settings.terms_version,
@@ -118,6 +148,27 @@ export async function getSubscriptionState(env, commerce, now = Date.now(), vali
       AND (expires_at IS NULL OR expires_at > ?)
   `).bind(SUBSCRIPTION_CONTROL, now, validThrough).first();
   if (!control) return { available: false, reason: "subscription_control" };
+  const pricing = await env.DB.prepare(`
+    SELECT sku.sku
+    FROM catalog_skus sku
+    JOIN catalog_prices price ON price.sku = sku.sku
+      AND price.provider = ? AND price.mode = 'subscription' AND price.active = 1
+      AND price.currency = 'usd' AND price.unit_amount > 0
+    JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
+      AND (lot.expires_at IS NULL OR lot.expires_at > ?)
+    WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
+      AND length(trim(sku.marketing_authority_ref)) > 0
+      AND length(trim(sku.distributor_sku)) > 0
+    LIMIT 1
+  `).bind(env.PAYMENT_PROVIDER, validThrough, validThrough).first();
+  const deliveryPrice = await env.DB.prepare(`
+    SELECT id FROM delivery_zones
+    WHERE retail_location_id = ? AND status = 'active' AND effective_at <= ?
+      AND (expires_at IS NULL OR expires_at > ?)
+      AND subscription_delivery_price_ref GLOB 'price_*'
+    LIMIT 1
+  `).bind(commerce.location.id, now, validThrough).first();
+  if (!pricing || !deliveryPrice) return { available: false, reason: "subscription_pricing" };
   return {
     available: true,
     reason: "ready",
@@ -150,7 +201,7 @@ export async function createDeliveryGrant(request, env) {
   const flow = await requireFlow(request, env, now);
   const details = validateDeliveryDetails(await readJson(request), commerce);
   const adapterResult = await callDeliveryAdapter(details, flow, env);
-  if (!adapterResult.verified) throw httpError(422, "address_unverified", "We could not verify that delivery address.");
+  if (adapterResult.verified !== true) throw httpError(422, "address_unverified", "We could not verify that delivery address.");
   const normalized = normalizeProviderAddress(adapterResult.normalizedAddress);
 
   const zone = await env.DB.prepare(`
@@ -396,10 +447,12 @@ export async function createPaymentSession(request, env) {
       statements.push(env.DB.prepare(`
         INSERT INTO checkout_lines (checkout_id, sku, quantity, unit_amount, price_ref) VALUES (?, ?, ?, ?, ?)
       `).bind(attempt.id, line.sku, line.quantity, line.unitAmount, line.priceRef));
-      statements.push(env.DB.prepare(`
-        INSERT INTO inventory_reservations (id, checkout_id, lot_id, quantity, status, created_at, expires_at)
-        VALUES (?, ?, ?, ?, 'reserved', ?, ?)
-      `).bind(crypto.randomUUID(), attempt.id, line.lotId, line.quantity, now, sessionExpiresAt + RESERVATION_GRACE_MS));
+      for (const allocation of line.allocations) {
+        statements.push(env.DB.prepare(`
+          INSERT INTO inventory_reservations (id, checkout_id, lot_id, quantity, status, created_at, expires_at)
+          VALUES (?, ?, ?, ?, 'reserved', ?, ?)
+        `).bind(crypto.randomUUID(), attempt.id, allocation.lotId, allocation.quantity, now, sessionExpiresAt + RESERVATION_GRACE_MS));
+      }
     }
     if (cart.mode === "subscription") {
       statements.push(env.DB.prepare(`
@@ -646,7 +699,7 @@ async function fulfillStripeCheckout(event, env) {
   const session = await adapter.retrieveSession(webhookSession.id);
   const checkoutId = session.metadata?.checkout_id || session.client_reference_id;
   if (session.payment_status !== "paid") throw codedError("payment_not_fulfillable");
-  const attempt = await env.DB.prepare(`
+  let attempt = await env.DB.prepare(`
     SELECT checkout.*, age.provider_ref AS age_provider_ref,
       delivery.payload_cipher AS delivery_payload_cipher, delivery.payload_iv AS delivery_payload_iv,
       delivery.payload_key_version AS delivery_payload_key_version,
@@ -656,6 +709,53 @@ async function fulfillStripeCheckout(event, env) {
     JOIN verification_grants delivery ON delivery.id = checkout.delivery_grant_id
     WHERE checkout.payment_provider = 'stripe' AND checkout.provider_session_id = ?
   `).bind(session.id).first();
+  if (!attempt && /^[0-9a-f-]{36}$/i.test(String(checkoutId || ""))) {
+    const candidate = await env.DB.prepare(`
+      SELECT checkout.*, age.provider_ref AS age_provider_ref,
+        delivery.payload_cipher AS delivery_payload_cipher, delivery.payload_iv AS delivery_payload_iv,
+        delivery.payload_key_version AS delivery_payload_key_version,
+        delivery.zone_id AS grant_zone_id
+      FROM checkout_attempts checkout
+      JOIN verification_grants age ON age.id = checkout.age_grant_id
+      JOIN verification_grants delivery ON delivery.id = checkout.delivery_grant_id
+      WHERE checkout.payment_provider = 'stripe' AND checkout.id = ? AND checkout.status IN ('creating', 'created')
+    `).bind(checkoutId).first();
+    const sessionCustomer = providerString(session.customer);
+    if (
+      candidate && checkoutId === session.client_reference_id && session.metadata?.checkout_id === checkoutId &&
+      session.metadata?.flow_id === candidate.flow_id && /^cus_[A-Za-z0-9]+$/.test(String(sessionCustomer || "")) &&
+      (!candidate.provider_session_id || candidate.provider_session_id === session.id) &&
+      (!candidate.provider_customer_ref || candidate.provider_customer_ref === sessionCustomer) &&
+      Boolean(session.livemode) === (env.PAYMENT_EXPECT_LIVEMODE === "true")
+    ) {
+      const now = Date.now();
+      const paymentRef = providerString(session.payment_intent);
+      const recovered = await env.DB.prepare(`
+        UPDATE checkout_attempts
+        SET provider_session_id = ?, provider_customer_ref = ?, provider_payment_ref = COALESCE(?, provider_payment_ref),
+          provider_session_url = COALESCE(?, provider_session_url), status = 'created', updated_at = ?
+        WHERE id = ? AND status IN ('creating', 'created')
+          AND (provider_session_id IS NULL OR provider_session_id = ?)
+          AND (provider_customer_ref IS NULL OR provider_customer_ref = ?)
+      `).bind(
+        session.id, sessionCustomer, paymentRef,
+        /^https:\/\/checkout\.stripe\.com\//.test(String(session.url || "")) ? session.url : null,
+        now, candidate.id, session.id, sessionCustomer
+      ).run();
+      if (Number(recovered.meta?.changes || 0) === 1) {
+        await env.DB.prepare("UPDATE checkout_flows SET status = 'checkout_created', last_seen_at = ? WHERE id = ? AND status = 'active'")
+          .bind(now, candidate.flow_id).run();
+        attempt = {
+          ...candidate,
+          provider_session_id: session.id,
+          provider_customer_ref: sessionCustomer,
+          provider_payment_ref: paymentRef,
+          status: "created",
+          updated_at: now
+        };
+      }
+    }
+  }
   if (!attempt) throw codedError("checkout_not_found");
   const isSubscription = attempt.mode === "subscription";
   const subscriptionRef = typeof session.subscription === "string" ? session.subscription : "";
@@ -1279,8 +1379,31 @@ function checkoutSessionIdentityMatches(session, checkoutId, env) {
 
 async function closeFailedCheckout(event, env) {
   const session = event.data.object;
-  const attempt = await env.DB.prepare("SELECT id, flow_id FROM checkout_attempts WHERE payment_provider = 'stripe' AND provider_session_id = ?")
+  let attempt = await env.DB.prepare("SELECT id, flow_id FROM checkout_attempts WHERE payment_provider = 'stripe' AND provider_session_id = ?")
     .bind(session.id).first();
+  if (!attempt) {
+    const checkoutId = session.metadata?.checkout_id || session.client_reference_id;
+    if (
+      /^[0-9a-f-]{36}$/i.test(String(checkoutId || "")) &&
+      checkoutId === session.client_reference_id && session.metadata?.checkout_id === checkoutId &&
+      typeof session.metadata?.flow_id === "string"
+    ) {
+      const candidate = await env.DB.prepare(`
+        SELECT id, flow_id, provider_session_id FROM checkout_attempts
+        WHERE id = ? AND payment_provider = 'stripe' AND status IN ('creating', 'created')
+      `).bind(checkoutId).first();
+      if (
+        candidate && candidate.flow_id === session.metadata.flow_id &&
+        (!candidate.provider_session_id || candidate.provider_session_id === session.id)
+      ) {
+        const recovered = await env.DB.prepare(`
+          UPDATE checkout_attempts SET provider_session_id = ?, updated_at = ?
+          WHERE id = ? AND status IN ('creating', 'created') AND (provider_session_id IS NULL OR provider_session_id = ?)
+        `).bind(session.id, Date.now(), candidate.id, session.id).run();
+        if (Number(recovered.meta?.changes || 0) === 1) attempt = candidate;
+      }
+    }
+  }
   if (!attempt) {
     await env.DB.prepare("UPDATE payment_events SET status = 'ignored', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(Date.now(), event.id).run();
@@ -1292,7 +1415,7 @@ async function closeFailedCheckout(event, env) {
       .bind(event.type === "checkout.session.expired" ? "expired" : "failed", now, attempt.id),
     env.DB.prepare("UPDATE inventory_reservations SET status = ?, released_at = ? WHERE checkout_id = ? AND status = 'reserved'")
       .bind(event.type === "checkout.session.expired" ? "expired" : "released", now, attempt.id),
-    env.DB.prepare("UPDATE checkout_flows SET status = ?, last_seen_at = ? WHERE id = ? AND status = 'checkout_created'")
+    env.DB.prepare("UPDATE checkout_flows SET status = ?, last_seen_at = ? WHERE id = ? AND status IN ('active', 'checkout_created')")
       .bind(event.type === "checkout.session.expired" ? "expired" : "cancelled", now, attempt.flow_id),
     env.DB.prepare("UPDATE payment_events SET checkout_id = ?, status = 'processed', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
       .bind(attempt.id, now, event.id)
@@ -1311,9 +1434,7 @@ async function updateOrderFromCharge(event, env, status) {
   `)
     .bind(paymentRef).first();
   if (!order) {
-    await env.DB.prepare("UPDATE payment_events SET status = 'ignored', processed_at = ? WHERE provider = 'stripe' AND event_id = ?")
-      .bind(Date.now(), event.id).run();
-    return;
+    throw httpError(503, "payment_order_not_materialized", "The order is not ready for this payment event yet.");
   }
   const now = Date.now();
   if (status === "refunded") {
@@ -1439,6 +1560,7 @@ async function loadServerCart(items, mode, env, validThrough) {
     FROM catalog_skus sku
     JOIN catalog_prices price ON price.sku = sku.sku
     WHERE sku.sku IN (${placeholders}) AND sku.active = 1 AND sku.authority_review_expires_at > ?
+      AND length(trim(sku.marketing_authority_ref)) > 0 AND length(trim(sku.distributor_sku)) > 0
       AND price.provider = ? AND price.mode = ? AND price.active = 1 AND price.currency = 'usd'
   `).bind(...items.map((item) => item.sku), validThrough, env.PAYMENT_PROVIDER, mode).all();
   if ((rows.results || []).length !== items.length) throw httpError(409, "catalog_changed", "An item is no longer available. Refresh your cart.");
@@ -1447,12 +1569,22 @@ async function loadServerCart(items, mode, env, validThrough) {
   for (const item of items) {
     const row = bySku.get(item.sku);
     if (!row || item.quantity > row.max_quantity) throw httpError(409, "quantity_limit", `The limit for ${row?.display_name || item.sku} changed.`);
-    const lot = await env.DB.prepare(`
-      SELECT id FROM inventory_lots
-      WHERE sku = ? AND quantity_available >= ? AND (expires_at IS NULL OR expires_at > ?)
-      ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END, expires_at ASC, received_at ASC LIMIT 1
-    `).bind(item.sku, item.quantity, validThrough + RESERVATION_GRACE_MS).first();
-    if (!lot) throw httpError(409, "inventory_changed", `${row.display_name} is not available in that quantity.`);
+    const lots = await env.DB.prepare(`
+      SELECT id, quantity_available FROM inventory_lots
+      WHERE sku = ? AND quantity_available > 0
+        AND length(trim(supplier_invoice_ref)) > 0 AND length(trim(lot_code)) > 0
+        AND (expires_at IS NULL OR expires_at > ?)
+      ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END, expires_at ASC, received_at ASC
+    `).bind(item.sku, validThrough + RESERVATION_GRACE_MS).all();
+    let remaining = item.quantity;
+    const allocations = [];
+    for (const lot of lots.results || []) {
+      if (remaining === 0) break;
+      const quantity = Math.min(remaining, Number(lot.quantity_available));
+      if (quantity > 0) allocations.push({ lotId: lot.id, quantity });
+      remaining -= quantity;
+    }
+    if (remaining !== 0) throw httpError(409, "inventory_changed", `${row.display_name} is not available in that quantity.`);
     result.push({
       sku: item.sku,
       displayName: row.display_name,
@@ -1460,7 +1592,7 @@ async function loadServerCart(items, mode, env, validThrough) {
       unitAmount: row.unit_amount,
       currency: row.currency,
       priceRef: row.price_ref,
-      lotId: lot.id
+      allocations
     });
   }
   return result;

@@ -37,11 +37,16 @@
             <button class="button button--cream" id="ops-refresh" type="button">Refresh</button>
           </div>
         </div>
+        <section class="ops-readiness" aria-labelledby="ops-readiness-title">
+          <div class="ops-panel-heading"><div><p class="kicker">Owner preflight</p><h2 id="ops-readiness-title">Launch readiness</h2></div><strong id="ops-readiness-summary">Checking…</strong></div>
+          <div class="ops-readiness__grid" id="ops-readiness-checks" aria-live="polite"></div>
+        </section>
         <div class="ops-metrics" id="ops-metrics" aria-label="Current route metrics"></div>
         <div class="ops-workspace">
           <section class="ops-queue" aria-labelledby="ops-queue-title">
             <div class="ops-panel-heading"><h2 id="ops-queue-title">Order queue</h2><span id="ops-updated"></span></div>
             <div class="ops-order-list" id="ops-order-list" aria-live="polite"></div>
+            <button class="ops-load-more" id="ops-load-more" type="button" hidden>Load older orders</button>
           </section>
           <section class="ops-detail" id="ops-detail" aria-live="polite">
             <div class="ops-detail__empty"><span>SS / CO</span><h2>Select an order.</h2><p>Recipient details and handoff controls appear here.</p></div>

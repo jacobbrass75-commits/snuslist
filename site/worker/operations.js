@@ -1,12 +1,105 @@
-import { decryptText, httpError, jsonResponse, piiKeyForVersion, readJson, sha256 } from "./lib.js";
+import { getCommerceState, getSubscriptionState } from "./commerce.js";
+import { REQUIRED_COMMERCE_CONTROLS, decryptText, httpError, jsonResponse, piiKeyForVersion, readJson, sha256 } from "./lib.js";
 
-const ACTIVE_ORDER_STATUSES = ["paid_pending_review", "scheduled", "out_for_delivery", "failed_delivery"];
+const ACTIVE_ORDER_STATUSES = ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "failed_delivery"];
 const ALL_ORDER_STATUSES = new Set([
   ...ACTIVE_ORDER_STATUSES, "paid_exception", "delivered", "cancelled", "refunded", "disputed"
 ]);
 const ID_TYPES = new Set(["driver_license", "state_id", "passport", "military_id"]);
 const FAILURE_REASONS = new Set(["recipient_unavailable", "id_failed", "address_mismatch", "safety_refusal", "other"]);
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
+
+export async function getOperationsReadiness(request, env) {
+  await requireOperator(request, env);
+  const now = Date.now();
+  const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
+  const [commerce, commercePreflight, settings, controls, stock, queues, orders, subscriptions] = await Promise.all([
+    getCommerceState(env, now),
+    getCommerceState(previewEnv, now),
+    env.DB.prepare(`
+      SELECT waitlist_open, waitlist_capacity, privacy_policy_version, terms_version, subscription_terms_version,
+        (SELECT COUNT(*) FROM waitlist_members WHERE status IN ('pending', 'active')) AS waitlist_members
+      FROM site_settings WHERE id = 1
+    `).first(),
+    env.DB.prepare(`
+      SELECT control, approved, evidence_ref, approved_at, expires_at
+      FROM compliance_controls WHERE control IN (${REQUIRED_COMMERCE_CONTROLS.map(() => "?").join(",")})
+      ORDER BY control
+    `).bind(...REQUIRED_COMMERCE_CONTROLS).all(),
+    env.DB.prepare(`
+      SELECT COUNT(DISTINCT sku.sku) AS sku_count, COALESCE(SUM(lot.quantity_available), 0) AS units
+      FROM catalog_skus sku
+      JOIN catalog_prices price ON price.sku = sku.sku AND price.provider = 'stripe' AND price.mode = 'one_time'
+        AND price.active = 1 AND price.currency = 'usd' AND price.unit_amount > 0
+      JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
+      WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
+        AND (lot.expires_at IS NULL OR lot.expires_at > ?)
+    `).bind(now + OPERATING_HORIZON_MS, now + OPERATING_HORIZON_MS).first(),
+    env.DB.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM waitlist_outbox WHERE status IN ('pending', 'sending')) AS waitlist_pending,
+        (SELECT COUNT(*) FROM waitlist_outbox WHERE status = 'failed') AS waitlist_failed,
+        (SELECT COUNT(*) FROM commerce_outbox WHERE status IN ('pending', 'sending')) AS commerce_pending,
+        (SELECT COUNT(*) FROM commerce_outbox WHERE status = 'failed') AS commerce_failed
+    `).first(),
+    env.DB.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN status = 'paid_exception' THEN 1 ELSE 0 END), 0) AS paid_exceptions,
+        COALESCE(SUM(CASE WHEN status IN ('paid_pending_review', 'scheduled', 'out_for_delivery', 'failed_delivery') THEN 1 ELSE 0 END), 0) AS active
+      FROM orders
+    `).first(),
+    env.DB.prepare(`
+      SELECT COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active
+      FROM subscriptions
+    `).first()
+  ]);
+  const subscription = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
+  const paymentMode = env.PAYMENT_EXPECT_LIVEMODE === "true" ? "live" : env.PAYMENT_EXPECT_LIVEMODE === "false" ? "test" : "unconfigured";
+  const configuredControls = new Map((controls.results || []).map((row) => [row.control, row]));
+  const missingControls = REQUIRED_COMMERCE_CONTROLS.filter((control) => {
+    const row = configuredControls.get(control);
+    return !row || row.approved !== 1 || !row.evidence_ref || row.approved_at > now || (row.expires_at && row.expires_at <= now + OPERATING_HORIZON_MS);
+  });
+  const failedNotifications = Number(queues?.waitlist_failed || 0) + Number(queues?.commerce_failed || 0);
+  const pendingNotifications = Number(queues?.waitlist_pending || 0) + Number(queues?.commerce_pending || 0);
+  const paidExceptions = Number(orders?.paid_exceptions || 0);
+  const checks = [
+    readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
+    readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
+    readinessCheck("controls", "Compliance evidence", missingControls.length ? "blocked" : "ready", missingControls.length ? `${missingControls.length} required control${missingControls.length === 1 ? "" : "s"} need current evidence.` : "All required controls have current evidence through the operating horizon.", missingControls.length ? `Review: ${missingControls.map(reasonLabel).join(", ")}.` : "Re-review before any evidence expires."),
+    readinessCheck("inventory", "Verified inventory", Number(stock?.sku_count || 0) > 0 && Number(stock?.units || 0) > 0 ? "ready" : "blocked", `${Number(stock?.sku_count || 0)} saleable SKU${Number(stock?.sku_count || 0) === 1 ? "" : "s"}; ${Number(stock?.units || 0)} verified unit${Number(stock?.units || 0) === 1 ? "" : "s"}.`, "Keep supplier invoice, lot, authority, price, and expiry records current."),
+    readinessCheck("notifications", "Notification delivery", failedNotifications ? "blocked" : pendingNotifications ? "warning" : "ready", failedNotifications ? `${failedNotifications} notification${failedNotifications === 1 ? "" : "s"} exhausted delivery attempts.` : pendingNotifications ? `${pendingNotifications} notification${pendingNotifications === 1 ? "" : "s"} waiting to send.` : "No delayed or terminal notifications.", failedNotifications ? "Resolve terminal email failures before accepting more orders." : "Monitor during every live drop."),
+    readinessCheck("paid_exceptions", "Paid exceptions", paidExceptions ? "blocked" : "ready", paidExceptions ? `${paidExceptions} paid order${paidExceptions === 1 ? "" : "s"} require immediate reconciliation.` : "No paid orders are stranded outside fulfillment.", paidExceptions ? "Reconcile payment, inventory, and customer contact before launch." : "Treat any future paid exception as launch-stopping."),
+    readinessCheck("waitlist", "Snooze List", settings?.waitlist_open === 1 ? "ready" : "waiting", `${Number(settings?.waitlist_members || 0)} of ${Number(settings?.waitlist_capacity || 0)} places claimed; list is ${settings?.waitlist_open === 1 ? "open" : "closed"}.`, "Keep the list open only while confirmation email delivery is healthy."),
+    readinessCheck("subscriptions", "Monthly renewal", subscription.available ? "ready" : "waiting", subscription.available ? `${Number(subscriptions?.active || 0)} active renewal${Number(subscriptions?.active || 0) === 1 ? "" : "s"}.` : `Unavailable: ${reasonLabel(subscription.reason)}.`, "Launch one-time checkout first; enable renewal after a complete portal and renewal test.")
+  ];
+  const blockerCount = checks.filter((check) => check.status === "blocked").length;
+  return jsonResponse({
+    generatedAt: now,
+    summary: {
+      checkoutAvailable: commerce.available,
+      readyToEnable: commercePreflight.available && paymentMode === "live" && blockerCount === 0,
+      sandboxReady: commercePreflight.available && paymentMode === "test" && blockerCount === 0,
+      paymentMode,
+      blockerCount,
+      warningCount: checks.filter((check) => check.status === "warning").length,
+      activeOrders: Number(orders?.active || 0),
+      paidExceptions,
+      activeSubscriptions: Number(subscriptions?.active || 0)
+    },
+    checks
+  });
+}
+
+function readinessCheck(id, label, status, detail, action) {
+  return { id, label, status, detail, action };
+}
+
+function reasonLabel(value) {
+  return String(value || "configuration").replaceAll("_", " ");
+}
 
 export async function listOperationsOrders(request, env, url) {
   await requireOperator(request, env);
@@ -181,6 +274,7 @@ export async function transitionDelivery(request, env, deliveryId) {
   } else if (action === "delivered") {
     assertAssignedEmployee(delivery, input.employeeRef);
     if (delivery.status !== "out_for_delivery") throw invalidTransition();
+    await requireDeliveryAuthorization(delivery, env, now);
     const idType = String(input.idTypeChecked || "");
     if (!ID_TYPES.has(idType) || input.recipientAgeConfirmed !== true || input.addressConfirmed !== true) {
       throw httpError(400, "handoff_checks_required", "Record the accepted ID type, adult recipient check, and address check.");

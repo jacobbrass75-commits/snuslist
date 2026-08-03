@@ -1,38 +1,62 @@
 const config = window.SNOOZE_CONFIG || { apiBase: "/api/v1" };
+const SESSION_STORAGE_KEY = "snooze-order-session-id";
 const pageUrl = new URL(window.location.href);
-const sessionId = pageUrl.searchParams.get("session_id") || "";
-pageUrl.searchParams.delete("session_id");
-window.history.replaceState({}, "", `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
+const querySessionId = pageUrl.searchParams.get("session_id");
+const sessionId = resolveSessionId(querySessionId);
+if (pageUrl.searchParams.has("session_id")) {
+  pageUrl.searchParams.delete("session_id");
+  window.history.replaceState({}, "", `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
+}
 
 const card = document.getElementById("order-status-card");
 const reference = document.getElementById("order-reference");
 const title = document.getElementById("order-status-title");
 const message = document.getElementById("order-status-message");
 const receipt = document.getElementById("order-receipt");
+const actions = document.getElementById("order-status-actions");
+const retryButton = document.getElementById("order-status-retry");
+let polling = false;
 
-if (!/^cs_(?:test_|live_)?[A-Za-z0-9]+$/.test(sessionId)) {
+retryButton.addEventListener("click", checkUntilSettled);
+
+if (!isValidSessionId(sessionId)) {
   renderError("Order reference missing", "Open this page from the secure payment confirmation. No browser message is accepted as proof of payment.");
 } else {
   checkUntilSettled();
 }
 
 async function checkUntilSettled() {
+  if (polling || !isValidSessionId(sessionId)) return;
+  polling = true;
+  actions.hidden = true;
+  retryButton.disabled = true;
+  card.setAttribute("aria-busy", "true");
+  title.textContent = "Confirming payment...";
+  message.textContent = "Checking the server-confirmed payment and order record. Do not submit another payment.";
   let lastError;
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    try {
-      const status = await fetchOrderStatus();
-      renderStatus(status);
-      if (status.paymentStatus !== "processing") return;
-    } catch (error) {
-      lastError = error;
-      if (![404, 409, 503].includes(error.status)) break;
+  try {
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      try {
+        const status = await fetchOrderStatus();
+        lastError = undefined;
+        renderStatus(status);
+        if (status.paymentStatus !== "processing") return;
+      } catch (error) {
+        lastError = error;
+        if (!isRetryableStatusError(error)) break;
+      }
+      await delay(Math.min(5000, 900 + attempt * 450));
     }
-    await delay(Math.min(5000, 900 + attempt * 450));
+    const retryable = !lastError || isRetryableStatusError(lastError);
+    renderError(
+      retryable ? "Still confirming" : "Order status unavailable",
+      lastError?.userMessage || "The processor response has not reached the order system yet. Do not pay again; check again or refresh this page shortly.",
+      retryable
+    );
+  } finally {
+    polling = false;
+    retryButton.disabled = false;
   }
-  renderError(
-    "Still confirming",
-    lastError?.userMessage || "The processor response has not reached the order system yet. Do not pay again; refresh this page shortly."
-  );
 }
 
 async function fetchOrderStatus() {
@@ -54,10 +78,28 @@ async function fetchOrderStatus() {
 
 function renderStatus(status) {
   card.setAttribute("aria-busy", status.paymentStatus === "processing" ? "true" : "false");
+  actions.hidden = true;
   reference.textContent = `Order ${status.reference}`;
   const paymentStage = document.querySelector('[data-status-stage="payment"]');
   const reviewStage = document.querySelector('[data-status-stage="review"]');
   const deliveryStage = document.querySelector('[data-status-stage="delivery"]');
+  const deliveryStatus = String(status.deliveryStatus || status.orderStatus || "");
+  const scheduledAt = formatScheduledAt(status.scheduledAt);
+
+  reviewStage.querySelector("span").textContent = scheduledAt
+    ? `Scheduled for ${scheduledAt}.`
+    : status.deliveryDay
+      ? `Typical route: ${String(status.deliveryDay)}. Appointment pending.`
+      : "Begins only after payment is confirmed.";
+  deliveryStage.querySelector("span").textContent = deliveryStatus === "delivered"
+    ? "Completed with the required attended handoff checks."
+    : deliveryStatus === "out_for_delivery"
+      ? "Out for attended delivery; the verified recipient and government ID are required."
+      : deliveryStatus === "failed"
+        ? "The delivery attempt was not completed."
+        : scheduledAt
+          ? `Attended handoff scheduled for ${scheduledAt}.`
+          : "Scheduling and ID check still required.";
 
   if (status.paymentStatus === "confirmed") {
     title.textContent = status.totals.refundedAmount > 0
@@ -65,15 +107,17 @@ function renderStatus(status) {
       : status.mode === "subscription" ? "Monthly plan started." : "Payment confirmed.";
     message.textContent = status.totals.refundedAmount > 0
       ? "Part of this charge has been refunded. Any remaining route activity is shown below; contact the operator if you have questions."
-      : status.orderStatus === "scheduled"
-      ? "Your route has been scheduled. The verified recipient and government ID are required at handoff."
+      : ["scheduled", "out_for_delivery"].includes(deliveryStatus)
+      ? `${scheduledAt ? `Your route is scheduled for ${scheduledAt}.` : "Your route has been scheduled."} The verified recipient and government ID are required at handoff.`
+      : deliveryStatus === "delivered"
+        ? "Your attended delivery is complete."
       : status.mode === "subscription"
         ? "Your first order is awaiting route review. A private billing-management link was sent by email; future paid renewals still require catalog, route, and inventory review."
         : "Your order is recorded and awaiting route review. Delivery is not scheduled yet.";
     paymentStage.classList.add("is-complete");
     paymentStage.querySelector("span").textContent = "Confirmed by the payment webhook and order record.";
-    if (["scheduled", "out_for_delivery", "delivered"].includes(status.orderStatus)) reviewStage.classList.add("is-complete");
-    if (status.orderStatus === "delivered") deliveryStage.classList.add("is-complete");
+    if (["scheduled", "out_for_delivery", "delivered"].includes(deliveryStatus)) reviewStage.classList.add("is-complete");
+    if (deliveryStatus === "delivered") deliveryStage.classList.add("is-complete");
     sessionStorage.removeItem("snooze-cart");
     sessionStorage.removeItem("snooze-checkout-key");
     sessionStorage.removeItem("snooze-checkout-return");
@@ -109,11 +153,55 @@ function renderReceipt(status) {
   ].join("");
 }
 
-function renderError(heading, body) {
+function renderError(heading, body, allowRetry = false) {
   card.setAttribute("aria-busy", "false");
   reference.textContent = "Secure order status";
   title.textContent = heading;
   message.textContent = body;
+  actions.hidden = !allowRetry;
+}
+
+function resolveSessionId(queryValue) {
+  if (queryValue !== null) {
+    const value = String(queryValue);
+    if (isValidSessionId(value)) storeSessionId(value);
+    return value;
+  }
+  try {
+    const stored = sessionStorage.getItem(SESSION_STORAGE_KEY) || "";
+    return isValidSessionId(stored) ? stored : "";
+  } catch {
+    return "";
+  }
+}
+
+function storeSessionId(value) {
+  try { sessionStorage.setItem(SESSION_STORAGE_KEY, value); } catch { /* The current redirect can still be checked. */ }
+}
+
+function isValidSessionId(value) {
+  return /^cs_(?:test_|live_)?[A-Za-z0-9]+$/.test(String(value || ""));
+}
+
+function isRetryableStatusError(error) {
+  const status = Number(error?.status || 0);
+  return status === 0 || status === 404 || status === 409 || status === 429 || status >= 500;
+}
+
+function formatScheduledAt(value) {
+  const milliseconds = Number(value);
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return "";
+  const date = new Date(milliseconds);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("en-US", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "America/Denver",
+    timeZoneName: "short"
+  }).format(date);
 }
 
 function formatMoney(amount, currency = "usd") {
