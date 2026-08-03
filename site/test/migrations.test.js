@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { applyD1Migrations, createMigratedD1 } from "./helpers/d1.js";
+
+test("trigger migration chunks have one unambiguous terminator for hosted D1", () => {
+  const directory = join(import.meta.dirname, "..", "drizzle");
+  const migrations = readdirSync(directory).filter((name) => /^\d{4}_.+\.sql$/.test(name));
+  for (const migration of migrations) {
+    const chunks = readFileSync(join(directory, migration), "utf8").split("--> statement-breakpoint");
+    for (const chunk of chunks.filter((value) => /CREATE\s+TRIGGER/i.test(value))) {
+      assert.equal((chunk.match(/\bEND;/gi) || []).length, 1, `${migration} has an ambiguous trigger terminator`);
+    }
+  }
+});
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();

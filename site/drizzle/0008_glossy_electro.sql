@@ -304,15 +304,15 @@ END;
 CREATE TRIGGER `trg_subscription_allocation_inventory`
 BEFORE INSERT ON `subscription_inventory_allocations`
 BEGIN
-	SELECT CASE WHEN NOT EXISTS (
+	SELECT RAISE(ABORT, 'subscription_inventory_unavailable') WHERE NOT EXISTS (
 		SELECT 1 FROM `inventory_lots`
 		WHERE `id` = NEW.`lot_id` AND `sku` = NEW.`sku` AND `quantity_available` >= NEW.`quantity`
 			AND (`expires_at` IS NULL OR `expires_at` > NEW.`created_at`)
-	) THEN RAISE(ABORT, 'subscription_inventory_unavailable') END;
-	SELECT CASE WHEN NOT EXISTS (
+	);
+	SELECT RAISE(ABORT, 'subscription_renewal_not_processing') WHERE NOT EXISTS (
 		SELECT 1 FROM `subscription_renewal_claims`
 		WHERE `provider_invoice_ref` = NEW.`provider_invoice_ref` AND `status` = 'processing'
-	) THEN RAISE(ABORT, 'subscription_renewal_not_processing') END;
+	);
 END;
 --> statement-breakpoint
 CREATE TRIGGER `trg_subscription_allocation_consume`
