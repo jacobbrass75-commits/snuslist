@@ -120,6 +120,20 @@
       "when": 1785732418549,
       "tag": "0016_adorable_inertia",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1785735917934,
+      "tag": "0017_delivery_audit_attribution",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1785735922942,
+      "tag": "0018_checkout_provider_recovery",
+      "breakpoints": true
     }
   ]
 }

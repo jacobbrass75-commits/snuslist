@@ -44,6 +44,7 @@ document.getElementById("ops-refresh").addEventListener("click", refreshDesk);
 document.getElementById("ops-filter").addEventListener("change", () => loadOrders());
 document.getElementById("ops-load-more").addEventListener("click", () => loadOrders({ append: true }));
 document.getElementById("ops-notification-failures").addEventListener("click", retryNotification);
+document.getElementById("ops-checkout-recoveries").addEventListener("click", retryCheckoutRecovery);
 document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
 document.addEventListener("keydown", resetInactivityTimer);
 orderList.addEventListener("click", (event) => {
@@ -106,6 +107,8 @@ function renderReadiness() {
   if (!summary) {
     summaryElement.textContent = "Unavailable";
     document.getElementById("ops-readiness-checks").innerHTML = '<p class="ops-empty">Readiness data is unavailable.</p>';
+    document.getElementById("ops-notification-failures").innerHTML = "";
+    document.getElementById("ops-checkout-recoveries").innerHTML = "";
     return;
   }
   const unsafeLive = summary.checkoutAvailable && summary.blockerCount > 0;
@@ -132,6 +135,14 @@ function renderReadiness() {
       <article><div><strong>${escapeHtml(statusLabel(failure.kind))}</strong><span>${escapeHtml(statusLabel(failure.queue))} · ${Number(failure.attempts)} attempts · ${escapeHtml(statusLabel(failure.errorCode))}</span><time>${escapeHtml(formatDateTime(failure.createdAt))}</time></div><button class="button button--cream" type="button" data-retry-notification="${escapeAttribute(failure.id)}" data-notification-queue="${escapeAttribute(failure.queue)}">Retry delivery</button></article>
     `).join("")}</div>
   ` : "";
+  const checkoutRecoveries = state.readiness?.checkoutRecoveries || [];
+  const checkoutRecoveryTotal = Number(state.readiness?.checkoutRecoveryTotal ?? checkoutRecoveries.length);
+  document.getElementById("ops-checkout-recoveries").innerHTML = checkoutRecoveries.length ? `
+    <div class="ops-panel-heading"><h2>Unresolved checkout sessions</h2><span>${checkoutRecoveryTotal} reserved${state.readiness?.checkoutRecoveriesTruncated ? ` · showing first ${checkoutRecoveries.length}` : ""}</span></div>
+    <div class="ops-failure-list">${checkoutRecoveries.map((recovery) => `
+      <article class="${recovery.blocking ? "is-blocking" : "is-retrying"}"><div><strong>${escapeHtml(recovery.reference)}</strong><span>${recovery.blocking ? "Launch blocker" : "Retry window"} · ${escapeHtml(statusLabel(recovery.phase))} · ${Number(recovery.attempts)} provider attempt${Number(recovery.attempts) === 1 ? "" : "s"}${recovery.errorCode ? ` · ${escapeHtml(statusLabel(recovery.errorCode))}` : ""}</span><time>Stripe lookup: <code>${escapeHtml(recovery.lookupRef)}</code> · Updated ${escapeHtml(formatDateTime(recovery.updatedAt))}</time><small>${recovery.replayAvailable ? "Replay the exact saved request from this desk. Inventory remains reserved until Stripe returns an authoritative session." : "Legacy recovery has no saved request. Search Stripe by the full lookup value and preserve inventory until provider state is established."}</small></div>${recovery.replayAvailable ? `<button class="button button--cream" type="button" data-retry-checkout="${escapeAttribute(recovery.lookupRef)}">Replay saved request</button>` : '<em class="ops-manual-review">Manual lookup only</em>'}</article>
+    `).join("")}</div>
+  ` : "";
 }
 
 async function retryNotification(event) {
@@ -149,6 +160,26 @@ async function retryNotification(event) {
     if (error.status === 401) return lockDesk("Credential expired or invalid.");
     notificationStatus.className = "ops-inline-status is-error";
     notificationStatus.textContent = error.userMessage || "The notification could not be queued for retry.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function retryCheckoutRecovery(event) {
+  const trigger = event.target.closest("[data-retry-checkout]");
+  if (!trigger || state.busy) return;
+  setBusy(true);
+  notificationStatus.className = "ops-inline-status";
+  notificationStatus.textContent = "";
+  try {
+    const result = await opsFetch(`/internal/checkout-recoveries/${encodeURIComponent(trigger.dataset.retryCheckout)}/retry`, { method: "POST" });
+    notificationStatus.className = "ops-inline-status is-success";
+    notificationStatus.textContent = `${result.reference} was reconciled to Stripe session ${result.providerSessionRef}. The customer can reopen the original checkout while it remains valid.`;
+    await loadReadiness({ soft: true });
+  } catch (error) {
+    if (error.status === 401) return lockDesk("Credential expired or invalid.");
+    notificationStatus.className = "ops-inline-status is-error";
+    notificationStatus.textContent = error.userMessage || "The saved checkout request could not be reconciled. Inventory remains reserved.";
   } finally {
     setBusy(false);
   }
@@ -243,7 +274,7 @@ function renderOrders() {
 function renderMetrics() {
   const counts = Object.fromEntries(["pending", "scheduled", "out_for_delivery", "failed"].map((status) => [status, state.orders.filter((order) => order.deliveryStatus === status).length]));
   document.getElementById("ops-metrics").innerHTML = [
-    ["Awaiting review", counts.pending], ["Scheduled", counts.scheduled], ["On route", counts.out_for_delivery], ["Route issues", counts.failed], ["Paid exceptions", Number(state.readiness?.summary?.paidExceptions || 0)]
+    ["Awaiting review", counts.pending], ["Scheduled", counts.scheduled], ["On route", counts.out_for_delivery], ["Route issues", counts.failed], ["Paid exceptions", Number(state.readiness?.summary?.paidExceptions || 0)], ["Checkout recoveries", Number(state.readiness?.summary?.staleCheckoutSessions || 0) + Number(state.readiness?.summary?.retryingCheckoutSessions || 0)]
   ].map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join("");
 }
 
@@ -270,7 +301,7 @@ function renderDetail(order) {
       <div class="ops-items__total"><span>Total paid</span><strong>${formatMoney(order.totals.totalAmount, order.totals.currency)}</strong></div>
     </div>
     ${renderActions(order)}
-    <div class="ops-history"><h3>Audit trail</h3>${order.events.map((event) => `<div><span>${escapeHtml(statusLabel(event.action))}</span><time>${escapeHtml(formatDateTime(event.occurredAt))}</time></div>`).join("") || "<p>No events recorded.</p>"}</div>
+    <div class="ops-history"><h3>Audit trail</h3>${order.events.map((event) => `<div><span>${escapeHtml(statusLabel(event.action))}<small>Actor: ${escapeHtml(statusLabel(event.actorRef))}${event.metadata?.assignedEmployeeRef ? ` · Assigned: ${escapeHtml(event.metadata.assignedEmployeeRef)}` : ""}</small></span><time>${escapeHtml(formatDateTime(event.occurredAt))}</time></div>`).join("") || "<p>No events recorded.</p>"}</div>
   `;
 }
 

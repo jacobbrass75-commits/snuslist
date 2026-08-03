@@ -29,7 +29,7 @@ import {
   expireAbandonedCreatingCheckouts,
   reconcileExpiredStripeCheckouts
 } from "./commerce.js";
-import { createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listOperationsOrders, retryOperationsNotification, transitionDelivery } from "./operations.js";
+import { createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listOperationsOrders, retryOperationsCheckoutRecovery, retryOperationsNotification, transitionDelivery } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
@@ -106,6 +106,12 @@ async function routeApi(request, env, ctx, url) {
     assertSameOrigin(request);
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
     return retryOperationsNotification(request, env, notificationRetryMatch[1].toLowerCase(), notificationRetryMatch[2]);
+  }
+  const checkoutRecoveryMatch = url.pathname.match(new RegExp(`^${API_PREFIX}/internal/checkout-recoveries/([0-9a-f-]{36})/retry$`, "i"));
+  if (request.method === "POST" && checkoutRecoveryMatch) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);
+    return retryOperationsCheckoutRecovery(request, env, checkoutRecoveryMatch[1]);
   }
   if (request.method === "GET" && url.pathname === `${API_PREFIX}/internal/orders`) {
     await enforceRateLimit(request, env, "operations", 600, 15 * 60 * 1000);

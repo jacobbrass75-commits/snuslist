@@ -6,6 +6,11 @@ const MAX_CHECKOUT_EXPIRY_MS = 24 * 60 * 60 * 1000;
 const EXPIRY_ROUNDING_MARGIN_MS = 5 * 1000;
 
 export async function createStripeSession(input, env, fetchImpl = fetch) {
+  const prepared = await prepareStripeSession(input, env, fetchImpl);
+  return dispatchStripeSession(prepared, env, fetchImpl);
+}
+
+export async function prepareStripeSession(input, env, fetchImpl = fetch) {
   if (!["one_time", "subscription"].includes(input.mode)) throw providerError("stripe_invalid_checkout_mode", "The checkout mode is not configured.");
   if (!Array.isArray(input.lines) || !input.lines.length || input.lines.some((line) =>
     !/^price_[A-Za-z0-9]+$/.test(line.priceRef || "") || !Number.isInteger(line.quantity) || line.quantity < 1 ||
@@ -83,21 +88,44 @@ export async function createStripeSession(input, env, fetchImpl = fetch) {
     form.set(`line_items[${index}][quantity]`, "1");
   }
 
+  return {
+    provider: "stripe",
+    customerRef: customer.id,
+    requestBody: form.toString(),
+    idempotencyKey: `${input.providerIdempotencyKey}:session`,
+    requestedExpiresAt: Number(input.expiresAt),
+    subtotalAmount: input.subtotalAmount,
+    discountAmount: Number(input.discountAmount || 0),
+    deliveryAmount: input.deliveryAmount
+  };
+}
+
+export async function dispatchStripeSession(input, env, fetchImpl = fetch) {
+  if (
+    !/^cus_[A-Za-z0-9]+$/.test(String(input.customerRef || "")) ||
+    !/^[A-Za-z0-9._:-]{16,240}:session$/.test(String(input.idempotencyKey || "")) ||
+    typeof input.requestBody !== "string" || input.requestBody.length < 1 || input.requestBody.length > 20_000 ||
+    !Number.isFinite(Number(input.requestedExpiresAt))
+  ) throw providerError("stripe_invalid_prepared_session", "The saved payment session is invalid.");
+  const form = new URLSearchParams(input.requestBody);
+  if (form.get("customer") !== input.customerRef || !form.get("client_reference_id") || !form.get("metadata[checkout_id]")) {
+    throw providerError("stripe_invalid_prepared_session", "The saved payment session is invalid.");
+  }
   const session = await stripeRequest("/checkout/sessions", {
     method: "POST",
     form,
-    idempotencyKey: `${input.providerIdempotencyKey}:session`
+    idempotencyKey: input.idempotencyKey
   }, env, fetchImpl);
 
   if (!/^cs_(?:test_|live_)?[A-Za-z0-9]+$/.test(session.id || "") || !isStripeCheckoutUrl(session.url)) {
-    throw providerError("stripe_invalid_session", "The payment provider returned an invalid checkout session.");
+    throw providerError("stripe_invalid_session", "The payment provider returned an invalid checkout session.", true, true);
   }
 
   return {
     provider: "stripe",
     sessionId: session.id,
     url: session.url,
-    customerRef: customer.id,
+    customerRef: input.customerRef,
     paymentRef: typeof session.payment_intent === "string" ? session.payment_intent : null,
     subscriptionRef: typeof session.subscription === "string" ? session.subscription : null,
     invoiceRef: typeof session.invoice === "string" ? session.invoice : null,
@@ -105,7 +133,7 @@ export async function createStripeSession(input, env, fetchImpl = fetch) {
     taxAmount: 0,
     totalAmount: input.subtotalAmount - Number(input.discountAmount || 0) + input.deliveryAmount,
     currency: session.currency || "usd",
-    expiresAt: Number(session.expires_at || Math.floor(input.expiresAt / 1000)) * 1000
+    expiresAt: Number(session.expires_at || Math.floor(input.requestedExpiresAt / 1000)) * 1000
   };
 }
 
@@ -287,7 +315,9 @@ async function createCustomer(input, env, fetchImpl) {
     form,
     idempotencyKey: `${input.providerIdempotencyKey}:customer`
   }, env, fetchImpl);
-  if (!/^cus_[A-Za-z0-9]+$/.test(customer.id || "")) throw providerError("stripe_invalid_customer", "The payment provider returned an invalid customer record.");
+  if (!/^cus_[A-Za-z0-9]+$/.test(customer.id || "")) {
+    throw providerError("stripe_invalid_customer", "The payment provider returned an invalid customer record.", true, true);
+  }
   return customer;
 }
 
@@ -302,6 +332,7 @@ function setAddress(form, prefix, address) {
 
 async function stripeRequest(path, options, env, fetchImpl) {
   let response;
+  const mutating = options.method !== "GET";
   try {
     response = await fetchImpl(`${STRIPE_API}${path}`, {
       method: options.method,
@@ -314,14 +345,21 @@ async function stripeRequest(path, options, env, fetchImpl) {
       body: options.form?.toString()
     });
   } catch {
-    throw providerError("stripe_network_error", "The payment provider could not be reached.", true);
+    throw providerError("stripe_network_error", "The payment provider could not be reached.", true, mutating);
   }
   let payload;
-  try { payload = await response.json(); } catch { payload = {}; }
+  let parsed = true;
+  try { payload = await response.json(); } catch { payload = {}; parsed = false; }
   if (!response.ok) {
     const code = payload?.error?.code || payload?.error?.type || `http_${response.status}`;
-    throw providerError(`stripe_${code}`, "The payment provider could not create the session.", response.status >= 500);
+    const idempotencyAmbiguity = /idempotency/i.test(String(code));
+    const retryable = response.status === 429 || response.status >= 500 || code === "idempotency_key_in_use";
+    // Stripe rate limiters and lock timeouts reject 429 requests before the
+    // idempotency layer executes them, so they are retryable but not ambiguous.
+    const ambiguous = mutating && (response.status >= 500 || idempotencyAmbiguity);
+    throw providerError(`stripe_${code}`, "The payment provider could not create the session.", retryable, ambiguous);
   }
+  if (!parsed) throw providerError("stripe_invalid_response", "The payment provider returned an invalid response.", true, mutating);
   return payload;
 }
 
@@ -343,9 +381,10 @@ function isStripePortalUrl(value) {
   }
 }
 
-function providerError(code, message, retryable = false) {
+function providerError(code, message, retryable = false, ambiguous = false) {
   const error = new Error(message);
   error.code = code;
   error.retryable = retryable;
+  error.ambiguous = ambiguous;
   return error;
 }

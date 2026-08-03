@@ -26,13 +26,69 @@ test("table rebuild migrations use D1-supported deferred foreign keys", () => {
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 17);
+  assert.equal(migrations.length, 19);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 30);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'index' AND name = 'uq_waitlist_outbox_campaign_member' AND sql LIKE 'CREATE UNIQUE INDEX%'").get()?.ok, 1);
+  database.close();
+});
+
+test("provider recovery migration quarantines every unresolved legacy creating checkout", () => {
+  const { native: database } = createMigratedD1({ through: "0017_delivery_audit_attribution.sql" });
+  seedCheckoutInvariantBase(database);
+  seedCheckoutFlow(database, "legacy_provider");
+  insertCheckoutAttempt(database, {
+    id: "checkout_legacy_provider",
+    suffix: "legacy_provider",
+    mode: "one_time",
+    subtotalAmount: 1000,
+    discountAmount: 0,
+    deliveryAmount: 500,
+    taxAmount: 0,
+    totalAmount: 1500
+  });
+  seedCheckoutFlow(database, "legacy_known_session");
+  insertCheckoutAttempt(database, {
+    id: "checkout_legacy_known_session",
+    suffix: "legacy_known_session",
+    mode: "one_time",
+    subtotalAmount: 1000,
+    discountAmount: 0,
+    deliveryAmount: 500,
+    taxAmount: 0,
+    totalAmount: 1500
+  });
+  database.exec(`
+    UPDATE checkout_attempts
+    SET provider_session_id = 'cs_test_legacyKnown123',
+      provider_session_url = 'https://checkout.stripe.com/c/pay/cs_test_legacyKnown123',
+      provider_customer_ref = 'cus_legacyKnown123'
+    WHERE id = 'checkout_legacy_known_session'
+  `);
+  assert.deepEqual(applyD1Migrations(database, { after: "0017_delivery_audit_attribution.sql" }), ["0018_checkout_provider_recovery.sql"]);
+  const legacy = database.prepare(`
+    SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
+      provider_last_error_code, provider_session_request
+    FROM checkout_attempts WHERE id = 'checkout_legacy_provider'
+  `).get();
+  assert.deepEqual({ ...legacy }, {
+    provider_session_phase: "session_ambiguous",
+    provider_session_attempts: 1,
+    provider_session_ambiguous: 1,
+    provider_last_error_code: "legacy_provider_outcome_unknown",
+    provider_session_request: null
+  });
+  assert.throws(
+    () => database.exec("UPDATE checkout_attempts SET provider_session_phase = 'session_ready' WHERE id = 'checkout_legacy_provider'"),
+    /checkout_provider_state_invalid/
+  );
+  assert.deepEqual({ ...database.prepare(`
+    SELECT status, provider_session_phase FROM checkout_attempts
+    WHERE id = 'checkout_legacy_known_session'
+  `).get() }, { status: "created", provider_session_phase: "session_created" });
   database.close();
 });
 
@@ -84,27 +140,44 @@ test("subscription migration preserves a historical order, item, and delivery wi
       pii_key_version, created_at, updated_at, retention_delete_at
     ) VALUES ('delivery_record_history', 'order_history', 'SS-HISTORY', 1, 'pending', 'address_cipher', 'address_iv', 1, 1, 2, 9999999999999);
   `);
+  database.exec(`
+    UPDATE deliveries
+    SET status = 'scheduled', assigned_employee_ref = 'driver-history', scheduled_at = 1000, updated_at = 3
+    WHERE id = 'delivery_record_history'
+  `);
+  assert.equal(database.prepare(`
+    SELECT actor_ref FROM audit_events
+    WHERE object_ref = 'order_history' AND action = 'delivery.scheduled'
+  `).get().actor_ref, "operator:driver-history");
 
   assert.deepEqual(applyD1Migrations(database, { after: "0007_sharp_post.sql" }), [
     "0008_glossy_electro.sql", "0009_uneven_grandmaster.sql", "0010_checkout_attempt_invariants.sql",
     "0011_brainy_madame_hydra.sql", "0012_conscious_mandroid.sql", "0013_worried_strong_guy.sql",
-    "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql"
+    "0014_dear_champions.sql", "0015_lazy_deathbird.sql", "0016_adorable_inertia.sql",
+    "0017_delivery_audit_attribution.sql", "0018_checkout_provider_recovery.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT checkout_id, subscription_id, provider_invoice_ref, status, total_amount FROM orders WHERE id = 'order_history'
   `).get() }, {
     checkout_id: "checkout_history", subscription_id: null, provider_invoice_ref: null,
-    status: "paid_pending_review", total_amount: 1600
+    status: "scheduled", total_amount: 1600
   });
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM order_items WHERE order_id = 'order_history'").get().count, 1);
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM deliveries WHERE order_id = 'order_history'").get().count, 1);
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
-  database.exec(`
-    UPDATE deliveries SET status = 'scheduled', assigned_employee_ref = 'driver-history', scheduled_at = 1000, updated_at = 3
-    WHERE id = 'delivery_record_history'
-  `);
-  assert.equal(database.prepare("SELECT status FROM orders WHERE id = 'order_history'").get().status, "scheduled");
+  const attributionCorrection = database.prepare(`
+    SELECT actor_ref, metadata_json FROM audit_events
+    WHERE object_ref = 'order_history' AND action = 'audit.delivery_attribution_corrected'
+  `).get();
+  assert.equal(attributionCorrection.actor_ref, "system:migration");
+  assert.deepEqual(JSON.parse(attributionCorrection.metadata_json), {
+    originalEventId: JSON.parse(attributionCorrection.metadata_json).originalEventId,
+    originalAction: "delivery.scheduled",
+    originalActorRef: "operator:driver-history",
+    correctedActorRef: "operator:route-desk",
+    assignedEmployeeRef: "driver-history"
+  });
   database.exec(`
     UPDATE deliveries SET status = 'out_for_delivery', updated_at = 4 WHERE id = 'delivery_record_history';
     UPDATE orders SET status = 'refunded', refunded_amount = total_amount, updated_at = 5 WHERE id = 'order_history';
@@ -112,6 +185,14 @@ test("subscription migration preserves a historical order, item, and delivery wi
   `);
   assert.equal(database.prepare("SELECT status FROM orders WHERE id = 'order_history'").get().status, "refunded");
   assert.equal(database.prepare("SELECT status FROM deliveries WHERE id = 'delivery_record_history'").get().status, "cancelled");
+  assert.equal(database.prepare(`
+    SELECT actor_ref FROM audit_events
+    WHERE object_ref = 'order_history' AND action = 'delivery.out_for_delivery'
+  `).get().actor_ref, "operator:route-desk");
+  assert.equal(database.prepare(`
+    SELECT actor_ref FROM audit_events
+    WHERE object_ref = 'order_history' AND action = 'delivery.cancelled'
+  `).get().actor_ref, "system:financial-control");
   database.close();
 });
 
@@ -302,11 +383,11 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
     INSERT INTO checkout_attempts (
       id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, retail_location_id,
       idempotency_hash, request_fingerprint, payment_provider, provider_session_id, provider_payment_ref,
-      status, mode, subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
+      provider_session_phase, status, mode, subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
       privacy_policy_version, terms_version, created_at, updated_at, expires_at
     ) VALUES (
       'checkout_1', '11111111-1111-4111-8111-111111111111', 'age_1', 'delivery_1', 'zone_1', 'loc_1',
-      'idem_hash_1', 'fingerprint_1', 'stripe', 'cs_test_abc123', 'pi_abc123',
+      'idem_hash_1', 'fingerprint_1', 'stripe', 'cs_test_abc123', 'pi_abc123', 'session_created',
       'created', 'one_time', 1000, 0, 0, 0, 1000, 'usd',
       'privacy-2026-08-02', 'terms-2026-08-02', 1, 1, 9999999999999
     );

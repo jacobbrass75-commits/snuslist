@@ -1,4 +1,4 @@
-import { getCommerceState, getSubscriptionState } from "./commerce.js";
+import { getCommerceState, getSubscriptionState, retryAmbiguousPaymentSession } from "./commerce.js";
 import { REQUIRED_COMMERCE_CONTROLS, decryptText, encryptText, httpError, jsonResponse, lookupHmacKeyForVersion, piiKeyForVersion, readJson, sha256 } from "./lib.js";
 import { processCommerceOutbox } from "./notifications.js";
 
@@ -164,7 +164,7 @@ export async function getOperationsReadiness(request, env) {
   await requireOperator(request, env);
   const now = Date.now();
   const previewEnv = { ...env, LIVE_CHECKOUT_ENABLED: "true" };
-  const [commerce, commercePreflight, settings, controls, stock, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions] = await Promise.all([
+  const [commerce, commercePreflight, settings, controls, stock, queues, orders, subscriptions, exceptions, maintenance, notificationFailures, waitlistKeyVersions, checkoutRecoveries] = await Promise.all([
     getCommerceState(env, now),
     getCommerceState(previewEnv, now),
     env.DB.prepare(`
@@ -217,6 +217,14 @@ export async function getOperationsReadiness(request, env) {
         (SELECT COUNT(*) FROM checkout_attempts checkout
           WHERE checkout.status = 'paid_exception'
             AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.checkout_id = checkout.id)) AS unmaterialized_paid_exceptions,
+        (SELECT COUNT(*) FROM checkout_attempts
+          WHERE status = 'creating' AND provider_session_id IS NULL
+            AND (provider_session_attempts > 0 OR provider_session_phase IN ('session_dispatching', 'session_ambiguous'))
+            AND updated_at < ?) AS stale_checkout_sessions,
+        (SELECT COUNT(*) FROM checkout_attempts
+          WHERE status = 'creating' AND provider_session_id IS NULL
+            AND (provider_session_attempts > 0 OR provider_session_phase IN ('session_dispatching', 'session_ambiguous'))
+            AND updated_at >= ?) AS retrying_checkout_sessions,
         (SELECT COUNT(*) FROM payment_events
           WHERE (status = 'failed' AND (attempts >= 24 OR error_code = 'webhook_attempts_exhausted' OR COALESCE(last_attempt_at, received_at) < ?))
             OR (status = 'processing' AND COALESCE(last_attempt_at, received_at) < ?)
@@ -224,7 +232,10 @@ export async function getOperationsReadiness(request, env) {
         (SELECT COUNT(*) FROM payment_events
           WHERE status = 'failed' AND attempts < 24 AND COALESCE(error_code, '') != 'webhook_attempts_exhausted'
             AND COALESCE(last_attempt_at, received_at) >= ?) AS retrying_payment_events
-    `).bind(now - 15 * 60 * 1000, now - 5 * 60 * 1000, now - 5 * 60 * 1000, now - 15 * 60 * 1000).first(),
+    `).bind(
+      now - 5 * 60 * 1000, now - 5 * 60 * 1000,
+      now - 15 * 60 * 1000, now - 5 * 60 * 1000, now - 5 * 60 * 1000, now - 15 * 60 * 1000
+    ).first(),
     env.DB.prepare("SELECT status, started_at, completed_at, last_success_at, last_error_code FROM maintenance_state WHERE id = 1").first(),
     env.DB.prepare(`
       SELECT 'commerce' AS queue, id, kind, attempts, last_error_code, created_at
@@ -243,6 +254,14 @@ export async function getOperationsReadiness(request, env) {
       SELECT 'lookup' AS kind, lookup_key_version AS version FROM waitlist_members
       WHERE status IN ('pending', 'active', 'unsubscribed')
       ORDER BY kind, version
+    `).all(),
+    env.DB.prepare(`
+      SELECT id, provider_session_phase, provider_session_attempts, provider_session_ambiguous,
+        provider_last_error_code, provider_session_request, updated_at, expires_at
+      FROM checkout_attempts
+      WHERE status = 'creating' AND provider_session_id IS NULL
+        AND (provider_session_attempts > 0 OR provider_session_phase IN ('session_dispatching', 'session_ambiguous'))
+      ORDER BY updated_at ASC LIMIT 20
     `).all()
   ]);
   const subscription = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
@@ -259,6 +278,8 @@ export async function getOperationsReadiness(request, env) {
     + Number(exceptions?.unmaterialized_paid_exceptions || 0);
   const stalePaymentEvents = Number(exceptions?.stale_payment_events || 0);
   const retryingPaymentEvents = Number(exceptions?.retrying_payment_events || 0);
+  const staleCheckoutSessions = Number(exceptions?.stale_checkout_sessions || 0);
+  const retryingCheckoutSessions = Number(exceptions?.retrying_checkout_sessions || 0);
   const maintenanceHealthy = ["succeeded", "running"].includes(maintenance?.status)
     && Number(maintenance.last_success_at || 0) >= now - 15 * 60 * 1000
     && (maintenance.status !== "running" || Number(maintenance.started_at || 0) >= now - 15 * 60 * 1000);
@@ -296,6 +317,9 @@ export async function getOperationsReadiness(request, env) {
     readinessCheck("payment_events", "Payment event recovery", stalePaymentEvents ? "blocked" : retryingPaymentEvents ? "warning" : "ready",
       stalePaymentEvents ? `${stalePaymentEvents} failed payment event${stalePaymentEvents === 1 ? " is" : "s are"} stale or exhausted.` : retryingPaymentEvents ? `${retryingPaymentEvents} payment event${retryingPaymentEvents === 1 ? " is" : "s are"} waiting for provider retry.` : "No failed payment events are awaiting recovery.",
       stalePaymentEvents ? "Restore provider redelivery or perform the audited recovery procedure before launch." : "Monitor retries until every event is processed or ignored."),
+    readinessCheck("checkout_recovery", "Checkout-session recovery", staleCheckoutSessions ? "blocked" : retryingCheckoutSessions ? "warning" : "ready",
+      staleCheckoutSessions ? `${staleCheckoutSessions} checkout session${staleCheckoutSessions === 1 ? " has" : "s have"} an unresolved provider outcome.` : retryingCheckoutSessions ? `${retryingCheckoutSessions} checkout session${retryingCheckoutSessions === 1 ? " is" : "s are"} inside the recovery window.` : "No checkout sessions have an ambiguous provider outcome.",
+      staleCheckoutSessions ? "Reconcile the saved Stripe request before releasing inventory or accepting more orders." : "Retry with the saved request until the provider session is recorded."),
     readinessCheck("maintenance", "Maintenance heartbeat", maintenanceHealthy ? "ready" : "blocked", maintenanceHealthy ? `Last succeeded ${relativeMinutes(now, maintenance.last_success_at)}.` : maintenance?.status === "failed" ? `The last maintenance run failed (${reasonLabel(maintenance.last_error_code)}).` : "No successful maintenance run was recorded in the last 15 minutes.", maintenanceHealthy ? "Keep the one-minute schedule and alert if this check ages out." : "Restore the scheduled worker before opening the list or checkout."),
     readinessCheck("waitlist", "Snooze List", waitlistEffectiveOpen ? "ready" : settings?.waitlist_open === 1 ? "blocked" : "waiting",
       `${Number(settings?.waitlist_active || 0)} confirmed, ${Number(settings?.waitlist_pending || 0)} pending, ${Math.max(0, Number(settings?.waitlist_capacity || 0) - Number(settings?.waitlist_active || 0) - Number(settings?.waitlist_pending || 0))} places remaining; ${Number(settings?.waitlist_legacy || 0)} legacy token and ${Number(settings?.waitlist_stale_consent || 0)} stale-consent record${Number(settings?.waitlist_legacy || 0) + Number(settings?.waitlist_stale_consent || 0) === 1 ? "" : "s"}; public signup is ${waitlistEffectiveOpen ? "open" : "closed"}.`,
@@ -316,6 +340,8 @@ export async function getOperationsReadiness(request, env) {
       paidExceptions,
       stalePaymentEvents,
       retryingPaymentEvents,
+      staleCheckoutSessions,
+      retryingCheckoutSessions,
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
     checks,
@@ -326,8 +352,29 @@ export async function getOperationsReadiness(request, env) {
       attempts: Number(row.attempts || 0),
       errorCode: row.last_error_code || "unknown",
       createdAt: row.created_at
-    }))
+    })),
+    checkoutRecoveries: (checkoutRecoveries.results || []).map((row) => ({
+      reference: publicOrderReference(row.id),
+      lookupRef: row.id,
+      phase: row.provider_session_phase,
+      attempts: Number(row.provider_session_attempts || 0),
+      ambiguous: row.provider_session_ambiguous === 1,
+      blocking: Number(row.updated_at || 0) < now - 5 * 60 * 1000,
+      replayAvailable: Boolean(row.provider_session_request),
+      errorCode: row.provider_last_error_code || null,
+      updatedAt: row.updated_at,
+      expiresAt: row.expires_at
+    })),
+    checkoutRecoveryTotal: staleCheckoutSessions + retryingCheckoutSessions,
+    checkoutRecoveriesTruncated: staleCheckoutSessions + retryingCheckoutSessions > (checkoutRecoveries.results || []).length
   });
+}
+
+export async function retryOperationsCheckoutRecovery(request, env, checkoutId) {
+  await requireOperator(request, env);
+  validateId(checkoutId, "checkout");
+  const recovery = await retryAmbiguousPaymentSession(env, checkoutId);
+  return jsonResponse({ recovered: true, ...recovery });
 }
 
 function readinessCheck(id, label, status, detail, action) {

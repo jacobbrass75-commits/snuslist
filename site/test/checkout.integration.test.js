@@ -190,18 +190,113 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(unevidencedCheckout.status, 409);
   assert.equal((await unevidencedCheckout.json()).error, "catalog_changed");
 
+  providerState.failNextCustomer = true;
+  const customerAmbiguity = await callApi(worker, env, "/api/v1/checkout/sessions", {
+    method: "POST",
+    cookie,
+    headers: { "Idempotency-Key": "checkout-integration-key-0001" },
+    body: { mode: "one_time", items: [{ sku: "SKU-1", quantity: 2 }] }
+  });
+  assert.equal(customerAmbiguity.status, 503);
+  assert.equal((await customerAmbiguity.json()).error, "checkout_reconciliation_pending");
+  const preSessionAttempt = native.prepare(`
+    SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous
+    FROM checkout_attempts WHERE idempotency_hash IS NOT NULL
+  `).get();
+  assert.equal(preSessionAttempt.provider_session_phase, "not_prepared");
+  assert.equal(preSessionAttempt.provider_session_attempts, 0);
+  assert.equal(preSessionAttempt.provider_session_ambiguous, 0);
+
+  providerState.rateLimitNextSession = true;
+  const rateLimitedCheckout = await callApi(worker, env, "/api/v1/checkout/sessions", {
+    method: "POST",
+    cookie,
+    headers: { "Idempotency-Key": "checkout-integration-key-0001" },
+    body: { mode: "one_time", items: [{ sku: "SKU-1", quantity: 2 }] }
+  });
+  assert.equal(rateLimitedCheckout.status, 503);
+  assert.equal((await rateLimitedCheckout.json()).error, "checkout_provider_retryable");
+  const retryableAttempt = native.prepare(`
+    SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous
+    FROM checkout_attempts WHERE idempotency_hash IS NOT NULL
+  `).get();
+  assert.equal(retryableAttempt.provider_session_phase, "session_ready");
+  assert.equal(retryableAttempt.provider_session_attempts, 1);
+  assert.equal(retryableAttempt.provider_session_ambiguous, 0);
+
+  let markSessionStarted;
+  let releaseSession;
+  providerState.sessionStarted = new Promise((resolve) => { markSessionStarted = resolve; });
+  providerState.markSessionStarted = markSessionStarted;
+  providerState.sessionRelease = new Promise((resolve) => { releaseSession = resolve; });
+  providerState.failNextSession = true;
+  const ambiguousCheckoutPromise = callApi(worker, env, "/api/v1/checkout/sessions", {
+    method: "POST",
+    cookie,
+    headers: { "Idempotency-Key": "checkout-integration-key-0001" },
+    body: { mode: "one_time", items: [{ sku: "SKU-1", quantity: 2 }] }
+  });
+  await providerState.sessionStarted;
+  const concurrentCheckout = await callApi(worker, env, "/api/v1/checkout/sessions", {
+    method: "POST",
+    cookie,
+    headers: { "Idempotency-Key": "checkout-integration-key-0001" },
+    body: { mode: "one_time", items: [{ sku: "SKU-1", quantity: 2 }] }
+  });
+  assert.equal(concurrentCheckout.status, 503);
+  assert.equal((await concurrentCheckout.json()).error, "checkout_reconciliation_pending");
+  assert.equal(providerState.sessionBodies.length, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations WHERE status = 'reserved'").get().count, 2);
+  releaseSession();
+  const ambiguousCheckout = await ambiguousCheckoutPromise;
+  assert.equal(ambiguousCheckout.status, 503);
+  assert.equal((await ambiguousCheckout.json()).error, "checkout_reconciliation_pending");
+  const ambiguousAttempt = native.prepare(`
+    SELECT id, status, provider_customer_ref, provider_session_request, provider_session_idempotency_key,
+      provider_session_phase, provider_session_attempts, provider_session_ambiguous
+    FROM checkout_attempts WHERE idempotency_hash IS NOT NULL
+  `).get();
+  assert.equal(ambiguousAttempt.status, "creating");
+  assert.equal(ambiguousAttempt.provider_customer_ref, "cus_checkout123");
+  assert.ok(ambiguousAttempt.provider_session_request);
+  assert.match(ambiguousAttempt.provider_session_idempotency_key, /:session$/);
+  assert.equal(ambiguousAttempt.provider_session_phase, "session_ambiguous");
+  assert.equal(ambiguousAttempt.provider_session_attempts, 2);
+  assert.equal(ambiguousAttempt.provider_session_ambiguous, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations WHERE status = 'reserved'").get().count, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'checkout.provider_session_ambiguous'").get(ambiguousAttempt.id).count, 1);
+
+  const originalPublicOrigin = env.PUBLIC_ORIGIN;
+  const originalTaxCode = env.STRIPE_DELIVERY_TAX_CODE;
+  env.PUBLIC_ORIGIN = "https://changed.example.com";
+  env.STRIPE_DELIVERY_TAX_CODE = "txcd_changed123";
+  native.prepare("UPDATE site_settings SET terms_version = 'terms-changed-after-dispatch' WHERE id = 1").run();
+  native.prepare("UPDATE delivery_zones SET delivery_fee_amount = 900 WHERE id = 'zone_1'").run();
+  native.prepare("UPDATE compliance_controls SET approved = 0 WHERE control = 'processor_approval'").run();
   const checkoutResponse = await callApi(worker, env, "/api/v1/checkout/sessions", {
     method: "POST",
     cookie,
     headers: { "Idempotency-Key": "checkout-integration-key-0001" },
     body: { mode: "one_time", items: [{ sku: "SKU-1", quantity: 2 }] }
   });
+  env.PUBLIC_ORIGIN = originalPublicOrigin;
+  env.STRIPE_DELIVERY_TAX_CODE = originalTaxCode;
+  native.prepare("UPDATE site_settings SET terms_version = 'terms-2026-08-02' WHERE id = 1").run();
+  native.prepare("UPDATE delivery_zones SET delivery_fee_amount = 500 WHERE id = 'zone_1'").run();
+  native.prepare("UPDATE compliance_controls SET approved = 1 WHERE control = 'processor_approval'").run();
   const checkoutText = await checkoutResponse.text();
-  assert.equal(checkoutResponse.status, 201, checkoutText);
+  assert.equal(checkoutResponse.status, 200, checkoutText);
   const checkout = JSON.parse(checkoutText);
   assert.equal(checkout.url, "https://checkout.stripe.com/c/pay/cs_test_checkout123");
   assert.equal(providerState.couponRef, "BOGO_RARE_MINT");
   assert.equal(providerState.offerValidated, true);
+  assert.equal(providerState.customerCalls, 2);
+  assert.equal(providerState.customerIdempotencyKeys.length, 2);
+  assert.equal(providerState.customerIdempotencyKeys[1], providerState.customerIdempotencyKeys[0]);
+  assert.equal(providerState.sessionBodies.length, 3);
+  assert.equal(new Set(providerState.sessionBodies).size, 1);
+  assert.equal(new Set(providerState.sessionIdempotencyKeys).size, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'checkout.provider_session_recovered'").get(ambiguousAttempt.id).count, 1);
   assert.equal(native.prepare("SELECT SUM(quantity_available) AS quantity FROM inventory_lots WHERE id IN ('lot_1', 'lot_2')").get().quantity, 0);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_bad'").get().quantity_available, 5);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations").get().count, 2);
@@ -361,6 +456,9 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(native.prepare("SELECT status FROM orders WHERE id = ?").get(orderId).status, "delivered");
   assert.equal(native.prepare("SELECT id_type_checked FROM deliveries WHERE id = ?").get(deliveryId).id_type_checked, "driver_license");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action LIKE 'delivery.%'").get(orderId).count, 3);
+  const routeAudit = native.prepare("SELECT actor_ref, metadata_json FROM audit_events WHERE object_ref = ? AND action = 'delivery.out_for_delivery'").get(orderId);
+  assert.equal(routeAudit.actor_ref, "operator:route-desk");
+  assert.equal(JSON.parse(routeAudit.metadata_json).assignedEmployeeRef, "employee_7");
   assert.throws(
     () => native.prepare("UPDATE deliveries SET status = 'scheduled', updated_at = ? WHERE id = ?").run(Date.now(), deliveryId),
     /delivery_status_transition_invalid/
@@ -484,6 +582,23 @@ test("Stripe webhook leases and exhausted attempts remain retryable and escalate
   assert.equal((await leaseResponse.json()).error, "webhook_processing_pending");
   assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_lease123'").get().status, "processing");
 
+  const finalLeaseEvent = JSON.stringify({
+    id: "evt_finallease123",
+    type: "checkout.session.completed",
+    livemode: false,
+    data: { object: { id: "cs_test_finallease123" } }
+  });
+  native.prepare(`
+    INSERT INTO payment_events (
+      provider, event_id, event_type, object_ref, livemode, payload_hash, status, received_at, attempts, last_attempt_at
+    ) VALUES ('stripe', 'evt_finallease123', 'checkout.session.completed', 'cs_test_finallease123', 0, ?, 'processing', ?, 24, ?)
+  `).run(await sha256(finalLeaseEvent), Date.now(), Date.now());
+  const finalLeaseResponse = await signedStripeRequest(worker, env, finalLeaseEvent);
+  assert.equal(finalLeaseResponse.status, 503);
+  assert.equal((await finalLeaseResponse.json()).error, "webhook_processing_pending");
+  assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_finallease123'").get().status, "processing");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_finallease123'").get().count, 0);
+
   const exhaustedEvent = JSON.stringify({
     id: "evt_exhausted123",
     type: "checkout.session.completed",
@@ -495,6 +610,20 @@ test("Stripe webhook leases and exhausted attempts remain retryable and escalate
       provider, event_id, event_type, object_ref, livemode, payload_hash, status, received_at, attempts, last_attempt_at, error_code
     ) VALUES ('stripe', 'evt_exhausted123', 'checkout.session.completed', 'cs_test_exhausted123', 0, ?, 'failed', ?, 24, ?, 'processing_failed')
   `).run(await sha256(exhaustedEvent), Date.now(), Date.now());
+  native.exec(`
+    CREATE TRIGGER fail_webhook_exhaustion_audit
+    BEFORE INSERT ON audit_events
+    WHEN NEW.action = 'payment.webhook_attempts_exhausted'
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated_atomic_batch_failure');
+    END;
+  `);
+  const failedEscalation = await signedStripeRequest(worker, env, exhaustedEvent);
+  assert.equal(failedEscalation.status, 500);
+  assert.equal(native.prepare("SELECT error_code FROM payment_events WHERE event_id = 'evt_exhausted123'").get().error_code, "processing_failed");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_exhausted123' AND action = 'payment.webhook_attempts_exhausted'").get().count, 0);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_exhausted123'").get().count, 0);
+  native.exec("DROP TRIGGER fail_webhook_exhaustion_audit");
   const pendingTasks = [];
   const exhaustedResponse = await signedStripeRequest(worker, env, exhaustedEvent, pendingTasks);
   assert.equal(exhaustedResponse.status, 503);
@@ -511,6 +640,24 @@ test("Stripe webhook leases and exhausted attempts remain retryable and escalate
   assert.equal(replay.status, 503);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'payment.webhook_attempts_exhausted'").get().count, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_exhausted123'").get().count, 1);
+
+  const legacyPartialEvent = JSON.stringify({
+    id: "evt_legacypartial123",
+    type: "checkout.session.completed",
+    livemode: false,
+    data: { object: { id: "cs_test_legacypartial123" } }
+  });
+  native.prepare(`
+    INSERT INTO payment_events (
+      provider, event_id, event_type, object_ref, livemode, payload_hash, status, received_at, attempts, last_attempt_at, error_code
+    ) VALUES ('stripe', 'evt_legacypartial123', 'checkout.session.completed', 'cs_test_legacypartial123', 0, ?, 'failed', ?, 24, ?, 'webhook_attempts_exhausted')
+  `).run(await sha256(legacyPartialEvent), Date.now(), Date.now());
+  const legacyTasks = [];
+  const repairedLegacy = await signedStripeRequest(worker, env, legacyPartialEvent, legacyTasks);
+  assert.equal(repairedLegacy.status, 503);
+  await Promise.all(legacyTasks);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = 'evt_legacypartial123' AND action = 'payment.webhook_attempts_exhausted'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_legacypartial123'").get().count, 1);
 });
 
 test("maintenance converts a paid expiring Checkout into an ops-visible non-routable exception", async (context) => {
@@ -620,6 +767,79 @@ test("maintenance releases stock only after Stripe confirms an unpaid session is
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 0);
 });
 
+test("maintenance preserves ambiguous provider sessions and readiness blocks on stale recovery", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 37).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "ambiguous123");
+  native.prepare(`
+    UPDATE checkout_attempts
+    SET status = 'creating', provider_session_id = NULL, provider_session_url = NULL,
+      provider_payment_ref = NULL, provider_session_phase = 'session_ambiguous',
+      provider_session_attempts = 1, provider_session_ambiguous = 1,
+      provider_last_error_code = 'stripe_network_error', updated_at = ?, expires_at = ?
+    WHERE id = ?
+  `).run(now - 10 * 60 * 1000, now - 60 * 1000, seeded.checkoutId);
+  native.prepare("UPDATE checkout_flows SET status = 'active' WHERE id = ?").run(seeded.flowId);
+  native.prepare("UPDATE inventory_reservations SET expires_at = ? WHERE checkout_id = ?").run(now - 1, seeded.checkoutId);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const target = String(url);
+    if (target === env.EMAIL_PROVIDER_ENDPOINT) return Response.json({ queued: true });
+    if (target.endsWith("/v1/checkout/sessions") && options.method === "POST") {
+      return Response.json({
+        id: "cs_test_opsrecovery123",
+        url: "https://checkout.stripe.com/c/pay/cs_test_opsrecovery123",
+        currency: "usd",
+        expires_at: Math.floor((now + 10 * 60 * 1000) / 1000)
+      });
+    }
+    throw new Error(`Unexpected provider request: ${url}`);
+  };
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const maintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(maintenance.status, 200, await maintenance.clone().text());
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "creating");
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "reserved");
+
+  const readiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  assert.equal(readiness.status, 200, await readiness.clone().text());
+  const report = await readiness.json();
+  assert.equal(report.summary.staleCheckoutSessions, 1);
+  assert.equal(report.checks.find((check) => check.id === "checkout_recovery").status, "blocked");
+  assert.equal(report.checkoutRecoveries.length, 1);
+  assert.match(report.checkoutRecoveries[0].reference, /^SS-/);
+  assert.equal(report.checkoutRecoveries[0].lookupRef, seeded.checkoutId);
+  assert.equal(report.checkoutRecoveries[0].phase, "session_ambiguous");
+  assert.equal(report.checkoutRecoveries[0].blocking, true);
+  assert.equal(report.checkoutRecoveries[0].replayAvailable, true);
+  assert.equal(report.checkoutRecoveries[0].errorCode, "stripe_network_error");
+
+  const recovery = await callApi(worker, env, `/api/v1/internal/checkout-recoveries/${seeded.checkoutId}/retry`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: {}
+  });
+  assert.equal(recovery.status, 200, await recovery.clone().text());
+  const recovered = await recovery.json();
+  assert.equal(recovered.providerSessionRef, "cs_test_opsrecovery123");
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "created");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'checkout.provider_session_replay_requested'").get(seeded.checkoutId).count, 1);
+});
+
 test("a paid Stripe webhook recovers an accepted session when local session persistence was interrupted", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
@@ -630,7 +850,10 @@ test("a paid Stripe webhook recovers an accepted session when local session pers
   native.prepare(`
     UPDATE checkout_attempts
     SET status = 'creating', provider_session_id = NULL, provider_session_url = NULL,
-      provider_customer_ref = NULL, provider_payment_ref = NULL
+      provider_customer_ref = NULL, provider_payment_ref = NULL,
+      provider_session_request = NULL, provider_session_idempotency_key = NULL,
+      provider_session_phase = 'session_ambiguous', provider_session_attempts = 1,
+      provider_session_ambiguous = 1, provider_last_error_code = 'legacy_provider_outcome_unknown'
     WHERE id = ?
   `).run(seeded.checkoutId);
   native.prepare("UPDATE checkout_flows SET status = 'active' WHERE id = ?").run(seeded.flowId);
@@ -670,7 +893,10 @@ test("an expired Stripe webhook recovers an accepted session and releases stock 
   native.prepare(`
     UPDATE checkout_attempts
     SET status = 'creating', provider_session_id = NULL, provider_session_url = NULL,
-      provider_customer_ref = NULL, provider_payment_ref = NULL
+      provider_customer_ref = NULL, provider_payment_ref = NULL,
+      provider_session_request = NULL, provider_session_idempotency_key = NULL,
+      provider_session_phase = 'session_ambiguous', provider_session_attempts = 1,
+      provider_session_ambiguous = 1, provider_last_error_code = 'legacy_provider_outcome_unknown'
     WHERE id = ?
   `).run(seeded.checkoutId);
   native.prepare("UPDATE checkout_flows SET status = 'active' WHERE id = ?").run(seeded.flowId);
@@ -779,13 +1005,16 @@ async function seedCreatedCheckout(database, encodedKey, now, suffix) {
     INSERT INTO checkout_attempts (
       id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, retail_location_id,
       idempotency_hash, request_fingerprint, payment_provider, provider_session_id, provider_session_url,
-      provider_customer_ref, status, mode, subtotal_amount, discount_amount, delivery_amount,
+      provider_customer_ref, provider_session_request, provider_session_idempotency_key,
+      provider_session_phase, provider_session_attempts, status, mode, subtotal_amount, discount_amount, delivery_amount,
       tax_amount, total_amount, currency, privacy_policy_version, terms_version, created_at, updated_at, expires_at
-    ) VALUES (?, ?, ?, ?, 'zone_1', 'location_1', ?, ?, 'stripe', ?, ?, ?, 'created', 'one_time',
+    ) VALUES (?, ?, ?, ?, 'zone_1', 'location_1', ?, ?, 'stripe', ?, ?, ?, ?, ?, 'session_created', 1, 'created', 'one_time',
       2000, 0, 500, 0, 2500, 'usd', 'privacy-2026-08-02', 'terms-2026-08-02', ?, ?, ?)
   `).run(
     checkoutId, flowId, ageGrantId, deliveryGrantId, `idem-${suffix}`, `fingerprint-${suffix}`,
     sessionId, `https://checkout.stripe.com/c/pay/${sessionId}`, `cus_${suffix}`,
+    `customer=cus_${suffix}&client_reference_id=${checkoutId}&metadata%5Bcheckout_id%5D=${checkoutId}`,
+    `${"a".repeat(64)}:session`,
     now - 60 * 60 * 1000, now - 60 * 60 * 1000, expiresAt
   );
   database.prepare(`
@@ -955,16 +1184,37 @@ function providerFetch(state, now) {
       });
     }
     if (target.endsWith("/v1/customers")) {
+      state.customerCalls = Number(state.customerCalls || 0) + 1;
+      state.customerIdempotencyKeys ||= [];
+      state.customerIdempotencyKeys.push(options.headers?.["Idempotency-Key"]);
+      if (state.failNextCustomer) {
+        state.failNextCustomer = false;
+        throw new TypeError("simulated accepted-customer timeout");
+      }
       const form = new URLSearchParams(options.body);
       state.checkoutId = form.get("metadata[checkout_id]");
       state.flowId = form.get("metadata[flow_id]");
       return Response.json({ id: "cus_checkout123" });
     }
     if (target.endsWith("/v1/checkout/sessions")) {
+      state.sessionBodies ||= [];
+      state.sessionIdempotencyKeys ||= [];
+      state.sessionBodies.push(options.body);
+      state.sessionIdempotencyKeys.push(options.headers?.["Idempotency-Key"]);
       const form = new URLSearchParams(options.body);
       state.checkoutId = form.get("metadata[checkout_id]");
       state.flowId = form.get("metadata[flow_id]");
       state.couponRef = form.get("discounts[0][coupon]");
+      if (state.rateLimitNextSession) {
+        state.rateLimitNextSession = false;
+        return Response.json({ error: { code: "rate_limit" } }, { status: 429 });
+      }
+      if (state.failNextSession) {
+        state.failNextSession = false;
+        state.markSessionStarted?.();
+        if (state.sessionRelease) await state.sessionRelease;
+        throw new TypeError("simulated accepted-session timeout");
+      }
       return Response.json({
         id: "cs_test_checkout123",
         url: "https://checkout.stripe.com/c/pay/cs_test_checkout123",

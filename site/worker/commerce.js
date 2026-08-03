@@ -35,9 +35,10 @@ const RESERVATION_GRACE_MS = 15 * 60 * 1000;
 const DELIVERY_OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 const MAINTENANCE_HEARTBEAT_MAX_AGE_MS = 15 * 60 * 1000;
 const FULFILLMENT_CLAIM_LEASE_MS = 5 * 60 * 1000;
+const PROVIDER_SESSION_CLAIM_LEASE_MS = 5 * 60 * 1000;
 const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
 
-export async function getCommerceState(env, now = Date.now(), requiredThrough = now) {
+export async function getCommerceState(env, now = Date.now(), requiredThrough = now, reservedCheckoutId = null) {
   const operationalThrough = Math.max(requiredThrough, now + DELIVERY_OPERATING_HORIZON_MS);
   const requiredEnv = [
     "PAYMENT_PROVIDER", "PAYMENT_PROVIDER_SECRET", "PAYMENT_WEBHOOK_SECRET", "PAYMENT_EXPECT_LIVEMODE",
@@ -146,7 +147,15 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     JOIN catalog_prices price ON price.sku = sku.sku
       AND price.provider = ? AND price.mode = 'one_time' AND price.active = 1
       AND price.currency = 'usd' AND price.unit_amount > 0
-    JOIN inventory_lots lot ON lot.sku = sku.sku AND lot.quantity_available > 0
+    JOIN inventory_lots lot ON lot.sku = sku.sku AND (
+      lot.quantity_available > 0 OR (
+        ? IS NOT NULL AND EXISTS (
+          SELECT 1 FROM inventory_reservations reservation
+          JOIN checkout_lines line ON line.checkout_id = reservation.checkout_id AND line.sku = lot.sku
+          WHERE reservation.checkout_id = ? AND reservation.lot_id = lot.id AND reservation.status = 'reserved'
+        )
+      )
+    )
       AND (lot.expires_at IS NULL OR lot.expires_at > ?)
     WHERE sku.active = 1 AND sku.authority_review_expires_at > ?
       AND length(trim(sku.marketing_authority_ref)) > 0
@@ -154,7 +163,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
       AND length(trim(lot.supplier_invoice_ref)) > 0
       AND length(trim(lot.lot_code)) > 0
     LIMIT 1
-  `).bind(env.PAYMENT_PROVIDER, operationalThrough, operationalThrough).first();
+  `).bind(env.PAYMENT_PROVIDER, reservedCheckoutId, reservedCheckoutId, operationalThrough, operationalThrough).first();
   if (!saleable) return { available: false, reason: "catalog_inventory" };
 
   return {
@@ -408,12 +417,34 @@ export async function checkoutFlowStatus(request, env) {
 
 export async function createPaymentSession(request, env) {
   const now = Date.now();
-  const sessionExpiresAt = now + SESSION_TTL_MS;
-  const commerce = await requireCommerce(env, now, sessionExpiresAt);
   const flow = await requireFlow(request, env, now);
   const idempotencyKey = request.headers.get("Idempotency-Key") || "";
   if (!/^[A-Za-z0-9._:-]{16,200}$/.test(idempotencyKey)) throw httpError(400, "idempotency_key_required", "Refresh your cart and try again.");
   const cart = validateCart(await readJson(request));
+  const idempotencyHash = await hmac(`${flow.id}:${idempotencyKey}`, env.CHECKOUT_HMAC_KEY);
+  let attempt = await env.DB.prepare("SELECT * FROM checkout_attempts WHERE idempotency_hash = ?").bind(idempotencyHash).first();
+  if (attempt && attempt.mode !== cart.mode) throw httpError(409, "idempotency_conflict", "Your checkout option changed. Refresh it and try again.");
+  if (attempt && Number(attempt.expires_at || 0) <= now) throw httpError(409, "checkout_attempt_expired", "This checkout attempt expired. Start again.");
+  let persistedCatalog = null;
+  if (attempt) {
+    persistedCatalog = await loadPersistedCart(attempt.id, cart.items, env);
+    if (attempt.mode === "subscription" && attempt.subscription_terms_version !== cart.subscriptionTermsVersion) {
+      throw httpError(409, "idempotency_conflict", "Your checkout option changed. Refresh it and try again.");
+    }
+    if (attempt.status === "created" && attempt.provider_session_url) {
+      return jsonResponse({ url: attempt.provider_session_url, expiresAt: attempt.expires_at }, 200);
+    }
+    if (attempt.status !== "creating") throw httpError(409, "checkout_attempt_closed", "Start a new checkout attempt.");
+    if (attempt.provider_session_request && attempt.provider_session_idempotency_key && attempt.provider_customer_ref) {
+      const session = await dispatchPreparedPaymentSession(attempt.id, env, { actorRef: "payment:checkout" });
+      return jsonResponse({ url: session.url, expiresAt: session.expiresAt }, 200);
+    }
+    if (attempt.provider_session_phase === "session_ambiguous") {
+      throw httpError(503, "checkout_manual_reconciliation_required", "This payment session requires operator review. Do not start another payment.");
+    }
+  }
+  const sessionExpiresAt = attempt ? Number(attempt.expires_at) : now + SESSION_TTL_MS;
+  const commerce = await requireCommerce(env, now, sessionExpiresAt, attempt?.id || null);
   const subscriptionState = cart.mode === "subscription"
     ? await getSubscriptionState(env, commerce, now, sessionExpiresAt)
     : { available: false };
@@ -434,11 +465,8 @@ export async function createPaymentSession(request, env) {
     grantAad(flow.id, grants.delivery.id, "delivery")
   ));
   const deliveryAmount = Number(grants.delivery.delivery_fee_amount || 0);
-  const idempotencyHash = await hmac(`${flow.id}:${idempotencyKey}`, env.CHECKOUT_HMAC_KEY);
-  let attempt = await env.DB.prepare("SELECT * FROM checkout_attempts WHERE idempotency_hash = ?").bind(idempotencyHash).first();
-  if (attempt && attempt.mode !== cart.mode) throw httpError(409, "idempotency_conflict", "Your checkout option changed. Refresh it and try again.");
   const catalog = attempt
-    ? await loadPersistedCart(attempt.id, cart.items, env)
+    ? persistedCatalog
     : await loadServerCart(cart.items, cart.mode, env, commerce.operationalThrough);
   const promotion = attempt?.promotion_id ? {
     id: attempt.promotion_id,
@@ -463,10 +491,6 @@ export async function createPaymentSession(request, env) {
     termsVersion: commerce.termsVersion
   }));
   if (attempt && attempt.request_fingerprint !== fingerprint) throw httpError(409, "idempotency_conflict", "Your cart or offer changed. Refresh it and try again.");
-  if (attempt?.status === "created" && attempt.provider_session_url && attempt.expires_at > now) {
-    return jsonResponse({ url: attempt.provider_session_url, expiresAt: attempt.expires_at }, 200);
-  }
-  if (attempt && !["creating"].includes(attempt.status)) throw httpError(409, "checkout_attempt_closed", "Start a new checkout attempt.");
   if (attempt && (
     attempt.subtotal_amount !== subtotalAmount ||
     attempt.discount_amount !== discountAmount ||
@@ -485,6 +509,7 @@ export async function createPaymentSession(request, env) {
       idempotency_hash: idempotencyHash,
       request_fingerprint: fingerprint,
       status: "creating",
+      created_at: now,
       expires_at: sessionExpiresAt
     };
     const statements = [env.DB.prepare(`
@@ -531,57 +556,319 @@ export async function createPaymentSession(request, env) {
   }
 
   const adapter = paymentAdapter(env);
+  attempt = await env.DB.prepare("SELECT * FROM checkout_attempts WHERE id = ?").bind(attempt.id).first();
+  let prepared;
+  if (attempt.provider_session_request && attempt.provider_session_idempotency_key && attempt.provider_customer_ref) {
+    prepared = preparedSessionFromAttempt(attempt);
+  } else {
+    const preparationStartedAt = Date.now();
+    const preparationClaim = await env.DB.prepare(`
+      UPDATE checkout_attempts
+      SET provider_session_phase = 'session_preparing', provider_last_error_code = NULL, updated_at = ?
+      WHERE id = ? AND status = 'creating' AND provider_session_request IS NULL
+        AND (
+          provider_session_phase = 'not_prepared' OR
+          (provider_session_phase = 'session_preparing' AND updated_at < ?)
+        )
+      RETURNING id
+    `).bind(preparationStartedAt, attempt.id, preparationStartedAt - PROVIDER_SESSION_CLAIM_LEASE_MS).first();
+    if (!preparationClaim) {
+      throw httpError(503, "checkout_reconciliation_pending", "The payment session is already being prepared. Retry this checkout shortly.");
+    }
+    try {
+      prepared = await adapter.prepareSession({
+        checkoutId: attempt.id,
+        flowId: flow.id,
+        providerIdempotencyKey: idempotencyHash,
+        publicOrigin: new URL(env.PUBLIC_ORIGIN).origin,
+        expiresAt: Number(attempt.expires_at),
+        delivery,
+        deliveryAmount,
+        subtotalAmount,
+        discountAmount,
+        promotionCouponRef: promotion?.stripeCouponRef || null,
+        mode: cart.mode,
+        subscriptionTermsVersion: cart.subscriptionTermsVersion,
+        subscriptionDeliveryPriceRef: grants.delivery.subscription_delivery_price_ref,
+        lines: catalog
+      });
+    } catch (error) {
+      const reconcile = Boolean(error?.retryable || error?.ambiguous);
+      if (reconcile) {
+        await env.DB.prepare(`
+          UPDATE checkout_attempts
+          SET provider_session_phase = 'not_prepared', provider_last_error_code = ?, updated_at = ?
+          WHERE id = ? AND status = 'creating' AND provider_session_phase = 'session_preparing'
+            AND provider_session_request IS NULL AND updated_at = ?
+        `).bind(boundedCode(error?.code || "provider_preparation_failed"), Date.now(), attempt.id, preparationStartedAt).run();
+        throw httpError(503, "checkout_reconciliation_pending", "The payment session is still being prepared. Retry this checkout; no second customer or session will be created.");
+      }
+      const failedAt = Date.now();
+      const errorCode = boundedCode(error?.code || "provider_preparation_failed");
+      await env.DB.batch([
+        env.DB.prepare(`
+          UPDATE checkout_attempts
+          SET status = 'failed', provider_session_phase = 'not_prepared', provider_last_error_code = ?, updated_at = ?
+          WHERE id = ? AND status = 'creating' AND provider_session_phase = 'session_preparing'
+            AND provider_session_request IS NULL AND provider_session_attempts = 0 AND updated_at = ?
+        `).bind(errorCode, failedAt, attempt.id, preparationStartedAt),
+        env.DB.prepare(`
+          UPDATE inventory_reservations SET status = 'released', released_at = ?
+          WHERE checkout_id = ? AND status = 'reserved' AND EXISTS (
+            SELECT 1 FROM checkout_attempts
+            WHERE id = ? AND status = 'failed' AND provider_last_error_code = ? AND updated_at = ?
+          )
+        `).bind(failedAt, attempt.id, attempt.id, errorCode, failedAt),
+        env.DB.prepare(`
+          UPDATE checkout_flows SET status = 'cancelled', last_seen_at = ?
+          WHERE id = ? AND status = 'active' AND EXISTS (
+            SELECT 1 FROM checkout_attempts
+            WHERE id = ? AND status = 'failed' AND provider_last_error_code = ? AND updated_at = ?
+          )
+        `).bind(failedAt, flow.id, attempt.id, errorCode, failedAt)
+      ]);
+      throw httpError(502, error?.code || "payment_session_failed", "The payment provider rejected this checkout. No payment was made.");
+    }
+    try {
+      await env.DB.prepare(`
+        UPDATE checkout_attempts
+        SET provider_customer_ref = ?, provider_session_request = ?, provider_session_idempotency_key = ?,
+          provider_session_phase = 'session_ready', provider_last_error_code = NULL, updated_at = ?
+        WHERE id = ? AND status = 'creating' AND provider_session_phase = 'session_preparing'
+          AND provider_session_request IS NULL AND updated_at = ?
+      `).bind(
+        prepared.customerRef, prepared.requestBody, prepared.idempotencyKey, Date.now(), attempt.id, preparationStartedAt
+      ).run();
+      attempt = await env.DB.prepare("SELECT * FROM checkout_attempts WHERE id = ?").bind(attempt.id).first();
+      if (!attempt?.provider_session_request || !attempt?.provider_session_idempotency_key || !attempt?.provider_customer_ref) {
+        throw codedError("checkout_provider_snapshot_missing");
+      }
+      prepared = preparedSessionFromAttempt(attempt);
+    } catch {
+      throw httpError(503, "checkout_reconciliation_pending", "The payment session is still being prepared. Retry this checkout; no second customer or session will be created.");
+    }
+  }
+
+  const session = await dispatchPreparedPaymentSession(attempt.id, env, { actorRef: "payment:checkout" });
+  return jsonResponse({ url: session.url, expiresAt: session.expiresAt }, 201);
+}
+
+function preparedSessionFromAttempt(attempt) {
+  return {
+    provider: "stripe",
+    customerRef: attempt.provider_customer_ref,
+    requestBody: attempt.provider_session_request,
+    idempotencyKey: attempt.provider_session_idempotency_key,
+    requestedExpiresAt: Number(attempt.expires_at),
+    subtotalAmount: Number(attempt.subtotal_amount),
+    discountAmount: Number(attempt.discount_amount),
+    deliveryAmount: Number(attempt.delivery_amount)
+  };
+}
+
+export async function retryAmbiguousPaymentSession(env, checkoutId) {
+  const attempt = await env.DB.prepare("SELECT * FROM checkout_attempts WHERE id = ?").bind(checkoutId).first();
+  if (!attempt || attempt.status !== "creating" || attempt.provider_session_id) {
+    throw httpError(409, "checkout_recovery_closed", "That checkout no longer needs provider-session recovery.");
+  }
+  if (!attempt.provider_session_request || !attempt.provider_session_idempotency_key || !attempt.provider_customer_ref) {
+    throw httpError(409, "checkout_recovery_manual_lookup", "This legacy checkout has no saved provider request. Reconcile it in Stripe using the full checkout lookup reference.");
+  }
+  const session = await dispatchPreparedPaymentSession(checkoutId, env, {
+    actorRef: "operator:route-desk",
+    operatorInitiated: true
+  });
+  return {
+    checkoutId,
+    reference: publicOrderReference(checkoutId),
+    providerSessionRef: session.sessionId,
+    expiresAt: session.expiresAt
+  };
+}
+
+async function dispatchPreparedPaymentSession(checkoutId, env, options = {}) {
+  const attempt = await env.DB.prepare("SELECT * FROM checkout_attempts WHERE id = ?").bind(checkoutId).first();
+  if (!attempt || attempt.status !== "creating" || attempt.provider_session_id) {
+    if (attempt?.status === "created" && attempt.provider_session_url) {
+      return {
+        sessionId: attempt.provider_session_id,
+        url: attempt.provider_session_url,
+        expiresAt: Number(attempt.expires_at)
+      };
+    }
+    throw httpError(409, "checkout_recovery_closed", "That checkout no longer needs provider-session recovery.");
+  }
+  const prepared = preparedSessionFromAttempt(attempt);
+  const claimAt = Date.now();
+  const staleDispatch = attempt.provider_session_phase === "session_dispatching"
+    && Number(attempt.updated_at || 0) < claimAt - PROVIDER_SESSION_CLAIM_LEASE_MS;
+  if (!["session_ready", "session_ambiguous"].includes(attempt.provider_session_phase) && !staleDispatch) {
+    throw httpError(503, "checkout_reconciliation_pending", "The payment session is already being reconciled. Retry shortly.");
+  }
+  const hadPriorAmbiguity = Number(attempt.provider_session_ambiguous || 0) === 1
+    || attempt.provider_session_phase === "session_ambiguous"
+    || staleDispatch;
+  const claimed = await env.DB.prepare(`
+    UPDATE checkout_attempts
+    SET provider_session_phase = 'session_dispatching',
+      provider_session_attempts = provider_session_attempts + 1,
+      provider_last_error_code = NULL, updated_at = ?
+    WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+      AND provider_session_attempts < 100
+      AND provider_session_phase = ? AND updated_at = ?
+      AND provider_session_request = ? AND provider_session_idempotency_key = ?
+    RETURNING provider_session_attempts
+  `).bind(
+    claimAt, checkoutId, attempt.provider_session_phase, attempt.updated_at,
+    prepared.requestBody, prepared.idempotencyKey
+  ).first();
+  if (!claimed) {
+    console.error("checkout_session_claim_failed", checkoutId, boundedCode(attempt.provider_session_phase), Number(attempt.provider_session_attempts || 0));
+    const raced = await env.DB.prepare("SELECT status, provider_session_id, provider_session_url, expires_at FROM checkout_attempts WHERE id = ?")
+      .bind(checkoutId).first();
+    if (raced?.status === "created" && raced.provider_session_url) {
+      return { sessionId: raced.provider_session_id, url: raced.provider_session_url, expiresAt: Number(raced.expires_at) };
+    }
+    throw httpError(503, "checkout_reconciliation_pending", "The payment session is already being reconciled. Retry shortly.");
+  }
+  const sessionAttempt = Number(claimed.provider_session_attempts);
+  if (options.operatorInitiated) {
+    await env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      VALUES (?, ?, 'checkout.provider_session_replay_requested', 'checkout', ?, ?, ?)
+    `).bind(
+      crypto.randomUUID(), options.actorRef || "operator:route-desk", checkoutId,
+      JSON.stringify({ sessionAttempt, previousPhase: attempt.provider_session_phase }), claimAt
+    ).run();
+  }
+
   let session;
   try {
-    session = await adapter.createSession({
-      checkoutId: attempt.id,
-      flowId: flow.id,
-      providerIdempotencyKey: idempotencyHash,
-      publicOrigin: new URL(env.PUBLIC_ORIGIN).origin,
-      expiresAt: sessionExpiresAt,
-      delivery,
-      deliveryAmount,
-      subtotalAmount,
-      discountAmount,
-      promotionCouponRef: promotion?.stripeCouponRef || null,
-      mode: cart.mode,
-      subscriptionTermsVersion: cart.subscriptionTermsVersion,
-      subscriptionDeliveryPriceRef: grants.delivery.subscription_delivery_price_ref,
-      lines: catalog
-    });
+    session = await paymentAdapter(env).dispatchSession(prepared);
   } catch (error) {
-    // A timeout can occur after the provider accepted the idempotent request. Keep
-    // the attempt and reservation intact so the same key safely reconciles it.
-    if (!error?.retryable) {
+    const failedAt = Date.now();
+    const errorCode = boundedCode(error?.code || "provider_session_failed");
+    console.error("checkout_session_dispatch_failed", checkoutId, errorCode);
+    if (error?.ambiguous || hadPriorAmbiguity) {
       await env.DB.batch([
-        env.DB.prepare("UPDATE checkout_attempts SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'creating'").bind(Date.now(), attempt.id),
-        env.DB.prepare("UPDATE inventory_reservations SET status = 'released', released_at = ? WHERE checkout_id = ? AND status = 'reserved'").bind(Date.now(), attempt.id),
-        env.DB.prepare("UPDATE checkout_flows SET status = 'cancelled', last_seen_at = ? WHERE id = ? AND status = 'active'").bind(Date.now(), flow.id)
+        env.DB.prepare(`
+          UPDATE checkout_attempts
+          SET provider_session_phase = 'session_ambiguous', provider_session_ambiguous = 1,
+            provider_last_error_code = ?, updated_at = ?
+          WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+            AND provider_session_phase = 'session_dispatching' AND provider_session_attempts = ?
+        `).bind(errorCode, failedAt, checkoutId, sessionAttempt),
+        env.DB.prepare(`
+          INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+          SELECT ?, ?, 'checkout.provider_session_ambiguous', 'checkout', ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM checkout_attempts
+            WHERE id = ? AND status = 'creating' AND provider_session_phase = 'session_ambiguous'
+              AND provider_session_attempts = ?
+          ) AND NOT EXISTS (
+            SELECT 1 FROM audit_events
+            WHERE action = 'checkout.provider_session_ambiguous' AND object_type = 'checkout' AND object_ref = ?
+          )
+        `).bind(
+          crypto.randomUUID(), options.actorRef || "payment:checkout", checkoutId,
+          JSON.stringify({ errorCode, sessionAttempts: sessionAttempt }), failedAt,
+          checkoutId, sessionAttempt, checkoutId
+        )
       ]);
+      throw httpError(503, "checkout_reconciliation_pending", "The payment session has an uncertain provider result. The exact saved request remains quarantined for recovery.");
     }
-    throw httpError(error?.retryable ? 503 : 502, error?.code || "payment_session_failed", "The payment session could not be created. No payment was made.");
+    if (error?.retryable) {
+      await env.DB.prepare(`
+        UPDATE checkout_attempts
+        SET provider_session_phase = 'session_ready', provider_session_ambiguous = 0,
+          provider_last_error_code = ?, updated_at = ?
+        WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+          AND provider_session_phase = 'session_dispatching' AND provider_session_attempts = ?
+      `).bind(errorCode, failedAt, checkoutId, sessionAttempt).run();
+      throw httpError(503, "checkout_provider_retryable", "The payment provider is busy. Retry this checkout; the same saved request will be used.");
+    }
+
+    await env.DB.batch([
+      env.DB.prepare(`
+        UPDATE checkout_attempts
+        SET status = 'failed', provider_session_phase = 'session_ready',
+          provider_session_ambiguous = 0, provider_last_error_code = ?, updated_at = ?
+        WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+          AND provider_session_phase = 'session_dispatching' AND provider_session_attempts = ?
+      `).bind(errorCode, failedAt, checkoutId, sessionAttempt),
+      env.DB.prepare(`
+        UPDATE inventory_reservations SET status = 'released', released_at = ?
+        WHERE checkout_id = ? AND status = 'reserved' AND EXISTS (
+          SELECT 1 FROM checkout_attempts
+          WHERE id = ? AND status = 'failed' AND provider_last_error_code = ? AND updated_at = ?
+        )
+      `).bind(failedAt, checkoutId, checkoutId, errorCode, failedAt),
+      env.DB.prepare(`
+        UPDATE checkout_flows SET status = 'cancelled', last_seen_at = ?
+        WHERE id = ? AND status = 'active' AND EXISTS (
+          SELECT 1 FROM checkout_attempts
+          WHERE id = ? AND status = 'failed' AND provider_last_error_code = ? AND updated_at = ?
+        )
+      `).bind(failedAt, attempt.flow_id, checkoutId, errorCode, failedAt)
+    ]);
+    throw httpError(502, error?.code || "payment_session_failed", "The payment provider rejected this checkout. No payment was made.");
   }
+
+  const completedAt = Date.now();
   try {
     const persisted = await env.DB.batch([
       env.DB.prepare(`
         UPDATE checkout_attempts
         SET provider_session_id = ?, provider_session_url = ?, provider_customer_ref = ?, provider_payment_ref = ?,
+          provider_session_phase = 'session_created', provider_session_ambiguous = 0, provider_last_error_code = NULL,
           status = 'created', updated_at = ?, expires_at = ?
-        WHERE id = ? AND status = 'creating'
-      `).bind(session.sessionId, session.url, session.customerRef, session.paymentRef, Date.now(), session.expiresAt, attempt.id),
+        WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+          AND provider_session_phase = 'session_dispatching' AND provider_session_attempts = ?
+      `).bind(
+        session.sessionId, session.url, session.customerRef, session.paymentRef,
+        completedAt, session.expiresAt, checkoutId, sessionAttempt
+      ),
       env.DB.prepare(`
         UPDATE checkout_flows SET status = 'checkout_created', last_seen_at = ?
         WHERE id = ? AND status = 'active'
           AND EXISTS (SELECT 1 FROM checkout_attempts WHERE id = ? AND status = 'created')
-      `).bind(Date.now(), flow.id, attempt.id)
+      `).bind(completedAt, attempt.flow_id, checkoutId),
+      env.DB.prepare(`
+        INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+        SELECT ?, ?, 'checkout.provider_session_recovered', 'checkout', ?, ?, ?
+        WHERE ? = 1 AND EXISTS (
+          SELECT 1 FROM checkout_attempts WHERE id = ? AND status = 'created' AND provider_session_id = ?
+        ) AND NOT EXISTS (
+          SELECT 1 FROM audit_events
+          WHERE action = 'checkout.provider_session_recovered' AND object_type = 'checkout' AND object_ref = ?
+        )
+      `).bind(
+        crypto.randomUUID(), options.actorRef || "payment:checkout", checkoutId,
+        JSON.stringify({ sessionRef: session.sessionId, priorAmbiguity: true, operatorInitiated: Boolean(options.operatorInitiated) }),
+        completedAt, hadPriorAmbiguity ? 1 : 0, checkoutId, session.sessionId, checkoutId
+      )
     ]);
-    if (Number(persisted[0]?.meta?.changes || 0) !== 1) throw codedError("checkout_persistence_raced");
-  } catch {
-    // The hosted session may already exist. Preserve the reservation and retry the
-    // same provider idempotency key until local persistence catches up.
-    throw httpError(503, "checkout_reconciliation_pending", "The payment session is still being prepared. Try again; no second session will be created.");
+    if (Number(persisted[0]?.meta?.changes || 0) !== 1) {
+      const raced = await env.DB.prepare("SELECT status, provider_session_id FROM checkout_attempts WHERE id = ?").bind(checkoutId).first();
+      if (raced?.status !== "created" || raced.provider_session_id !== session.sessionId) throw codedError("checkout_persistence_raced");
+    }
+  } catch (error) {
+    console.error("checkout_session_persistence_failed", checkoutId, boundedCode(error?.code || error?.message || "unknown"));
+    try {
+      await env.DB.prepare(`
+        UPDATE checkout_attempts
+        SET provider_session_phase = 'session_ambiguous', provider_session_ambiguous = 1,
+          provider_last_error_code = 'checkout_persistence_pending', updated_at = ?
+        WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+          AND provider_session_phase = 'session_dispatching' AND provider_session_attempts = ?
+      `).bind(Date.now(), checkoutId, sessionAttempt).run();
+    } catch {
+      // A database outage can prevent recording the ambiguity. The exclusive
+      // dispatch phase remains fail-closed until its lease can be recovered.
+    }
+    throw httpError(503, "checkout_reconciliation_pending", "The payment session is still being recorded. Retry; no second session will be created.");
   }
-  return jsonResponse({ url: session.url, expiresAt: session.expiresAt }, 201);
+  return session;
 }
 
 export async function handleStripeWebhook(request, env, ctx) {
@@ -658,39 +945,81 @@ async function rejectUnclaimedPaymentEvent(event, env, ctx) {
     FROM payment_events WHERE provider = 'stripe' AND event_id = ?
   `).bind(event.id).first();
   if (["processed", "ignored"].includes(row?.status)) return jsonResponse({ received: true });
-  if (Number(row?.attempts || 0) < 24) {
+  const now = Date.now();
+  const leaseExpiresBefore = now - 5 * 60 * 1000;
+  if (
+    Number(row?.attempts || 0) < 24 ||
+    (row?.status === "processing" && Number(row?.last_attempt_at || 0) >= leaseExpiresBefore)
+  ) {
     throw httpError(503, "webhook_processing_pending", "Webhook processing is still in progress.");
   }
 
   const code = "webhook_attempts_exhausted";
-  const escalated = await env.DB.prepare(`
-    UPDATE payment_events SET status = 'failed', error_code = ?
-    WHERE provider = 'stripe' AND event_id = ? AND attempts >= 24
-      AND COALESCE(error_code, '') != ?
-  `).bind(code, event.id, code).run();
-  if (Number(escalated.meta?.changes || 0) === 1) {
-    await env.DB.prepare(`
+  const metadata = JSON.stringify({
+    eventType: row?.event_type || event.type,
+    objectRef: row?.object_ref || event.data?.object?.id || null,
+    attempts: Number(row?.attempts || 24)
+  });
+  const alert = await prepareWebhookExhaustionAlert(event, row, env);
+  const statements = [
+    env.DB.prepare(`
+      UPDATE payment_events SET status = 'failed', error_code = ?
+      WHERE provider = 'stripe' AND event_id = ? AND attempts >= 24
+        AND (
+          status IN ('received', 'failed') OR
+          (status = 'processing' AND COALESCE(last_attempt_at, 0) < ?)
+        )
+    `).bind(code, event.id, leaseExpiresBefore),
+    env.DB.prepare(`
       INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
-      VALUES (?, 'payment:webhook', 'payment.webhook_attempts_exhausted', 'payment_event', ?, ?, ?)
+      SELECT ?, 'payment:webhook', 'payment.webhook_attempts_exhausted', 'payment_event', ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM payment_events
+        WHERE provider = 'stripe' AND event_id = ?
+          AND status = 'failed' AND error_code = ? AND attempts >= 24
+      ) AND NOT EXISTS (
+        SELECT 1 FROM audit_events
+        WHERE action = 'payment.webhook_attempts_exhausted' AND object_type = 'payment_event' AND object_ref = ?
+      )
+    `).bind(crypto.randomUUID(), event.id, metadata, now, event.id, code, event.id)
+  ];
+  if (alert) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO commerce_outbox (
+        id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
+        status, attempts, next_attempt_at, created_at
+      )
+      SELECT ?, ?, 'operator_paid_exception', ?, ?, ?, 'pending', 0, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM payment_events
+        WHERE provider = 'stripe' AND event_id = ?
+          AND status = 'failed' AND error_code = ? AND attempts >= 24
+      )
+      ON CONFLICT(subject_ref, kind) DO NOTHING
     `).bind(
-      crypto.randomUUID(),
-      event.id,
-      JSON.stringify({
-        eventType: row?.event_type || event.type,
-        objectRef: row?.object_ref || event.data?.object?.id || null,
-        attempts: Number(row?.attempts || 24)
-      }),
-      Date.now()
-    ).run();
-    const outboxId = await createWebhookExhaustionAlert(event, row, env);
-    if (outboxId) ctx?.waitUntil(processCommerceOutbox(env, outboxId));
+      alert.id, alert.subjectRef, alert.payload.cipher, alert.payload.iv,
+      Number(env.PII_KEY_VERSION || 1), now, now, event.id, code
+    ));
+  }
+  await env.DB.batch(statements);
+  const finalState = await env.DB.prepare(`
+    SELECT status, error_code FROM payment_events WHERE provider = 'stripe' AND event_id = ?
+  `).bind(event.id).first();
+  if (["processed", "ignored"].includes(finalState?.status)) return jsonResponse({ received: true });
+  if (finalState?.status !== "failed" || finalState?.error_code !== code) {
+    throw httpError(503, "webhook_processing_pending", "Webhook processing is still in progress.");
+  }
+  if (alert) {
+    const stored = await env.DB.prepare("SELECT id, status FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
+      .bind(alert.subjectRef).first();
+    if (stored?.id && ["pending", "failed"].includes(stored.status)) ctx?.waitUntil(processCommerceOutbox(env, stored.id));
   }
   throw httpError(503, code, "Webhook processing requires operator review.");
 }
 
-async function createWebhookExhaustionAlert(event, row, env) {
+async function prepareWebhookExhaustionAlert(event, row, env) {
   if (!env.PII_ENCRYPTION_KEY || !env.OPERATIONS_EMAIL || !isHttpsUrl(env.PUBLIC_ORIGIN)) return null;
-  const outboxId = crypto.randomUUID();
+  const id = crypto.randomUUID();
   const subjectRef = `payment-event:${event.id}`;
   const payload = await encryptText(JSON.stringify({
     template: "snooze-operator-webhook-exhausted",
@@ -700,19 +1029,8 @@ async function createWebhookExhaustionAlert(event, row, env) {
     objectRef: row?.object_ref || event.data?.object?.id || null,
     attempts: Number(row?.attempts || 24),
     operationsUrl: `${new URL(env.PUBLIC_ORIGIN).origin}/ops.html`
-  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${outboxId}`);
-  await env.DB.prepare(`
-    INSERT INTO commerce_outbox (
-      id, subject_ref, kind, payload_cipher, payload_iv, pii_key_version,
-      status, attempts, next_attempt_at, created_at
-    ) VALUES (?, ?, 'operator_paid_exception', ?, ?, ?, 'pending', 0, ?, ?)
-    ON CONFLICT(subject_ref, kind) DO NOTHING
-  `).bind(
-    outboxId, subjectRef, payload.cipher, payload.iv, Number(env.PII_KEY_VERSION || 1), Date.now(), Date.now()
-  ).run();
-  const stored = await env.DB.prepare("SELECT id FROM commerce_outbox WHERE subject_ref = ? AND kind = 'operator_paid_exception'")
-    .bind(subjectRef).first();
-  return stored?.id || null;
+  }), env.PII_ENCRYPTION_KEY, `commerce-outbox:${id}`);
+  return { id, subjectRef, payload };
 }
 
 export async function orderStatus(request, env, url) {
@@ -802,6 +1120,7 @@ async function fulfillStripeCheckout(event, env) {
         UPDATE checkout_attempts
         SET provider_session_id = ?, provider_customer_ref = ?, provider_payment_ref = COALESCE(?, provider_payment_ref),
           provider_session_url = COALESCE(?, provider_session_url),
+          provider_session_phase = 'session_created', provider_last_error_code = NULL,
           status = CASE WHEN status IN ('creating', 'created') THEN 'created' ELSE status END,
           updated_at = ?
         WHERE id = ? AND status IN ('creating', 'created', 'expired', 'failed')
@@ -1562,6 +1881,8 @@ export async function expireAbandonedCreatingCheckouts(env, now = Date.now()) {
     FROM checkout_attempts checkout
     WHERE checkout.payment_provider = 'stripe' AND checkout.status = 'creating'
       AND checkout.provider_session_id IS NULL
+      AND checkout.provider_session_ambiguous = 0
+      AND checkout.provider_session_phase IN ('not_prepared', 'session_preparing', 'session_ready')
       AND EXISTS (
         SELECT 1 FROM inventory_reservations reservation
         WHERE reservation.checkout_id = checkout.id
@@ -1569,29 +1890,47 @@ export async function expireAbandonedCreatingCheckouts(env, now = Date.now()) {
       )
     ORDER BY checkout.expires_at LIMIT 25
   `).bind(now).all();
+  let expired = 0;
   for (const attempt of due.results || []) {
-    const claimed = await env.DB.prepare(`
-      UPDATE checkout_attempts SET status = 'expired', updated_at = ?
-      WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
-        AND EXISTS (
-          SELECT 1 FROM inventory_reservations reservation
-          WHERE reservation.checkout_id = checkout_attempts.id
-            AND reservation.status = 'reserved' AND reservation.expires_at <= ?
+    const results = await env.DB.batch([
+      env.DB.prepare(`
+        UPDATE checkout_attempts
+        SET status = 'expired', provider_last_error_code = 'local_creation_abandoned', updated_at = ?
+        WHERE id = ? AND status = 'creating' AND provider_session_id IS NULL
+          AND provider_session_ambiguous = 0
+          AND provider_session_phase IN ('not_prepared', 'session_preparing', 'session_ready')
+          AND EXISTS (
+            SELECT 1 FROM inventory_reservations reservation
+            WHERE reservation.checkout_id = checkout_attempts.id
+              AND reservation.status = 'reserved' AND reservation.expires_at <= ?
+          )
+      `).bind(now, attempt.id, now),
+      env.DB.prepare(`
+        UPDATE inventory_reservations SET status = 'expired', released_at = ?
+        WHERE checkout_id = ? AND status = 'reserved' AND expires_at <= ? AND EXISTS (
+          SELECT 1 FROM checkout_attempts
+          WHERE id = ? AND status = 'expired' AND provider_last_error_code = 'local_creation_abandoned' AND updated_at = ?
         )
-    `).bind(now, attempt.id, now).run();
-    if (Number(claimed.meta?.changes || 0) !== 1) continue;
-    await env.DB.batch([
-      env.DB.prepare("UPDATE inventory_reservations SET status = 'expired', released_at = ? WHERE checkout_id = ? AND status = 'reserved' AND expires_at <= ?")
-        .bind(now, attempt.id, now),
-      env.DB.prepare("UPDATE checkout_flows SET status = 'expired', last_seen_at = ? WHERE id = ? AND status IN ('active', 'checkout_created')")
-        .bind(now, attempt.flow_id),
+      `).bind(now, attempt.id, now, attempt.id, now),
+      env.DB.prepare(`
+        UPDATE checkout_flows SET status = 'expired', last_seen_at = ?
+        WHERE id = ? AND status IN ('active', 'checkout_created') AND EXISTS (
+          SELECT 1 FROM checkout_attempts
+          WHERE id = ? AND status = 'expired' AND provider_last_error_code = 'local_creation_abandoned' AND updated_at = ?
+        )
+      `).bind(now, attempt.flow_id, attempt.id, now),
       env.DB.prepare(`
         INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
-        VALUES (?, 'system:maintenance', 'checkout.local_creation_abandoned', 'checkout', ?, '{}', ?)
-      `).bind(crypto.randomUUID(), attempt.id, now)
+        SELECT ?, 'system:maintenance', 'checkout.local_creation_abandoned', 'checkout', ?, '{}', ?
+        WHERE EXISTS (
+          SELECT 1 FROM checkout_attempts
+          WHERE id = ? AND status = 'expired' AND provider_last_error_code = 'local_creation_abandoned' AND updated_at = ?
+        )
+      `).bind(crypto.randomUUID(), attempt.id, now, attempt.id, now)
     ]);
+    if (Number(results[0]?.meta?.changes || 0) === 1) expired += 1;
   }
-  return { expired: (due.results || []).length };
+  return { expired };
 }
 
 function checkoutSessionIdentityMatches(session, checkoutId, env) {
@@ -1621,7 +1960,8 @@ async function closeFailedCheckout(event, env) {
         (!candidate.provider_session_id || candidate.provider_session_id === session.id)
       ) {
         const recovered = await env.DB.prepare(`
-          UPDATE checkout_attempts SET provider_session_id = ?, updated_at = ?
+          UPDATE checkout_attempts
+          SET provider_session_id = ?, provider_session_phase = 'session_created', provider_last_error_code = NULL, updated_at = ?
           WHERE id = ? AND status IN ('creating', 'created') AND (provider_session_id IS NULL OR provider_session_id = ?)
         `).bind(session.id, Date.now(), candidate.id, session.id).run();
         if (Number(recovered.meta?.changes || 0) === 1) attempt = candidate;
@@ -2079,8 +2419,8 @@ async function callDeliveryAdapter(details, flow, env) {
   return payload;
 }
 
-async function requireCommerce(env, now, requiredThrough) {
-  const state = await getCommerceState(env, now, requiredThrough);
+async function requireCommerce(env, now, requiredThrough, reservedCheckoutId = null) {
+  const state = await getCommerceState(env, now, requiredThrough, reservedCheckoutId);
   if (!state.available) throw httpError(503, "checkout_unavailable", "Checkout is not available yet. No payment was made.");
   return state;
 }

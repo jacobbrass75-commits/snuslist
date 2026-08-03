@@ -260,10 +260,46 @@ test("Stripe adapter rejects recurring delivery price drift before creating a cu
   assert.equal(calls.some((url) => url.endsWith("/customers")), false);
 });
 
-test("Stripe adapter marks transport ambiguity retryable", async () => {
+test("Stripe adapter marks a checkout-session transport failure retryable and ambiguous", async () => {
   await assert.rejects(
-    () => createStripeSession(input, env, async () => { throw new TypeError("network"); }),
-    (error) => error.code === "stripe_network_error" && error.retryable === true
+    () => createStripeSession(input, env, async (url) => {
+      if (url.endsWith("/prices/price_123ABC")) return Response.json(stripePrice("price_123ABC", 1299));
+      if (url.endsWith("/customers")) return Response.json({ id: "cus_abc123" });
+      throw new TypeError("network");
+    }),
+    (error) => error.code === "stripe_network_error" && error.retryable === true && error.ambiguous === true
+  );
+});
+
+test("Stripe adapter treats a checkout-session rate limit as retryable but not ambiguous", async () => {
+  await assert.rejects(
+    () => createStripeSession(input, env, async (url) => {
+      if (url.endsWith("/prices/price_123ABC")) return Response.json(stripePrice("price_123ABC", 1299));
+      if (url.endsWith("/customers")) return Response.json({ id: "cus_abc123" });
+      return Response.json({ error: { code: "rate_limit" } }, { status: 429 });
+    }),
+    (error) => error.code === "stripe_rate_limit" && error.retryable === true && error.ambiguous === false
+  );
+});
+
+test("Stripe adapter retries a malformed successful Price read without marking provider mutation", async () => {
+  await assert.rejects(
+    () => createStripeSession(input, env, async (url) => {
+      if (url.endsWith("/prices/price_123ABC")) return new Response("not-json", { status: 200 });
+      throw new Error(`Unexpected request: ${url}`);
+    }),
+    (error) => error.code === "stripe_invalid_response" && error.retryable === true && error.ambiguous === false
+  );
+});
+
+test("Stripe adapter treats a malformed checkout-session success as ambiguous", async () => {
+  await assert.rejects(
+    () => createStripeSession(input, env, async (url) => {
+      if (url.endsWith("/prices/price_123ABC")) return Response.json(stripePrice("price_123ABC", 1299));
+      if (url.endsWith("/customers")) return Response.json({ id: "cus_abc123" });
+      return Response.json({ id: "cs_test_missingUrl" });
+    }),
+    (error) => error.code === "stripe_invalid_session" && error.retryable === true && error.ambiguous === true
   );
 });
 
