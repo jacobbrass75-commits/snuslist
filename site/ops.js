@@ -80,6 +80,7 @@ function renderOrders() {
     <button class="ops-order ${order.id === state.selectedOrderId ? "is-selected" : ""}" type="button" data-order-id="${escapeAttribute(order.id)}">
       <span class="ops-order__top"><strong>${escapeHtml(order.reference)}</strong><em class="ops-status ops-status--${escapeAttribute(order.deliveryStatus)}">${escapeHtml(statusLabel(order.deliveryStatus))}</em></span>
       <span class="ops-order__meta">${escapeHtml(order.serviceZip)} · ${Number(order.itemCount)} ${Number(order.itemCount) === 1 ? "item" : "items"} · ${formatMoney(order.totalAmount, order.currency)}</span>
+      ${order.refundedAmount ? `<span class="ops-order__time">${formatMoney(order.refundedAmount, order.currency)} refunded</span>` : ""}
       <span class="ops-order__time">${order.scheduledAt ? `Scheduled ${formatDateTime(order.scheduledAt)}` : `Received ${formatDateTime(order.createdAt)}`}</span>
     </button>
   `).join("");
@@ -110,6 +111,7 @@ function renderDetail(order) {
       ${order.items.map((item) => `<div><span>${escapeHtml(item.product_name)} × ${Number(item.quantity)}<small>Lot ${escapeHtml(item.lot_id)}</small></span><strong>${formatMoney(Number(item.unit_amount) * Number(item.quantity), order.totals.currency)}</strong></div>`).join("")}
       <div><span>Delivery</span><strong>${formatMoney(order.totals.deliveryAmount, order.totals.currency)}</strong></div>
       <div><span>Tax</span><strong>${formatMoney(order.totals.taxAmount, order.totals.currency)}</strong></div>
+      ${order.totals.refundedAmount ? `<div><span>Refunded</span><strong>−${formatMoney(order.totals.refundedAmount, order.totals.currency)}</strong></div>` : ""}
       <div class="ops-items__total"><span>Total paid</span><strong>${formatMoney(order.totals.totalAmount, order.totals.currency)}</strong></div>
     </div>
     ${renderActions(order)}
@@ -214,9 +216,9 @@ async function opsFetch(path, options = {}) {
 }
 
 function statusQuery(filter) {
+  if (filter === "exceptions") return "?status=paid_exception&status=failed_delivery&status=refunded&status=disputed&refunded=partial";
   const statuses = {
     delivered: ["delivered"],
-    exceptions: ["paid_exception", "failed_delivery", "refunded", "disputed"],
     all: ["paid_pending_review", "paid_exception", "scheduled", "out_for_delivery", "delivered", "failed_delivery", "cancelled", "refunded", "disputed"]
   }[filter];
   if (!statuses) return "";

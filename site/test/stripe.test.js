@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createStripeSession, retrieveStripeSession } from "../worker/payments/stripe.js";
+import {
+  createStripePortalSession,
+  createStripeSession,
+  pauseStripeSubscriptionCollection,
+  retrieveStripeInvoice,
+  retrieveStripeSession,
+  retrieveStripeSubscription
+} from "../worker/payments/stripe.js";
 
 const env = {
   PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
@@ -13,7 +20,9 @@ const input = {
   providerIdempotencyKey: "a".repeat(64),
   publicOrigin: "https://preview.example.com",
   expiresAt: 1_800_001_800_000,
+  mode: "one_time",
   subtotalAmount: 1299,
+  discountAmount: 0,
   deliveryAmount: 500,
   delivery: {
     email: "ada@example.com",
@@ -53,6 +62,128 @@ test("Stripe adapter creates a customer and hosted session from server-owned inp
   assert.equal(checkout.get("client_reference_id"), input.checkoutId);
 });
 
+test("Stripe adapter applies only a server-owned automatic offer", async () => {
+  let checkout;
+  const session = await createStripeSession({
+    ...input,
+    subtotalAmount: 2598,
+    discountAmount: 1299,
+    promotionCouponRef: "BOGO_RARE_MINT",
+    lines: [{ ...input.lines[0], quantity: 2 }]
+  }, env, async (url, options) => {
+    if (url.endsWith("/coupons/BOGO_RARE_MINT")) {
+      return Response.json({
+        id: "BOGO_RARE_MINT",
+        valid: true,
+        duration: "once",
+        currency: "usd",
+        amount_off: 1299,
+        percent_off: null,
+        applies_to: { products: ["prod_rareMint"] }
+      });
+    }
+    if (url.endsWith("/prices/price_123ABC")) {
+      return Response.json({
+        id: "price_123ABC",
+        active: true,
+        currency: "usd",
+        type: "one_time",
+        recurring: null,
+        unit_amount: 1299,
+        product: "prod_rareMint"
+      });
+    }
+    if (url.endsWith("/customers")) return Response.json({ id: "cus_abc123" });
+    checkout = new URLSearchParams(options.body);
+    return Response.json({
+      id: "cs_test_bogo123",
+      url: "https://checkout.stripe.com/c/pay/cs_test_bogo123",
+      currency: "usd",
+      expires_at: 1_800_001_800
+    });
+  });
+  assert.equal(checkout.get("discounts[0][coupon]"), "BOGO_RARE_MINT");
+  assert.equal(session.totalAmount, 1799);
+});
+
+test("Stripe adapter fails closed before customer creation when a BOGO coupon is not product-scoped", async () => {
+  const calls = [];
+  await assert.rejects(
+    () => createStripeSession({
+      ...input,
+      subtotalAmount: 2598,
+      discountAmount: 1299,
+      promotionCouponRef: "BOGO_RARE_MINT",
+      lines: [{ ...input.lines[0], quantity: 2 }]
+    }, env, async (url) => {
+      calls.push(url);
+      return Response.json({
+        id: "BOGO_RARE_MINT",
+        valid: true,
+        duration: "once",
+        currency: "usd",
+        amount_off: 1299,
+        percent_off: null,
+        applies_to: { products: [] }
+      });
+    }),
+    (error) => error.code === "stripe_promotion_coupon_mismatch"
+  );
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /\/coupons\/BOGO_RARE_MINT$/);
+});
+
+test("Stripe adapter creates monthly Checkout with recurring product and delivery prices", async () => {
+  let checkout;
+  const result = await createStripeSession({
+    ...input,
+    mode: "subscription",
+    subscriptionTermsVersion: "subscription-2026-08-03",
+    subscriptionDeliveryPriceRef: "price_deliveryMonthly"
+  }, env, async (url, options) => {
+    if (url.endsWith("/customers")) return Response.json({ id: "cus_monthly123" });
+    checkout = new URLSearchParams(options.body);
+    return Response.json({
+      id: "cs_test_monthly123",
+      url: "https://checkout.stripe.com/c/pay/cs_test_monthly123",
+      subscription: "sub_monthly123",
+      invoice: "in_monthly123",
+      currency: "usd",
+      expires_at: 1_800_001_800
+    });
+  });
+  assert.equal(checkout.get("mode"), "subscription");
+  assert.equal(checkout.get("submit_type"), "subscribe");
+  assert.equal(checkout.get("line_items[0][price]"), "price_123ABC");
+  assert.equal(checkout.get("line_items[1][price]"), "price_deliveryMonthly");
+  assert.equal(checkout.get("subscription_data[metadata][terms_version]"), "subscription-2026-08-03");
+  assert.equal(checkout.get("payment_intent_data[metadata][checkout_id]"), null);
+  assert.equal(result.subscriptionRef, "sub_monthly123");
+  assert.equal(result.invoiceRef, "in_monthly123");
+});
+
+test("Stripe adapter includes the configured recurring delivery Price for a zero-fee route", async () => {
+  let checkout;
+  await createStripeSession({
+    ...input,
+    mode: "subscription",
+    deliveryAmount: 0,
+    subscriptionTermsVersion: "subscription-2026-08-03",
+    subscriptionDeliveryPriceRef: "price_deliveryZero"
+  }, env, async (url, options) => {
+    if (url.endsWith("/customers")) return Response.json({ id: "cus_monthlyZero" });
+    checkout = new URLSearchParams(options.body);
+    return Response.json({
+      id: "cs_test_monthlyZero",
+      url: "https://checkout.stripe.com/c/pay/cs_test_monthlyZero",
+      currency: "usd",
+      expires_at: 1_800_001_800
+    });
+  });
+  assert.equal(checkout.get("line_items[1][price]"), "price_deliveryZero");
+  assert.equal(checkout.get("line_items[1][quantity]"), "1");
+});
+
 test("Stripe adapter marks transport ambiguity retryable", async () => {
   await assert.rejects(
     () => createStripeSession(input, env, async () => { throw new TypeError("network"); }),
@@ -76,4 +207,73 @@ test("Stripe retrieval uses an authenticated server request", async () => {
   assert.equal(result.payment_status, "paid");
   assert.match(call.url, /checkout\/sessions\/cs_test_abc123$/);
   assert.equal(call.options.headers.Authorization, `Bearer ${env.PAYMENT_PROVIDER_SECRET}`);
+});
+
+test("Stripe invoice retrieval and hosted portal stay server authenticated", async () => {
+  const calls = [];
+  const fakeFetch = async (url, options) => {
+    calls.push({ url, options });
+    if (url.includes("/invoices/")) return Response.json({ id: "in_monthly123", status: "paid" });
+    return Response.json({ id: "bps_monthly123", url: "https://billing.stripe.com/p/session/test_monthly123" });
+  };
+  const invoice = await retrieveStripeInvoice("in_monthly123", env, fakeFetch);
+  const portal = await createStripePortalSession({
+    customerRef: "cus_monthly123",
+    configurationRef: "bpc_monthly123",
+    returnUrl: "https://preview.example.com/subscription.html"
+  }, env, fakeFetch);
+  assert.equal(invoice.status, "paid");
+  assert.match(calls[0].url, /invoices\/in_monthly123\?expand/);
+  assert.equal(calls[0].options.headers.Authorization, `Bearer ${env.PAYMENT_PROVIDER_SECRET}`);
+  assert.equal(portal.url, "https://billing.stripe.com/p/session/test_monthly123");
+  const portalForm = new URLSearchParams(calls[1].options.body);
+  assert.equal(portalForm.get("customer"), "cus_monthly123");
+  assert.equal(portalForm.get("configuration"), "bpc_monthly123");
+});
+
+test("Stripe invoice retrieval paginates every authoritative line", async () => {
+  const calls = [];
+  const invoice = await retrieveStripeInvoice("in_paginated123", env, async (url, options) => {
+    calls.push({ url, options });
+    if (url.includes("/invoices/in_paginated123/lines?")) {
+      const target = new URL(url);
+      assert.equal(target.searchParams.get("starting_after"), "il_first123");
+      assert.equal(target.searchParams.get("limit"), "100");
+      return Response.json({
+        data: [{ id: "il_second123", price: { id: "price_deliveryMonthly" }, quantity: 1 }],
+        has_more: false
+      });
+    }
+    return Response.json({
+      id: "in_paginated123",
+      lines: {
+        data: [{ id: "il_first123", price: { id: "price_recurringABC" }, quantity: 1 }],
+        has_more: true
+      }
+    });
+  });
+  assert.deepEqual(invoice.lines.data.map((line) => line.id), ["il_first123", "il_second123"]);
+  assert.equal(invoice.lines.has_more, false);
+  assert.equal(calls.length, 2);
+});
+
+test("Stripe subscription reads and collection pauses are authenticated and idempotent", async () => {
+  const calls = [];
+  const fakeFetch = async (url, options) => {
+    calls.push({ url, options });
+    if (options.method === "POST") {
+      return Response.json({ id: "sub_monthly123", customer: "cus_monthly123", status: "active", pause_collection: { behavior: "void" } });
+    }
+    return Response.json({ id: "sub_monthly123", customer: "cus_monthly123", status: "active" });
+  };
+  const subscription = await retrieveStripeSubscription("sub_monthly123", env, fakeFetch);
+  const paused = await pauseStripeSubscriptionCollection({
+    subscriptionRef: "sub_monthly123",
+    idempotencyKey: "renewal-paid-exception:in_monthly123"
+  }, env, fakeFetch);
+  assert.equal(subscription.id, "sub_monthly123");
+  assert.equal(paused.pause_collection.behavior, "void");
+  assert.match(calls[0].url, /subscriptions\/sub_monthly123$/);
+  assert.equal(calls[1].options.headers["Idempotency-Key"], "renewal-paid-exception:in_monthly123");
+  assert.equal(new URLSearchParams(calls[1].options.body).get("pause_collection[behavior]"), "void");
 });

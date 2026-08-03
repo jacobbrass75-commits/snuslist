@@ -12,6 +12,7 @@ export const REQUIRED_COMMERCE_CONTROLS = [
   "age_verification",
   "service_zone"
 ];
+export const SUBSCRIPTION_CONTROL = "subscription_approval";
 
 export function jsonResponse(payload, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {
@@ -108,16 +109,25 @@ export function validatePostalCode(value) {
 }
 
 export function validateCart(input) {
-  const mode = input?.mode === "one_time" ? "one_time" : null;
+  const mode = ["one_time", "subscription"].includes(input?.mode) ? input.mode : null;
   const items = Array.isArray(input?.items) ? input.items : [];
-  if (!mode) throw httpError(400, "invalid_checkout_mode", "Recurring checkout is not available.");
+  if (!mode) throw httpError(400, "invalid_checkout_mode", "Choose a valid checkout option.");
   if (!items.length || items.length > 20) throw httpError(400, "invalid_cart", "Your cart is empty or too large.");
   const normalized = items.map((item) => ({ sku: String(item?.sku || "").trim(), quantity: Number(item?.quantity) }));
   if (normalized.some((item) => !/^[A-Za-z0-9._-]{1,80}$/.test(item.sku) || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 24)) {
     throw httpError(400, "invalid_cart", "Your cart contains an invalid item.");
   }
   if (new Set(normalized.map((item) => item.sku)).size !== normalized.length) throw httpError(400, "invalid_cart", "Combine duplicate cart items.");
-  return { mode, items: normalized.sort((left, right) => left.sku.localeCompare(right.sku)) };
+  const subscriptionTermsVersion = String(input?.subscriptionTermsVersion || "").trim();
+  if (mode === "subscription" && (input?.recurringConsent !== true || !/^[A-Za-z0-9._:-]{8,100}$/.test(subscriptionTermsVersion))) {
+    throw httpError(400, "recurring_consent_required", "Review and accept the monthly renewal terms.");
+  }
+  return {
+    mode,
+    items: normalized.sort((left, right) => left.sku.localeCompare(right.sku)),
+    recurringConsent: mode === "subscription",
+    subscriptionTermsVersion: mode === "subscription" ? subscriptionTermsVersion : null
+  };
 }
 
 export function validateDeliveryDetails(input, expectedPolicies) {

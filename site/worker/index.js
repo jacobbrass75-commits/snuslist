@@ -22,12 +22,16 @@ import {
   createDeliveryGrant,
   createPaymentSession,
   getCommerceState,
+  getSubscriptionState,
   handleAgeWebhook,
   handleStripeWebhook,
-  orderStatus
+  orderStatus,
+  reconcileExpiredStripeCheckouts
 } from "./commerce.js";
 import { getOperationsOrder, listOperationsOrders, transitionDelivery } from "./operations.js";
 import { processDueCommerceOutbox } from "./notifications.js";
+import { listPublicOffers } from "./offers.js";
+import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
 
 const GENERIC_WAITLIST_RESPONSE = {
   accepted: true,
@@ -124,6 +128,16 @@ async function routeApi(request, env, ctx, url) {
     await enforceRateLimit(request, env, "order-status", 60, 15 * 60 * 1000);
     return orderStatus(request, env, url);
   }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/subscriptions/status`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "subscription-status", 30, 15 * 60 * 1000);
+    return subscriptionStatus(request, env);
+  }
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/subscriptions/portal`) {
+    assertSameOrigin(request);
+    await enforceRateLimit(request, env, "subscription-portal", 10, 15 * 60 * 1000);
+    return createSubscriptionPortal(request, env);
+  }
   return jsonResponse({ error: "not_found", message: "Endpoint not found." }, 404);
 }
 
@@ -131,6 +145,7 @@ async function storefront(env) {
   const now = Date.now();
   const settings = await getSettings(env);
   const commerce = await getCommerceState(env, now);
+  const subscriptions = await getSubscriptionState(env, commerce, now, commerce.available ? commerce.operationalThrough : now);
   const catalogValidThrough = commerce.available ? commerce.operationalThrough : now;
   const products = await env.DB.prepare(`
     SELECT
@@ -145,15 +160,21 @@ async function storefront(env) {
       s.max_quantity,
       p.unit_amount,
       p.currency,
+      recurring.unit_amount AS subscription_unit_amount,
+      recurring.currency AS subscription_currency,
       COALESCE(SUM(i.quantity_available), 0) AS available_quantity
     FROM catalog_skus s
     JOIN catalog_prices p ON p.sku = s.sku AND p.provider = ? AND p.mode = 'one_time' AND p.active = 1
+    LEFT JOIN catalog_prices recurring ON recurring.sku = s.sku AND recurring.provider = p.provider
+      AND recurring.mode = 'subscription' AND recurring.active = 1
     LEFT JOIN inventory_lots i ON i.sku = s.sku AND i.quantity_available > 0 AND (i.expires_at IS NULL OR i.expires_at > ?)
     WHERE s.active = 1 AND s.authority_review_expires_at > ?
-    GROUP BY s.sku, p.unit_amount, p.currency
+    GROUP BY s.sku, p.unit_amount, p.currency, recurring.unit_amount, recurring.currency
     HAVING available_quantity > 0
     ORDER BY s.display_name
   `).bind(env.PAYMENT_PROVIDER || "disabled", catalogValidThrough, catalogValidThrough).all();
+  const offers = commerce.available ? await listPublicOffers(env, now, commerce.operationalThrough) : [];
+  const offersBySku = new Map(offers.map((offer) => [offer.eligibleSku, offer]));
 
   const waitlistOpen = Boolean(settings?.waitlist_open) && env.WAITLIST_ENABLED === "true" && waitlistConfigured(env);
 
@@ -169,6 +190,12 @@ async function storefront(env) {
       privacyPolicyVersion: commerce.available ? commerce.privacyPolicyVersion : null,
       termsVersion: commerce.available ? commerce.termsVersion : null
     },
+    subscriptions: {
+      available: subscriptions.available,
+      message: subscriptions.available ? "Monthly renewal is available for eligible products." : "Monthly renewal remains off until its separate launch controls are active.",
+      termsVersion: subscriptions.available ? subscriptions.termsVersion : null,
+      cadenceDays: subscriptions.available ? subscriptions.cadenceDays : null
+    },
     products: (products.results || []).map((row) => ({
       sku: row.sku,
       displayName: row.display_name,
@@ -181,8 +208,16 @@ async function storefront(env) {
       maxQuantity: Math.min(row.max_quantity, row.available_quantity),
       unitAmount: row.unit_amount,
       currency: row.currency,
+      subscription: subscriptions.available && Number(row.subscription_unit_amount) > 0 && row.subscription_currency === "usd" ? {
+        unitAmount: row.subscription_unit_amount,
+        currency: row.subscription_currency,
+        cadenceDays: subscriptions.cadenceDays,
+        termsVersion: subscriptions.termsVersion
+      } : null,
+      offer: offersBySku.get(row.sku) || null,
       color: "#c8d58a"
-    }))
+    })),
+    offers: offers.filter((offer) => (products.results || []).some((product) => product.sku === offer.eligibleSku))
   });
 }
 
@@ -446,9 +481,8 @@ async function processWaitlistOutbox(env, outboxId) {
 async function runMaintenance(env) {
   requireDatabase(env);
   const now = Date.now();
+  await reconcileExpiredStripeCheckouts(env, now);
   await env.DB.batch([
-    env.DB.prepare("UPDATE inventory_reservations SET status = 'expired', released_at = ? WHERE status = 'reserved' AND expires_at <= ?").bind(now, now),
-    env.DB.prepare("UPDATE checkout_attempts SET status = 'expired', updated_at = ? WHERE status IN ('creating', 'created') AND expires_at <= ?").bind(now, now),
     env.DB.prepare("UPDATE checkout_flows SET status = 'expired', last_seen_at = ? WHERE status IN ('active', 'checkout_created') AND expires_at <= ?").bind(now, now),
     env.DB.prepare("UPDATE verification_grants SET status = 'expired' WHERE status IN ('pending', 'verified') AND expires_at <= ?").bind(now),
     env.DB.prepare("UPDATE verification_grants SET payload_cipher = NULL, payload_iv = NULL WHERE kind = 'delivery' AND status IN ('failed', 'expired') AND payload_cipher IS NOT NULL"),
@@ -486,7 +520,7 @@ function redirectWithWaitlistStatus(env, status) {
 }
 
 async function getSettings(env) {
-  return env.DB.prepare("SELECT waitlist_capacity, waitlist_open, marketing_consent_version, privacy_policy_version, terms_version FROM site_settings WHERE id = 1").first();
+  return env.DB.prepare("SELECT waitlist_capacity, waitlist_open, marketing_consent_version, privacy_policy_version, terms_version, subscription_terms_version FROM site_settings WHERE id = 1").first();
 }
 
 function requireDatabase(env) {

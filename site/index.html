@@ -104,7 +104,8 @@
         <details><summary>Can anyone buy?</summary><p>No. Any future purchase is limited to verified adults 21+ in an active Colorado service area.</p></details>
         <details><summary>Do you ship?</summary><p>No. The operating model is scheduled, attended local delivery only. No mail, doorstep drop, or third-party courier.</p></details>
         <details><summary>What enables checkout?</summary><p>Checkout opens only when the exact catalog, licenses, delivery permit, tax setup, age checks, inventory, payment approval, and final policies are current server-side.</p></details>
-        <details><summary>Are subscriptions or BOGO offers live?</summary><p>No. They remain off until their pricing, recurring terms, cancellation controls, tax treatment, and promotion rules are reviewed and implemented.</p></details>
+        <details><summary>Is monthly renewal available?</summary><p id="monthly-faq-copy">Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.</p></details>
+        <details><summary>How do offers work?</summary><p>Eligible one-time carts show any active offer and its exact rules automatically. Offers do not apply to monthly renewals.</p></details>
       </div>
     </section>
 
@@ -212,7 +213,24 @@
           <div><p class="kicker">Cart</p><strong id="route-count">0 items</strong></div>
           <button class="text-button text-button--dark" id="clear-route" type="button">Clear</button>
         </div>
-        <div class="route-total"><span>Subtotal</span><strong id="route-total">$0.00</strong></div>
+        <div class="promo-note" id="route-offer" hidden><span>BOGO</span><p id="route-offer-copy"></p></div>
+        <section class="monthly-choice" id="monthly-choice" hidden aria-labelledby="monthly-choice-title">
+          <label class="subscription-switch" for="monthly-mode">
+            <input id="monthly-mode" type="checkbox" aria-controls="recurring-consent-panel" aria-describedby="monthly-price" />
+            <span>
+              <strong id="monthly-choice-title">Renew this order every 30 days</strong>
+              <small id="monthly-price">Monthly pricing is shown after eligible items are added.</small>
+            </span>
+          </label>
+          <div class="recurring-consent" id="recurring-consent-panel" hidden>
+            <p id="recurring-summary"></p>
+            <label class="check-row check-row--light">
+              <input id="recurring-consent" type="checkbox" aria-describedby="recurring-summary" />
+              <span>I authorize recurring charges every 30 days for the item prices shown, plus the delivery fee and applicable tax disclosed before payment, until I cancel. I have reviewed the <a href="./terms.html#monthly-renewal" target="_blank" rel="noopener">Monthly Renewal Terms</a>.</span>
+            </label>
+          </div>
+        </section>
+        <div class="route-total"><span id="route-total-label">Subtotal</span><strong id="route-total">$0.00</strong></div>
         <section class="checkout-panel" id="checkout-panel" hidden aria-labelledby="delivery-details-title">
           <div class="checkout-progress" aria-label="Checkout progress">
             <span data-checkout-step="address">1 Address</span>

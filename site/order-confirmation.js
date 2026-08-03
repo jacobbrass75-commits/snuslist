@@ -60,10 +60,16 @@ function renderStatus(status) {
   const deliveryStage = document.querySelector('[data-status-stage="delivery"]');
 
   if (status.paymentStatus === "confirmed") {
-    title.textContent = "Payment confirmed.";
-    message.textContent = status.orderStatus === "scheduled"
+    title.textContent = status.totals.refundedAmount > 0
+      ? "Partial refund recorded."
+      : status.mode === "subscription" ? "Monthly plan started." : "Payment confirmed.";
+    message.textContent = status.totals.refundedAmount > 0
+      ? "Part of this charge has been refunded. Any remaining route activity is shown below; contact the operator if you have questions."
+      : status.orderStatus === "scheduled"
       ? "Your route has been scheduled. The verified recipient and government ID are required at handoff."
-      : "Your order is recorded and awaiting route review. Delivery is not scheduled yet.";
+      : status.mode === "subscription"
+        ? "Your first order is awaiting route review. A private billing-management link was sent by email; future paid renewals still require catalog, route, and inventory review."
+        : "Your order is recorded and awaiting route review. Delivery is not scheduled yet.";
     paymentStage.classList.add("is-complete");
     paymentStage.querySelector("span").textContent = "Confirmed by the payment webhook and order record.";
     if (["scheduled", "out_for_delivery", "delivered"].includes(status.orderStatus)) reviewStage.classList.add("is-complete");
@@ -92,12 +98,14 @@ function renderReceipt(status) {
   const items = Array.isArray(status.items) ? status.items : [];
   receipt.hidden = false;
   receipt.innerHTML = [
+    ...(status.mode === "subscription" ? ['<div class="order-receipt__line"><span>Plan</span><strong>Every 30 days</strong></div>'] : []),
     ...items.map((item) => `<div class="order-receipt__line"><span>${escapeHtml(item.display_name)} × ${Number(item.quantity)}</span><strong>${formatMoney(Number(item.unit_amount) * Number(item.quantity), status.totals.currency)}</strong></div>`),
     `<div class="order-receipt__line"><span>Subtotal</span><strong>${formatMoney(status.totals.subtotalAmount, status.totals.currency)}</strong></div>`,
     ...(status.totals.discountAmount ? [`<div class="order-receipt__line"><span>Discount</span><strong>−${formatMoney(status.totals.discountAmount, status.totals.currency)}</strong></div>`] : []),
+    ...(status.totals.refundedAmount ? [`<div class="order-receipt__line"><span>Refunded</span><strong>−${formatMoney(status.totals.refundedAmount, status.totals.currency)}</strong></div>`] : []),
     `<div class="order-receipt__line"><span>Delivery</span><strong>${formatMoney(status.totals.deliveryAmount, status.totals.currency)}</strong></div>`,
     `<div class="order-receipt__line"><span>Tax</span><strong>${formatMoney(status.totals.taxAmount, status.totals.currency)}</strong></div>`,
-    `<div class="order-receipt__total"><span>Total</span><strong>${formatMoney(status.totals.totalAmount, status.totals.currency)}</strong></div>`
+    `<div class="order-receipt__total"><span>${status.mode === "subscription" ? "Charged today" : "Total"}</span><strong>${formatMoney(status.totals.totalAmount, status.totals.currency)}</strong></div>`
   ].join("");
 }
 

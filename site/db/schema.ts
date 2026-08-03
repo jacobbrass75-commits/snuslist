@@ -15,6 +15,7 @@ export const siteSettings = sqliteTable(
     marketingConsentVersion: text("marketing_consent_version").notNull(),
     privacyPolicyVersion: text("privacy_policy_version").notNull(),
     termsVersion: text("terms_version").notNull(),
+    subscriptionTermsVersion: text("subscription_terms_version").notNull().default("preview-subscriptions-2026-08-03"),
     ...timestamps
   },
   (table) => [
@@ -130,6 +131,7 @@ export const deliveryZones = sqliteTable(
     deliveryDay: text("delivery_day"),
     orderCutoff: text("order_cutoff"),
     deliveryFeeAmount: integer("delivery_fee_amount").notNull().default(0),
+    subscriptionDeliveryPriceRef: text("subscription_delivery_price_ref"),
     effectiveAt: integer("effective_at", { mode: "timestamp_ms" }).notNull(),
     expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
     ...timestamps
@@ -268,6 +270,12 @@ export const checkoutAttempts = sqliteTable(
     retailLocationId: text("retail_location_id").notNull().references(() => retailLocations.id),
     idempotencyHash: text("idempotency_hash").notNull(),
     requestFingerprint: text("request_fingerprint").notNull(),
+    promotionId: text("promotion_id"),
+    promotionCode: text("promotion_code"),
+    promotionCouponRef: text("promotion_coupon_ref"),
+    promotionConfigDigest: text("promotion_config_digest"),
+    recurringConsentAt: integer("recurring_consent_at", { mode: "timestamp_ms" }),
+    subscriptionTermsVersion: text("subscription_terms_version"),
     paymentProvider: text("payment_provider").notNull(),
     providerSessionId: text("provider_session_id"),
     providerSessionUrl: text("provider_session_url"),
@@ -294,7 +302,24 @@ export const checkoutAttempts = sqliteTable(
     check("ck_checkout_status", sql`${table.status} IN ('creating', 'created', 'paid', 'paid_exception', 'expired', 'failed', 'refunded', 'disputed')`),
     check("ck_checkout_mode", sql`${table.mode} IN ('one_time', 'subscription')`),
     check("ck_checkout_currency", sql`${table.currency} = 'usd'`),
-    check("ck_checkout_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.discountAmount} <= ${table.subtotalAmount} AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} = ${table.subtotalAmount} - ${table.discountAmount} + ${table.deliveryAmount} + ${table.taxAmount}`)
+    check("ck_checkout_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.discountAmount} <= ${table.subtotalAmount} AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} = ${table.subtotalAmount} - ${table.discountAmount} + ${table.deliveryAmount} + ${table.taxAmount}`),
+    check("ck_checkout_subscription_consent", sql`
+      (${table.mode} = 'one_time' AND ${table.recurringConsentAt} IS NULL AND ${table.subscriptionTermsVersion} IS NULL)
+      OR
+      (${table.mode} = 'subscription' AND ${table.recurringConsentAt} IS NOT NULL AND ${table.recurringConsentAt} > 0
+        AND ${table.subscriptionTermsVersion} IS NOT NULL
+        AND length(trim(${table.subscriptionTermsVersion})) BETWEEN 8 AND 100)
+    `),
+    check("ck_checkout_promotion_snapshot", sql`
+      (${table.promotionId} IS NULL AND ${table.promotionCode} IS NULL AND ${table.promotionCouponRef} IS NULL
+        AND ${table.promotionConfigDigest} IS NULL AND ${table.discountAmount} = 0)
+      OR
+      (${table.mode} = 'one_time' AND ${table.promotionId} IS NOT NULL AND ${table.promotionCode} IS NOT NULL
+        AND ${table.promotionCouponRef} IS NOT NULL AND ${table.promotionConfigDigest} IS NOT NULL
+        AND length(trim(${table.promotionId})) > 0 AND length(trim(${table.promotionCode})) > 0
+        AND length(trim(${table.promotionCouponRef})) > 0 AND length(trim(${table.promotionConfigDigest})) > 0
+        AND ${table.discountAmount} > 0)
+    `)
   ]
 );
 
@@ -422,9 +447,11 @@ export const orders = sqliteTable(
   "orders",
   {
     id: text("id").primaryKey(),
-    checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id),
+    checkoutId: text("checkout_id").references(() => checkoutAttempts.id),
+    subscriptionId: text("subscription_id"),
     paymentProvider: text("payment_provider").notNull(),
     providerPaymentRef: text("provider_payment_ref").notNull(),
+    providerInvoiceRef: text("provider_invoice_ref"),
     recipientNameCipher: text("recipient_name_cipher"),
     recipientNameIv: text("recipient_name_iv"),
     customerEmailCipher: text("customer_email_cipher"),
@@ -443,6 +470,7 @@ export const orders = sqliteTable(
     deliveryAmount: integer("delivery_amount").notNull().default(0),
     taxAmount: integer("tax_amount").notNull().default(0),
     totalAmount: integer("total_amount").notNull(),
+    refundedAmount: integer("refunded_amount").notNull().default(0),
     currency: text("currency").notNull().default("usd"),
     privacyPolicyVersion: text("privacy_policy_version").notNull(),
     termsVersion: text("terms_version").notNull(),
@@ -452,9 +480,13 @@ export const orders = sqliteTable(
   (table) => [
     uniqueIndex("uq_orders_checkout").on(table.checkoutId),
     uniqueIndex("uq_orders_provider_payment").on(table.paymentProvider, table.providerPaymentRef),
+    uniqueIndex("uq_orders_provider_invoice").on(table.paymentProvider, table.providerInvoiceRef),
     index("idx_orders_status_created").on(table.status, table.createdAt),
+    index("idx_orders_subscription_created").on(table.subscriptionId, table.createdAt),
+    check("ck_order_origin", sql`${table.checkoutId} IS NOT NULL OR ${table.subscriptionId} IS NOT NULL`),
     check("ck_orders_status", sql`${table.status} IN ('paid_pending_review', 'paid_exception', 'scheduled', 'out_for_delivery', 'delivered', 'failed_delivery', 'cancelled', 'refunded', 'disputed')`),
     check("ck_orders_currency", sql`${table.currency} = 'usd'`),
+    check("ck_orders_refunded_amount", sql`${table.refundedAmount} >= 0 AND ${table.refundedAmount} <= ${table.totalAmount}`),
     check("ck_orders_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.discountAmount} <= ${table.subtotalAmount} AND ${table.deliveryAmount} >= 0 AND ${table.taxAmount} >= 0 AND ${table.totalAmount} = ${table.subtotalAmount} - ${table.discountAmount} + ${table.deliveryAmount} + ${table.taxAmount}`)
   ]
 );
@@ -528,17 +560,85 @@ export const subscriptions = sqliteTable(
     orderId: text("order_id").notNull().references(() => orders.id),
     paymentProvider: text("payment_provider").notNull(),
     providerSubscriptionRef: text("provider_subscription_ref").notNull(),
+    providerCustomerRef: text("provider_customer_ref").notNull(),
+    lastInvoiceRef: text("last_invoice_ref"),
     status: text("status").notNull(),
     cadenceDays: integer("cadence_days").notNull().default(30),
     termsVersion: text("terms_version").notNull(),
+    manageTokenHash: text("manage_token_hash").notNull(),
+    recipientNameCipher: text("recipient_name_cipher").notNull(),
+    recipientNameIv: text("recipient_name_iv").notNull(),
+    customerEmailCipher: text("customer_email_cipher").notNull(),
+    customerEmailIv: text("customer_email_iv").notNull(),
+    customerPhoneCipher: text("customer_phone_cipher").notNull(),
+    customerPhoneIv: text("customer_phone_iv").notNull(),
+    deliveryAddressCipher: text("delivery_address_cipher").notNull(),
+    deliveryAddressIv: text("delivery_address_iv").notNull(),
+    piiKeyVersion: integer("pii_key_version").notNull(),
+    serviceZip: text("service_zip").notNull(),
+    deliveryZoneId: text("delivery_zone_id").notNull().references(() => deliveryZones.id),
+    sourceRetailLocationId: text("source_retail_location_id").notNull().references(() => retailLocations.id),
+    ageVerificationRef: text("age_verification_ref").notNull(),
     nextChargeAt: integer("next_charge_at", { mode: "timestamp_ms" }),
     cancelAt: integer("cancel_at", { mode: "timestamp_ms" }),
     ...timestamps
   },
   (table) => [
     uniqueIndex("uq_subscriptions_provider_ref").on(table.paymentProvider, table.providerSubscriptionRef),
+    uniqueIndex("uq_subscriptions_manage_token").on(table.manageTokenHash),
     check("ck_subscription_status", sql`${table.status} IN ('active', 'paused', 'past_due', 'cancelled', 'ended')`),
     check("ck_subscription_cadence", sql`${table.cadenceDays} BETWEEN 7 AND 365`)
+  ]
+);
+
+export const subscriptionItems = sqliteTable(
+  "subscription_items",
+  {
+    subscriptionId: text("subscription_id").notNull().references(() => subscriptions.id, { onDelete: "cascade" }),
+    sku: text("sku").notNull().references(() => catalogSkus.sku),
+    productName: text("product_name").notNull(),
+    quantity: integer("quantity").notNull(),
+    unitAmount: integer("unit_amount").notNull(),
+    priceRef: text("price_ref").notNull()
+  },
+  (table) => [
+    primaryKey({ columns: [table.subscriptionId, table.sku] }),
+    check("ck_subscription_item_quantity", sql`${table.quantity} BETWEEN 1 AND 24`),
+    check("ck_subscription_item_amount", sql`${table.unitAmount} > 0`)
+  ]
+);
+
+export const subscriptionRenewalClaims = sqliteTable(
+  "subscription_renewal_claims",
+  {
+    providerInvoiceRef: text("provider_invoice_ref").primaryKey(),
+    subscriptionId: text("subscription_id").notNull().references(() => subscriptions.id),
+    eventId: text("event_id").notNull(),
+    status: text("status").notNull(),
+    errorCode: text("error_code"),
+    claimedAt: integer("claimed_at", { mode: "timestamp_ms" }).notNull(),
+    processedAt: integer("processed_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    uniqueIndex("uq_subscription_renewal_event").on(table.eventId),
+    check("ck_subscription_renewal_status", sql`${table.status} IN ('processing', 'fulfilled', 'paid_exception')`)
+  ]
+);
+
+export const subscriptionInventoryAllocations = sqliteTable(
+  "subscription_inventory_allocations",
+  {
+    orderId: text("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    providerInvoiceRef: text("provider_invoice_ref").notNull().references(() => subscriptionRenewalClaims.providerInvoiceRef),
+    lotId: text("lot_id").notNull().references(() => inventoryLots.id),
+    sku: text("sku").notNull().references(() => catalogSkus.sku),
+    quantity: integer("quantity").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull()
+  },
+  (table) => [
+    primaryKey({ columns: [table.orderId, table.lotId] }),
+    index("idx_subscription_allocations_invoice").on(table.providerInvoiceRef),
+    check("ck_subscription_allocation_quantity", sql`${table.quantity} > 0`)
   ]
 );
 

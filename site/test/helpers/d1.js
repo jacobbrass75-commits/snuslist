@@ -2,15 +2,23 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export function createMigratedD1() {
+export function createMigratedD1(options = {}) {
   const native = new DatabaseSync(":memory:");
+  native.exec("PRAGMA foreign_keys=ON");
+  const migrations = applyD1Migrations(native, options);
+  return { db: new D1Database(native), native, migrations };
+}
+
+export function applyD1Migrations(native, { after = "", through = "\uffff" } = {}) {
   const directory = join(import.meta.dirname, "..", "..", "drizzle");
-  const migrations = readdirSync(directory).filter((name) => /^\d{4}_.+\.sql$/.test(name)).sort();
+  const migrations = readdirSync(directory)
+    .filter((name) => /^\d{4}_.+\.sql$/.test(name) && name > after && name <= through)
+    .sort();
   for (const migration of migrations) {
     const sql = readFileSync(join(directory, migration), "utf8").replaceAll("--> statement-breakpoint", "");
     native.exec(sql);
   }
-  return { db: new D1Database(native), native, migrations };
+  return migrations;
 }
 
 class D1Database {

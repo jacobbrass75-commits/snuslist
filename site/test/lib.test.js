@@ -58,12 +58,25 @@ test("delivery ZIP validation is exact", () => {
   assert.throws(() => validatePostalCode("8030"), /five-digit/);
 });
 
-test("cart accepts only one-time, unique, bounded line items", () => {
+test("cart accepts one-time or explicitly consented monthly carts", () => {
   assert.deepEqual(validateCart({ mode: "one_time", items: [{ sku: "SKU-2", quantity: 1 }, { sku: "SKU-1", quantity: 2 }] }), {
     mode: "one_time",
-    items: [{ sku: "SKU-1", quantity: 2 }, { sku: "SKU-2", quantity: 1 }]
+    items: [{ sku: "SKU-1", quantity: 2 }, { sku: "SKU-2", quantity: 1 }],
+    recurringConsent: false,
+    subscriptionTermsVersion: null
   });
-  assert.throws(() => validateCart({ mode: "subscription", items: [{ sku: "SKU-1", quantity: 1 }] }), /Recurring checkout/);
+  assert.deepEqual(validateCart({
+    mode: "subscription",
+    recurringConsent: true,
+    subscriptionTermsVersion: "subscription-2026-08-03",
+    items: [{ sku: "SKU-1", quantity: 1 }]
+  }), {
+    mode: "subscription",
+    items: [{ sku: "SKU-1", quantity: 1 }],
+    recurringConsent: true,
+    subscriptionTermsVersion: "subscription-2026-08-03"
+  });
+  assert.throws(() => validateCart({ mode: "subscription", items: [{ sku: "SKU-1", quantity: 1 }] }), /renewal terms/);
   assert.throws(() => validateCart({ mode: "one_time", items: [{ sku: "SKU-1", quantity: 1 }, { sku: "SKU-1", quantity: 2 }] }), /duplicate/);
 });
 

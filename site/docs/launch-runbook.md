@@ -25,9 +25,9 @@ Evidence maps to `exact_sku_catalog`; catalog rows and inventory lots remain ina
 - Obtain written approval from the selected processor for the fully disclosed nicotine business and delivery model.
 - Keep the adapter provider-neutral. Do not assume a standard Stripe account permits tobacco or nicotine sales.
 - Use hosted checkout, server-owned prices, idempotency keys, signed raw-body webhooks, and idempotent fulfillment.
-- Test success, decline, delayed payment, duplicate webhook, expired session, refund, dispute, and processor outage cases.
+- Test success, decline, delayed payment, duplicate and out-of-order webhook, expired session, partial refund, full refund, dispute, and processor outage cases. Confirm a partial refund records the cumulative amount without changing fulfillment state, while a full refund cancels only pending or scheduled delivery work.
 - Configure fixed Stripe Price IDs for each exact SKU, automatic-tax product codes, the delivery tax code, expected live/test mode, and a raw-body webhook secret.
-- Subscribe the webhook to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, `charge.refunded`, and `charge.dispute.created`.
+- Subscribe the webhook to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, and `charge.dispute.created`.
 - Verify that paid-exception records quarantine inventory and trigger an operator alert and reconciliation procedure; never ask the customer to pay again while status is uncertain.
 
 Evidence maps to `processor_approval`. `LIVE_CHECKOUT_ENABLED` is the final emergency kill switch, not approval evidence.
@@ -56,14 +56,22 @@ Evidence maps to `age_verification` and `service_zone`.
 
 ## 6. Promotions and recurring orders
 
-BOGO and recurring orders are out of scope for the first launch. Leave them disabled until pricing, tax, inventory limits, product restrictions, renewal consent, notices, and self-service pause/skip/cancel behavior are implemented and reviewed.
+Promotions and recurring orders are implemented behind separate launch controls. Leave both disabled until this section is complete.
+
+- Obtain written counsel and processor approval for the exact BOGO and recurring-sale terms. Record those approvals as unexpired `promotion_approval` and `subscription_approval` controls.
+- For BOGO, create a Stripe coupon whose amount/product scope exactly matches the eligible SKU. Seed only the supported buy-one/get-one `fixed_bundle` configuration, verify its schedule and evidence reference, and turn on `PROMOTIONS_ENABLED` last. Confirm quantity one has no discount, quantity two has one exact unit discounted, other quantities do not qualify, and a browser-supplied coupon is ignored.
+- Publish final subscription terms covering item price, recurring delivery fee, cadence, automatic renewal, taxes, inventory exceptions, delivery review, cancellation timing, refunds, and how to manage billing. Update `site_settings.subscription_terms_version` whenever those terms change.
+- Create fixed monthly Stripe Price IDs for every eligible exact SKU and a recurring delivery Price ID for every eligible delivery zone. Configure automatic tax and verify the invoice line manifest, subtotal, discount, tax, total, customer, subscription, currency, and live/test mode in sandbox.
+- Configure a Stripe customer portal that allows only counsel-approved payment-method, invoice-history, pause, and cancellation actions. Do not enable shipping-address changes, item or quantity changes, plan switching, or price changes: the encrypted local delivery manifest and verified route do not synchronize from portal edits. Set `STRIPE_BILLING_PORTAL_CONFIGURATION_ID`, then verify that the emailed management link opens the local plan summary and creates a fresh short-lived hosted portal session.
+- Test initial fulfillment, the initial `invoice.paid` race, renewal success, duplicate invoice events, payment failure, catalog or route changes, insufficient inventory after payment, cancellation, pause, and resumption. A paid renewal exception must remain quarantined for operator reconciliation; never silently substitute a SKU or recharge the customer.
+- Monitor active/past-due/cancelled counts, next-charge timestamps, renewal paid exceptions, outbox failures, and Stripe/D1 reconciliation. Define who can disable `SUBSCRIPTIONS_ENABLED` and `PROMOTIONS_ENABLED` immediately; the master `LIVE_CHECKOUT_ENABLED` switch still stops new checkouts.
 
 ## 7. Release procedure
 
 1. Back up D1, apply every reviewed migration to staging, and verify the migration guards before changing any live schema.
 2. Configure staging secrets and seed only verified test records.
 3. Run `npm audit`, `npm run verify`, migration integrity checks, and API negative-path tests.
-4. Run the migrated-database integration test through address and age grants, Stripe session creation, signed fulfillment, duplicate webhook handling, route-desk scheduling, attended handoff, and public order status.
+4. Run the migrated-database integration tests through address and age grants, one-time and explicitly consented monthly Stripe sessions, signed initial and renewal fulfillment, duplicate webhook handling, billing-portal creation, route-desk scheduling, attended handoff, and public order status.
 5. Complete sandbox end-to-end tests for the selected email, anti-bot, identity, delivery, tax, and payment providers.
 6. Review all policy pages and remove `noindex` only when the public operation is authorized.
 7. Configure the platform scheduled handler or an authenticated maintenance call at least every five minutes; verify stale reservations, flows, grants, pending signups, commerce notifications, unused-address cleanup, and email retries are processed.

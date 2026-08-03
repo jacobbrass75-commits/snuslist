@@ -69,8 +69,8 @@ const story = {
       linger: 0.25,
       eyebrow: "Availability, not pressure",
       title: "Hear about the drop. Choose for yourself.",
-      body: "Get occasional availability updates now. Promotions and recurring orders stay off until their pricing, terms, and customer controls are complete.",
-      tags: ["No fake urgency", "No pre-checked renewal", "Clear terms"],
+      body: "Get occasional availability updates. Monthly delivery appears only for eligible products when pricing, terms, and customer controls are active.",
+      tags: ["No fake urgency", "Monthly never preselected", "Clear terms"],
       cta: { primary: { label: "Join The Snooze List", href: "#list", action: "open-list" } }
     }
   ],
@@ -88,6 +88,12 @@ const state = {
   storefrontLoaded: false,
   privacyPolicyVersion: null,
   termsVersion: null,
+  subscriptions: {
+    available: false,
+    termsVersion: null,
+    cadenceDays: null
+  },
+  purchase: restorePurchaseChoiceForReturn(),
   checkout: {
     busy: false,
     flowReady: false,
@@ -130,6 +136,13 @@ async function loadStorefront() {
     state.consentVersion = payload.waitlist?.consentVersion || state.consentVersion;
     state.privacyPolicyVersion = payload.commerce?.privacyPolicyVersion || null;
     state.termsVersion = payload.commerce?.termsVersion || null;
+    state.subscriptions.available = payload.subscriptions?.available === true;
+    state.subscriptions.termsVersion = payload.subscriptions?.termsVersion || null;
+    state.subscriptions.cadenceDays = Number(payload.subscriptions?.cadenceDays) || null;
+    if (
+      state.purchase.mode === "subscription" &&
+      (!state.subscriptions.available || state.purchase.termsVersion !== state.subscriptions.termsVersion)
+    ) clearPurchaseChoice();
     if (payload.waitlist?.turnstileSiteKey) setupTurnstile(payload.waitlist.turnstileSiteKey);
     state.storefrontLoaded = true;
     renderCatalog(payload.commerce?.message);
@@ -148,6 +161,9 @@ function renderSiteStatus() {
   flag.classList.toggle("is-live", state.commerceAvailable);
   flag.lastChild.textContent = state.commerceAvailable ? " Commerce is available" : " Private preview | checkout is off";
   footer.textContent = state.commerceAvailable ? "Adults 21+; verified local delivery only." : "Private preview; no live sales.";
+  document.getElementById("monthly-faq-copy").textContent = state.subscriptions.available
+    ? `Yes, for products showing a monthly price. Renewal is every ${state.subscriptions.cadenceDays} days, requires separate consent, and can be managed from the secure link sent after purchase.`
+    : "Monthly renewal appears only when its pricing, recurring terms, cancellation controls, tax treatment, and separate launch controls are active.";
   document.querySelectorAll("[data-open-list]").forEach((button) => {
     if (button instanceof HTMLButtonElement) button.disabled = !state.waitlistOpen;
   });
@@ -178,6 +194,8 @@ function renderCatalog(message = "") {
         <small>${escapeHtml(product.countryOfManufacture)} | ${escapeHtml(product.format)}</small>
         <h3>${escapeHtml(product.displayName)}</h3>
         <p>${escapeHtml(product.strengthLabel)} | ${escapeHtml(product.pouchCountLabel)} | ${escapeHtml(product.flavor)}</p>
+        ${product.subscription ? `<p class="product-card__monthly">Monthly: ${formatMoney(product.subscription.unitAmount, product.subscription.currency)} every ${Number(product.subscription.cadenceDays)} days</p>` : ""}
+        ${product.offer ? `<div class="product-card__offer"><strong>BOGO</strong><span>${escapeHtml(product.offer.label)} &middot; add exactly ${Number(product.offer.requiredQuantity)}</span></div>` : ""}
         <div class="product-card__foot">
           <span class="product-card__price">${formatMoney(product.unitAmount, product.currency)}</span>
           <button class="product-card__add" type="button" data-add-product="${escapeAttribute(product.sku)}" ${state.commerceAvailable ? "" : "disabled"}>Add to cart</button>
@@ -379,6 +397,37 @@ function setupCart() {
       renderCart();
     }
   });
+  const monthlyMode = document.getElementById("monthly-mode");
+  const recurringConsent = document.getElementById("recurring-consent");
+  monthlyMode.addEventListener("change", () => {
+    sessionStorage.removeItem("snooze-checkout-key");
+    if (monthlyMode.checked) {
+      if (!subscriptionCartDetails([...state.cart.entries()]).eligible) {
+        monthlyMode.checked = false;
+        showToast("Monthly renewal is not available for every item in this cart.");
+        return;
+      }
+      state.purchase.mode = "subscription";
+      state.purchase.termsVersion = state.subscriptions.termsVersion;
+      state.purchase.recurringConsent = false;
+      recurringConsent.checked = false;
+      document.getElementById("checkout-note").textContent = "Review and accept the monthly renewal authorization to continue.";
+    } else {
+      clearPurchaseChoice();
+      document.getElementById("checkout-note").textContent = "Delivery and tax are confirmed after address verification.";
+    }
+    renderCart();
+  });
+  recurringConsent.addEventListener("change", () => {
+    state.purchase.recurringConsent = state.purchase.mode === "subscription" && recurringConsent.checked;
+    sessionStorage.removeItem("snooze-checkout-key");
+    if (state.purchase.recurringConsent) persistPurchaseChoiceForReturn();
+    else sessionStorage.removeItem("snooze-purchase-choice");
+    document.getElementById("checkout-note").textContent = state.purchase.recurringConsent
+      ? "Monthly renewal authorized. Verify the delivery address to continue."
+      : "Review and accept the monthly renewal authorization to continue.";
+    renderCart();
+  });
   document.getElementById("checkout-button").addEventListener("click", handleCheckout);
 }
 
@@ -398,30 +447,75 @@ function renderCart() {
   const lines = document.getElementById("route-lines");
   const entries = [...state.cart.entries()];
   const count = entries.reduce((sum, [, quantity]) => sum + quantity, 0);
-  const subtotal = entries.reduce((sum, [sku, quantity]) => {
+  const oneTimeSubtotal = entries.reduce((sum, [sku, quantity]) => {
     const product = state.products.find((item) => item.sku === sku);
     return sum + (product?.unitAmount || 0) * quantity;
   }, 0);
+  const subscriptionDetails = subscriptionCartDetails(entries);
+  if (state.purchase.mode === "subscription" && !subscriptionDetails.eligible) clearPurchaseChoice();
+  const monthlyMode = state.purchase.mode === "subscription" && subscriptionDetails.eligible;
+  const offerProduct = entries.map(([sku, quantity]) => ({
+    product: state.products.find((item) => item.sku === sku),
+    quantity
+  })).find(({ product }) => product?.offer);
+  const activeOffer = !monthlyMode && offerProduct?.quantity === Number(offerProduct?.product?.offer?.requiredQuantity)
+    ? offerProduct
+    : null;
+  const discount = activeOffer ? Number(activeOffer.product.unitAmount || 0) : 0;
+  const subtotal = monthlyMode ? subscriptionDetails.subtotal : oneTimeSubtotal - discount;
 
   lines.innerHTML = entries.length ? entries.map(([sku, quantity]) => {
     const product = state.products.find((item) => item.sku === sku);
+    const price = monthlyMode ? product.subscription : product;
+    const cadence = monthlyMode ? ` every ${Number(product.subscription.cadenceDays)} days` : "";
     return `<div class="route-line-item">
       <strong>${escapeHtml(product.displayName)}</strong>
-      <span>${formatMoney(product.unitAmount, product.currency)} &times; ${quantity}</span>
-      <div class="quantity-stepper" aria-label="Quantity for ${escapeAttribute(product.displayName)}">
-        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-1" aria-label="Remove one">&minus;</button>
-        <output>${quantity}</output>
-        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="1" aria-label="Add one">+</button>
+      <span>${formatMoney(price.unitAmount, price.currency)} &times; ${quantity} = ${formatMoney(Number(price.unitAmount) * quantity, price.currency)}${cadence}</span>
+      <div class="quantity-stepper" role="group" aria-label="Quantity for ${escapeAttribute(product.displayName)}">
+        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="-1" aria-label="Decrease ${escapeAttribute(product.displayName)} quantity">&minus;</button>
+        <output aria-label="Quantity">${quantity}</output>
+        <button type="button" data-product-id="${escapeAttribute(sku)}" data-quantity="1" aria-label="Increase ${escapeAttribute(product.displayName)} quantity">+</button>
       </div>
     </div>`;
   }).join("") : '<p class="empty-state">Your cart is empty.</p>';
 
   document.getElementById("route-count").textContent = `${count} ${count === 1 ? "item" : "items"}`;
-  document.getElementById("route-total").textContent = formatMoney(subtotal, "usd");
+  document.getElementById("route-total").textContent = formatMoney(subtotal, subscriptionDetails.currency || "usd");
+  document.getElementById("route-total-label").textContent = monthlyMode ? "Monthly item subtotal" : "Subtotal";
+  const offer = document.getElementById("route-offer");
+  const offerCopy = document.getElementById("route-offer-copy");
+  offer.hidden = monthlyMode || !offerProduct;
+  if (offerProduct && !monthlyMode) {
+    offer.classList.toggle("is-applied", Boolean(activeOffer));
+    offerCopy.textContent = activeOffer
+      ? `${activeOffer.product.offer.label} applied automatically. You save ${formatMoney(discount, activeOffer.product.currency)} before delivery and tax.`
+      : `${offerProduct.product.offer.label}: set this item to exactly ${Number(offerProduct.product.offer.requiredQuantity)} cans to apply it automatically.`;
+  }
+
+  document.body.classList.toggle("is-monthly-mode", monthlyMode);
+  const monthlyChoice = document.getElementById("monthly-choice");
+  const monthlyInput = document.getElementById("monthly-mode");
+  const monthlyPrice = document.getElementById("monthly-price");
+  const recurringPanel = document.getElementById("recurring-consent-panel");
+  const recurringConsent = document.getElementById("recurring-consent");
+  monthlyChoice.hidden = !subscriptionDetails.eligible;
+  monthlyInput.checked = monthlyMode;
+  monthlyInput.disabled = state.checkout.busy;
+  monthlyPrice.textContent = subscriptionDetails.eligible
+    ? `${formatMoney(subscriptionDetails.subtotal, subscriptionDetails.currency)} for these items every ${subscriptionDetails.cadenceDays} days, plus delivery and tax`
+    : "Monthly pricing is not available for this cart.";
+  recurringPanel.hidden = !monthlyMode;
+  recurringConsent.checked = monthlyMode && state.purchase.recurringConsent;
+  recurringConsent.disabled = state.checkout.busy;
+  recurringConsent.required = monthlyMode;
+  document.getElementById("recurring-summary").textContent = monthlyMode
+    ? `These items renew for ${formatMoney(subscriptionDetails.subtotal, subscriptionDetails.currency)} every ${subscriptionDetails.cadenceDays} days. The route delivery fee and applicable tax are added to each renewal. Cancel before the next charge from your secure management link.`
+    : "";
+
   const checkoutPanel = document.getElementById("checkout-panel");
   checkoutPanel.hidden = count === 0 || !state.commerceAvailable;
   const checkoutButton = document.getElementById("checkout-button");
-  checkoutButton.disabled = count === 0 || !state.commerceAvailable || state.checkout.busy;
+  checkoutButton.disabled = count === 0 || !state.commerceAvailable || state.checkout.busy || (monthlyMode && !state.purchase.recurringConsent);
   checkoutButton.textContent = checkoutButtonLabel();
   document.querySelectorAll("#checkout-details-form input").forEach((input) => {
     input.disabled = state.checkout.busy;
@@ -429,16 +523,24 @@ function renderCart() {
   const route = document.getElementById("checkout-route");
   route.classList.toggle("is-verified", state.checkout.deliveryVerified);
   route.textContent = state.checkout.route
-    ? `${state.checkout.route.locality || "Colorado route"} · ${state.checkout.route.deliveryDay || "Route scheduling follows"} · ${formatMoney(state.checkout.route.deliveryFeeAmount, state.checkout.route.currency)} delivery${state.checkout.route.orderCutoff ? ` · Order cutoff ${state.checkout.route.orderCutoff}` : ""}`
+    ? `${state.checkout.route.locality || "Colorado route"} \u00b7 ${state.checkout.route.deliveryDay || "Route scheduling follows"} \u00b7 ${formatMoney(state.checkout.route.deliveryFeeAmount, state.checkout.route.currency)} delivery${state.checkout.route.orderCutoff ? ` \u00b7 Order cutoff ${state.checkout.route.orderCutoff}` : ""}`
     : "Delivery fee and route are confirmed after address verification.";
   renderCheckoutProgress();
-  document.querySelectorAll("[data-route-badge]").forEach((badge) => { badge.textContent = count; });
+  document.querySelectorAll("[data-route-badge]").forEach((badge) => {
+    badge.textContent = count;
+    badge.closest("button")?.setAttribute("aria-label", `Cart, ${count} ${count === 1 ? "item" : "items"}`);
+  });
 }
 
 async function handleCheckout() {
   const note = document.getElementById("checkout-note");
   const items = [...state.cart.entries()].map(([sku, quantity]) => ({ sku, quantity }));
   if (!items.length || !state.commerceAvailable || state.checkout.busy) return;
+  if (state.purchase.mode === "subscription" && !state.purchase.recurringConsent) {
+    note.textContent = "Review and accept the monthly renewal authorization to continue.";
+    document.getElementById("recurring-consent").focus();
+    return;
+  }
 
   state.checkout.busy = true;
   note.textContent = "Checking this cart against the active route and launch controls...";
@@ -485,6 +587,7 @@ async function handleCheckout() {
     if (!state.checkout.ageVerified) {
       const age = await apiFetch("/checkout/age-grants", { method: "POST", body: "{}" });
       if (!age.url) throw userError("Identity verification could not be opened.");
+      persistPurchaseChoiceForReturn();
       sessionStorage.setItem("snooze-checkout-return", "pending");
       window.location.assign(age.url);
       return;
@@ -508,7 +611,7 @@ async function hydrateExistingFlow() {
     return status;
   } catch (error) {
     if (["checkout_flow_required", "checkout_flow_invalid", "checkout_flow_expired"].includes(error.code)) {
-      resetCheckoutState();
+      resetCheckoutState({ preservePurchase: error.code === "checkout_flow_required" });
       return null;
     }
     throw error;
@@ -517,11 +620,20 @@ async function hydrateExistingFlow() {
 
 async function openPaymentSession(items) {
   const note = document.getElementById("checkout-note");
+  const mode = state.purchase.mode === "subscription" ? "subscription" : "one_time";
+  if (mode === "subscription" && (!state.purchase.recurringConsent || state.purchase.termsVersion !== state.subscriptions.termsVersion)) {
+    throw userError("Review and accept the current monthly renewal terms before payment.");
+  }
   note.textContent = "Opening processor-hosted payment. Tax is calculated from the verified address.";
   const payload = await apiFetch("/checkout/sessions", {
     method: "POST",
     headers: { "Idempotency-Key": checkoutIdempotencyKey(items) },
-    body: JSON.stringify({ items, mode: "one_time" })
+    body: JSON.stringify({
+      items,
+      mode,
+      recurringConsent: mode === "subscription" && state.purchase.recurringConsent,
+      subscriptionTermsVersion: mode === "subscription" ? state.purchase.termsVersion : null
+    })
   });
   if (!payload.url) throw userError("The payment provider did not return a secure checkout URL.");
   window.location.assign(payload.url);
@@ -597,13 +709,26 @@ function renderCheckoutProgress() {
 function checkoutButtonLabel() {
   if (!state.commerceAvailable) return "Checkout unavailable";
   if (state.checkout.busy) return "Checking securely...";
-  if (state.checkout.ageVerified) return "Continue to secure payment";
+  if (state.purchase.mode === "subscription" && !state.purchase.recurringConsent) return "Accept monthly terms to continue";
+  if (state.checkout.ageVerified) return state.purchase.mode === "subscription" ? "Continue to monthly payment" : "Continue to secure payment";
   if (state.checkout.deliveryVerified) return "Continue to 21+ verification";
   return "Verify address & continue";
 }
 
 function checkoutIdempotencyKey(items) {
-  const signature = JSON.stringify([...items].sort((left, right) => left.sku.localeCompare(right.sku)));
+  const sortedItems = [...items].sort((left, right) => left.sku.localeCompare(right.sku));
+  const mode = state.purchase.mode === "subscription" ? "subscription" : "one_time";
+  const offerSignature = mode === "one_time" ? sortedItems.map((item) => {
+    const offer = state.products.find((product) => product.sku === item.sku)?.offer;
+    return offer ? `${offer.id}:${offer.requiredQuantity}` : null;
+  }) : [];
+  const signature = JSON.stringify({
+    items: sortedItems,
+    mode,
+    offerSignature,
+    recurringConsent: mode === "subscription" && state.purchase.recurringConsent,
+    subscriptionTermsVersion: mode === "subscription" ? state.purchase.termsVersion : null
+  });
   try {
     const stored = JSON.parse(sessionStorage.getItem("snooze-checkout-key") || "null");
     if (stored?.signature === signature && /^[A-Za-z0-9._:-]{16,200}$/.test(stored.key || "")) return stored.key;
@@ -611,6 +736,67 @@ function checkoutIdempotencyKey(items) {
   const key = crypto.randomUUID();
   sessionStorage.setItem("snooze-checkout-key", JSON.stringify({ signature, key }));
   return key;
+}
+
+function subscriptionCartDetails(entries) {
+  if (!entries.length || !state.subscriptions.available || !state.subscriptions.termsVersion || !state.subscriptions.cadenceDays) {
+    return { eligible: false, subtotal: 0, currency: "usd", cadenceDays: null };
+  }
+  const products = entries.map(([sku, quantity]) => ({
+    product: state.products.find((item) => item.sku === sku),
+    quantity
+  }));
+  const eligible = products.every(({ product }) =>
+    product?.subscription &&
+    product.subscription.termsVersion === state.subscriptions.termsVersion &&
+    Number(product.subscription.cadenceDays) === state.subscriptions.cadenceDays &&
+    product.subscription.currency === "usd" &&
+    Number(product.subscription.unitAmount) > 0
+  );
+  if (!eligible) return { eligible: false, subtotal: 0, currency: "usd", cadenceDays: state.subscriptions.cadenceDays };
+  return {
+    eligible: true,
+    subtotal: products.reduce((sum, { product, quantity }) => sum + Number(product.subscription.unitAmount) * quantity, 0),
+    currency: "usd",
+    cadenceDays: state.subscriptions.cadenceDays
+  };
+}
+
+function persistPurchaseChoiceForReturn() {
+  if (state.purchase.mode !== "subscription" || !state.purchase.recurringConsent || !state.purchase.termsVersion) {
+    sessionStorage.removeItem("snooze-purchase-choice");
+    return;
+  }
+  sessionStorage.setItem("snooze-purchase-choice", JSON.stringify({
+    mode: "subscription",
+    recurringConsent: true,
+    termsVersion: state.purchase.termsVersion
+  }));
+}
+
+function restorePurchaseChoiceForReturn() {
+  const params = new URLSearchParams(window.location.search);
+  const returning = params.has("verification") || params.has("checkout");
+  if (!returning || sessionStorage.getItem("snooze-checkout-return") !== "pending") {
+    sessionStorage.removeItem("snooze-purchase-choice");
+    return { mode: "one_time", recurringConsent: false, termsVersion: null };
+  }
+  try {
+    const stored = JSON.parse(sessionStorage.getItem("snooze-purchase-choice") || "null");
+    if (
+      stored?.mode === "subscription" && stored.recurringConsent === true &&
+      /^[A-Za-z0-9._:-]{8,100}$/.test(String(stored.termsVersion || ""))
+    ) return stored;
+  } catch { /* Fall back to a one-time order. */ }
+  return { mode: "one_time", recurringConsent: false, termsVersion: null };
+}
+
+function clearPurchaseChoice() {
+  state.purchase.mode = "one_time";
+  state.purchase.recurringConsent = false;
+  state.purchase.termsVersion = null;
+  sessionStorage.removeItem("snooze-purchase-choice");
+  sessionStorage.removeItem("snooze-checkout-key");
 }
 
 function restoreCart() {
@@ -629,13 +815,16 @@ function persistCart() {
   sessionStorage.setItem("snooze-cart", JSON.stringify([...state.cart.entries()]));
 }
 
-function resetCheckoutState() {
+function resetCheckoutState({ preservePurchase = false } = {}) {
   state.checkout.flowReady = false;
   state.checkout.deliveryVerified = false;
   state.checkout.ageVerified = false;
   state.checkout.route = null;
   sessionStorage.removeItem("snooze-checkout-key");
-  sessionStorage.removeItem("snooze-checkout-return");
+  if (!preservePurchase) {
+    clearPurchaseChoice();
+    sessionStorage.removeItem("snooze-checkout-return");
+  }
 }
 
 function cleanReturnParameters() {

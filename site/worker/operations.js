@@ -12,31 +12,35 @@ export async function listOperationsOrders(request, env, url) {
   await requireOperator(request, env);
   const requested = url.searchParams.getAll("status").filter((status) => ALL_ORDER_STATUSES.has(status));
   const statuses = requested.length ? [...new Set(requested)] : ACTIVE_ORDER_STATUSES;
+  const includePartialRefunds = url.searchParams.get("refunded") === "partial";
   const limit = clampInteger(url.searchParams.get("limit"), 1, 100, 50);
   const before = clampInteger(url.searchParams.get("before"), 1, Number.MAX_SAFE_INTEGER, Date.now() + 1);
   const placeholders = statuses.map(() => "?").join(",");
   const rows = await env.DB.prepare(`
-    SELECT orders.id AS order_id, orders.status AS order_status, orders.created_at, orders.total_amount, orders.currency,
-      orders.service_zip, delivery.id AS delivery_id, delivery.invoice_number, delivery.status AS delivery_status,
+    SELECT orders.id AS order_id, orders.status AS order_status, orders.created_at, orders.total_amount, orders.refunded_amount, orders.currency,
+      orders.service_zip, orders.checkout_id, orders.subscription_id, delivery.id AS delivery_id, delivery.invoice_number, delivery.status AS delivery_status,
       delivery.scheduled_at, zone.delivery_day, location.display_name AS retail_location,
       COALESCE(SUM(item.quantity), 0) AS item_count
     FROM orders
     JOIN deliveries delivery ON delivery.order_id = orders.id
-    JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
-    JOIN delivery_zones zone ON zone.id = checkout.delivery_zone_id
+    LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
+    LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
+    JOIN delivery_zones zone ON zone.id = COALESCE(checkout.delivery_zone_id, subscription.delivery_zone_id)
     JOIN retail_locations location ON location.id = orders.source_retail_location_id
     LEFT JOIN order_items item ON item.order_id = orders.id
-    WHERE orders.status IN (${placeholders}) AND orders.created_at < ?
+    WHERE (orders.status IN (${placeholders}) OR (? = 1 AND orders.refunded_amount > 0 AND orders.refunded_amount < orders.total_amount))
+      AND orders.created_at < ?
     GROUP BY orders.id, delivery.id
     ORDER BY orders.created_at DESC
     LIMIT ?
-  `).bind(...statuses, before, limit).all();
+  `).bind(...statuses, includePartialRefunds ? 1 : 0, before, limit).all();
   const orders = (rows.results || []).map((row) => ({
     id: row.order_id,
     reference: publicOrderReference(row.order_id),
     orderStatus: row.order_status,
     createdAt: row.created_at,
     totalAmount: row.total_amount,
+    refundedAmount: row.refunded_amount,
     currency: row.currency,
     serviceZip: row.service_zip,
     deliveryId: row.delivery_id,
@@ -45,7 +49,8 @@ export async function listOperationsOrders(request, env, url) {
     scheduledAt: row.scheduled_at,
     deliveryDay: row.delivery_day,
     retailLocation: row.retail_location,
-    itemCount: row.item_count
+    itemCount: row.item_count,
+    orderSource: row.subscription_id ? (row.checkout_id ? "subscription_initial" : "subscription_renewal") : "one_time"
   }));
   return jsonResponse({ orders, nextBefore: orders.length === limit ? orders.at(-1).createdAt : null });
 }
@@ -60,8 +65,9 @@ export async function getOperationsOrder(request, env, orderId) {
       zone.locality, zone.delivery_day, zone.order_cutoff, location.display_name AS retail_location
     FROM orders
     JOIN deliveries delivery ON delivery.order_id = orders.id
-    JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
-    JOIN delivery_zones zone ON zone.id = checkout.delivery_zone_id
+    LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
+    LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
+    JOIN delivery_zones zone ON zone.id = COALESCE(checkout.delivery_zone_id, subscription.delivery_zone_id)
     JOIN retail_locations location ON location.id = orders.source_retail_location_id
     WHERE orders.id = ?
   `).bind(orderId).first();
@@ -91,6 +97,7 @@ export async function getOperationsOrder(request, env, orderId) {
     id: row.id,
     reference: publicOrderReference(row.id),
     status: row.status,
+    orderSource: row.subscription_id ? (row.checkout_id ? "subscription_initial" : "subscription_renewal") : "one_time",
     createdAt: row.created_at,
     recipient: { name: recipientName, email, phone },
     address: parseJson(addressText),
@@ -104,6 +111,7 @@ export async function getOperationsOrder(request, env, orderId) {
       deliveryAmount: row.delivery_amount,
       taxAmount: row.tax_amount,
       totalAmount: row.total_amount,
+      refundedAmount: row.refunded_amount,
       currency: row.currency
     },
     items: items.results || [],
@@ -140,8 +148,9 @@ export async function transitionDelivery(request, env, deliveryId) {
       location.status AS location_status, location.license_expires_at, location.delivery_permit_expires_at
     FROM deliveries delivery
     JOIN orders ON orders.id = delivery.order_id
-    JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
-    JOIN delivery_zones zone ON zone.id = checkout.delivery_zone_id
+    LEFT JOIN checkout_attempts checkout ON checkout.id = orders.checkout_id
+    LEFT JOIN subscriptions subscription ON subscription.id = orders.subscription_id
+    JOIN delivery_zones zone ON zone.id = COALESCE(checkout.delivery_zone_id, subscription.delivery_zone_id)
     JOIN retail_locations location ON location.id = orders.source_retail_location_id
     WHERE delivery.id = ?
   `).bind(deliveryId).first();

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="robots" content="noindex,nofollow,noarchive" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#0b1714" />
+    <meta name="description" content="Securely review and manage a Snooze Supply monthly renewal." />
+    <title>Manage monthly renewal | Snooze Supply</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body class="legal-page subscription-page">
+    <a class="skip-link" href="#subscription-content">Skip to renewal details</a>
+
+    <main class="subscription-shell" id="subscription-main" aria-busy="true">
+      <header class="subscription-masthead">
+        <a class="legal-back" href="./">&larr; Snooze Supply</a>
+        <div class="subscription-masthead__mark" aria-hidden="true">SS / CO</div>
+        <p class="kicker">Secure monthly management</p>
+        <h1>Your renewal, on your terms.</h1>
+        <p>Review the plan and latest order here. Billing changes, payment methods, and cancellation open in the processor-hosted portal.</p>
+      </header>
+
+      <section class="subscription-loading" id="subscription-loading" role="status">
+        <span class="subscription-loading__dot" aria-hidden="true"></span>
+        <p>Loading the server-confirmed renewal status&hellip;</p>
+      </section>
+
+      <section class="subscription-error" id="subscription-error" role="alert" hidden>
+        <p class="kicker">Link unavailable</p>
+        <h2 tabindex="-1">We could not open this renewal.</h2>
+        <p id="subscription-error-copy">Use the secure management link from your latest Snooze Supply email.</p>
+        <div class="subscription-actions">
+          <button class="button button--cream" id="subscription-retry" type="button">Try again</button>
+          <a class="text-button" href="./">Return to Snooze Supply</a>
+        </div>
+      </section>
+
+      <section class="subscription-content" id="subscription-content" hidden aria-labelledby="subscription-reference">
+        <div class="subscription-overview">
+          <div>
+            <p class="kicker">Monthly renewal</p>
+            <h2 id="subscription-reference">Renewal</h2>
+          </div>
+          <span class="subscription-status" id="subscription-status">Checking</span>
+        </div>
+
+        <div class="subscription-grid">
+          <article class="subscription-card">
+            <div class="subscription-card__heading">
+              <div><p class="kicker">Plan</p><h3>Renewal details</h3></div>
+              <button class="text-button text-button--dark" id="subscription-refresh" type="button">Refresh</button>
+            </div>
+            <dl class="subscription-facts">
+              <div><dt>Cadence</dt><dd id="subscription-cadence">Every 30 days</dd></div>
+              <div><dt>Next charge</dt><dd id="subscription-next-charge">Not scheduled</dd></div>
+              <div id="subscription-cancel-row" hidden><dt>Cancellation</dt><dd id="subscription-cancel-date"></dd></div>
+              <div><dt>Item subtotal</dt><dd id="subscription-subtotal">$0.00</dd></div>
+            </dl>
+            <ul class="subscription-items" id="subscription-items" aria-label="Renewal items"></ul>
+            <p class="subscription-fine-print">The route delivery fee and applicable tax are added to each renewal. No unattended delivery; a recipient 21+ must present valid government-issued photo ID at handoff.</p>
+          </article>
+
+          <article class="subscription-card subscription-card--order">
+            <p class="kicker">Latest order</p>
+            <div id="latest-order-empty">
+              <h3>No renewal order yet.</h3>
+              <p>Your first server-confirmed renewal will appear here after payment processing.</p>
+            </div>
+            <div id="latest-order-details" hidden>
+              <h3 id="latest-order-reference">Order</h3>
+              <dl class="subscription-facts">
+                <div><dt>Order status</dt><dd id="latest-order-status"></dd></div>
+                <div><dt>Delivery</dt><dd id="latest-delivery-status"></dd></div>
+                <div><dt>Scheduled</dt><dd id="latest-delivery-date"></dd></div>
+                <div><dt>Order total</dt><dd id="latest-order-total"></dd></div>
+              </dl>
+            </div>
+          </article>
+        </div>
+
+        <aside class="subscription-manage" aria-labelledby="manage-title">
+          <div>
+            <p class="kicker">Billing &amp; cancellation</p>
+            <h2 id="manage-title">Manage securely.</h2>
+            <p>Open the hosted portal to update the payment method, review invoices, or cancel before the next charge.</p>
+          </div>
+          <button class="button button--ink" id="subscription-portal" type="button">Open secure billing portal</button>
+          <p class="form-status" id="subscription-action-status" role="status"></p>
+        </aside>
+      </section>
+    </main>
+
+    <footer class="subscription-footer">
+      <p>Adults 21+ only. Nicotine is addictive. No health, safety, therapeutic, or cessation claims.</p>
+      <nav aria-label="Policies"><a href="./privacy.html">Privacy</a><a href="./terms.html#monthly-renewal">Monthly Renewal Terms</a></nav>
+    </footer>
+
+    <script type="module" src="./config.js"></script>
+    <script type="module" src="./subscription.js"></script>
+  </body>
+</html>

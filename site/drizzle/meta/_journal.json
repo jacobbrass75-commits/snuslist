@@ -50,6 +50,41 @@
       "when": 1785723671685,
       "tag": "0006_square_spot",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1785724719357,
+      "tag": "0007_sharp_post",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1785724860560,
+      "tag": "0008_glossy_electro",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1785725116833,
+      "tag": "0009_uneven_grandmaster",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1785726000000,
+      "tag": "0010_checkout_attempt_invariants",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1785726664539,
+      "tag": "0011_brainy_madame_hydra",
+      "breakpoints": true
     }
   ]
 }

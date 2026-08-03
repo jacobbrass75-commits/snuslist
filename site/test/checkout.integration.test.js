@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../worker/index.js";
-import { hmacText } from "../worker/lib.js";
+import { encryptText, hmacText, sha256 } from "../worker/lib.js";
 import { createMigratedD1 } from "./helpers/d1.js";
 
 const ORIGIN = "https://shop.example.com";
@@ -14,6 +14,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const env = {
     DB: db,
     LIVE_CHECKOUT_ENABLED: "true",
+    PROMOTIONS_ENABLED: "true",
     PAYMENT_PROVIDER: "stripe",
     PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
     PAYMENT_WEBHOOK_SECRET: "whsec_checkout_integration",
@@ -44,6 +45,20 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   context.after(() => {
     globalThis.fetch = originalFetch;
     native.close();
+  });
+
+  const storefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
+  assert.equal(storefrontResponse.status, 200);
+  const storefront = await storefrontResponse.json();
+  assert.equal(storefront.commerce.available, true);
+  assert.deepEqual(storefront.products[0].offer, {
+    id: "promotion_bogo_1",
+    code: "BOGO-RARE-MINT",
+    label: "Buy one Rare Mint, get one",
+    eligibleSku: "SKU-1",
+    requiredQuantity: 2,
+    priority: 100,
+    kind: "bogo"
   });
 
   const flowResponse = await callApi(worker, env, "/api/v1/checkout/flows", { method: "POST", body: {} });
@@ -123,6 +138,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(checkoutResponse.status, 201, checkoutText);
   const checkout = JSON.parse(checkoutText);
   assert.equal(checkout.url, "https://checkout.stripe.com/c/pay/cs_test_checkout123");
+  assert.equal(providerState.couponRef, "BOGO_RARE_MINT");
+  assert.equal(providerState.offerValidated, true);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
 
   const stripeEvent = JSON.stringify({
@@ -150,6 +167,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(duplicateWebhook.status, 200);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 1);
   assert.equal(native.prepare("SELECT status FROM checkout_attempts").get().status, "paid");
+  const appliedPromotion = native.prepare("SELECT promotion_id, promotion_code, discount_amount FROM checkout_attempts").get();
+  assert.equal(appliedPromotion.promotion_id, "promotion_bogo_1");
+  assert.equal(appliedPromotion.promotion_code, "BOGO-RARE-MINT");
+  assert.equal(appliedPromotion.discount_amount, 1000);
   assert.equal(native.prepare("SELECT status FROM inventory_reservations").get().status, "consumed");
   assert.equal(native.prepare("SELECT payload_cipher FROM verification_grants WHERE kind = 'delivery'").get().payload_cipher, null);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM fulfillment_claims").get().count, 1);
@@ -161,7 +182,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const customerConfirmation = providerState.emails.find((email) => email.template === "snooze-order-confirmation");
   assert.equal(customerConfirmation.email, "ada@example.com");
   assert.equal(customerConfirmation.items[0].quantity, 2);
-  assert.equal(customerConfirmation.totals.totalAmount, 2720);
+  assert.equal(customerConfirmation.totals.totalAmount, 1720);
   const operatorAlert = providerState.emails.find((email) => email.template === "snooze-operator-new-order");
   assert.equal(operatorAlert.email, "operations@example.com");
   assert.equal(operatorAlert.serviceZip, "80202");
@@ -172,7 +193,8 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(order.paymentStatus, "confirmed");
   assert.equal(order.orderStatus, "paid_pending_review");
   assert.equal(order.deliveryStatus, "pending");
-  assert.equal(order.totals.totalAmount, 2720);
+  assert.equal(order.totals.discountAmount, 1000);
+  assert.equal(order.totals.totalAmount, 1720);
   assert.equal(order.items[0].quantity, 2);
 
   const unauthorizedOperations = await callApi(worker, env, "/api/v1/internal/orders", { method: "GET" });
@@ -235,24 +257,386 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   );
   const deliveredOrderResponse = await callApi(worker, env, `/api/v1/orders/status?session_id=${encodeURIComponent("cs_test_checkout123")}`, { method: "GET", cookie });
   assert.equal((await deliveredOrderResponse.json()).orderStatus, "delivered");
+
+  const partialRefundEvent = JSON.stringify({
+    id: "evt_partialrefund123",
+    type: "charge.refunded",
+    livemode: false,
+    data: {
+      object: {
+        id: "ch_partialrefund123",
+        payment_intent: "pi_checkout123",
+        amount: 1720,
+        amount_refunded: 500,
+        refunded: false,
+        currency: "usd"
+      }
+    }
+  });
+  const partialRefund = await signedStripeRequest(worker, env, partialRefundEvent);
+  assert.equal(partialRefund.status, 200, await partialRefund.clone().text());
+  const partiallyRefundedOrder = native.prepare("SELECT status, refunded_amount FROM orders WHERE id = ?").get(orderId);
+  assert.equal(partiallyRefundedOrder.status, "delivered");
+  assert.equal(partiallyRefundedOrder.refunded_amount, 500);
+  assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(deliveryId).status, "delivered");
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts").get().status, "paid");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.partial_refund'").get(orderId).count, 1);
+
+  const fullRefundEvent = JSON.stringify({
+    id: "evt_fullrefund123",
+    type: "charge.refunded",
+    livemode: false,
+    data: {
+      object: {
+        id: "ch_fullrefund123",
+        payment_intent: "pi_checkout123",
+        amount: 1720,
+        amount_refunded: 1720,
+        refunded: true,
+        currency: "usd"
+      }
+    }
+  });
+  const fullRefund = await signedStripeRequest(worker, env, fullRefundEvent);
+  assert.equal(fullRefund.status, 200, await fullRefund.clone().text());
+  const fullyRefundedOrder = native.prepare("SELECT status, refunded_amount FROM orders WHERE id = ?").get(orderId);
+  assert.equal(fullyRefundedOrder.status, "refunded");
+  assert.equal(fullyRefundedOrder.refunded_amount, 1720);
+  assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(deliveryId).status, "delivered");
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts").get().status, "refunded");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.refunded'").get(orderId).count, 1);
+
+  const stalePartialRefundEvent = JSON.stringify({
+    id: "evt_stalepartialrefund123",
+    type: "charge.refunded",
+    livemode: false,
+    data: {
+      object: {
+        id: "ch_stalepartialrefund123",
+        payment_intent: "pi_checkout123",
+        amount: 1720,
+        amount_refunded: 500,
+        refunded: false,
+        currency: "usd"
+      }
+    }
+  });
+  const stalePartialRefund = await signedStripeRequest(worker, env, stalePartialRefundEvent);
+  assert.equal(stalePartialRefund.status, 200, await stalePartialRefund.clone().text());
+  const preservedFullRefund = native.prepare("SELECT status, refunded_amount FROM orders WHERE id = ?").get(orderId);
+  assert.equal(preservedFullRefund.status, "refunded");
+  assert.equal(preservedFullRefund.refunded_amount, 1720);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'order.refund_snapshot_ignored'").get(orderId).count, 1);
 });
+
+test("Stripe webhook leases and exhausted attempts remain retryable and escalate once", async (context) => {
+  const { db, native } = createMigratedD1();
+  const encodedKey = Buffer.alloc(32, 23).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url) === env.EMAIL_PROVIDER_ENDPOINT) return Response.json({ queued: true });
+    throw new Error(`Unexpected provider request: ${url}`);
+  };
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const leaseEvent = JSON.stringify({
+    id: "evt_lease123",
+    type: "checkout.session.completed",
+    livemode: false,
+    data: { object: { id: "cs_test_lease123" } }
+  });
+  native.prepare(`
+    INSERT INTO payment_events (
+      provider, event_id, event_type, object_ref, livemode, payload_hash, status, received_at, attempts, last_attempt_at
+    ) VALUES ('stripe', 'evt_lease123', 'checkout.session.completed', 'cs_test_lease123', 0, ?, 'processing', ?, 1, ?)
+  `).run(await sha256(leaseEvent), Date.now(), Date.now());
+  const leaseResponse = await signedStripeRequest(worker, env, leaseEvent);
+  assert.equal(leaseResponse.status, 503);
+  assert.equal((await leaseResponse.json()).error, "webhook_processing_pending");
+  assert.equal(native.prepare("SELECT status FROM payment_events WHERE event_id = 'evt_lease123'").get().status, "processing");
+
+  const exhaustedEvent = JSON.stringify({
+    id: "evt_exhausted123",
+    type: "checkout.session.completed",
+    livemode: false,
+    data: { object: { id: "cs_test_exhausted123" } }
+  });
+  native.prepare(`
+    INSERT INTO payment_events (
+      provider, event_id, event_type, object_ref, livemode, payload_hash, status, received_at, attempts, last_attempt_at, error_code
+    ) VALUES ('stripe', 'evt_exhausted123', 'checkout.session.completed', 'cs_test_exhausted123', 0, ?, 'failed', ?, 24, ?, 'processing_failed')
+  `).run(await sha256(exhaustedEvent), Date.now(), Date.now());
+  const pendingTasks = [];
+  const exhaustedResponse = await signedStripeRequest(worker, env, exhaustedEvent, pendingTasks);
+  assert.equal(exhaustedResponse.status, 503);
+  assert.equal((await exhaustedResponse.json()).error, "webhook_attempts_exhausted");
+  await Promise.all(pendingTasks);
+  const exhaustedRow = native.prepare("SELECT status, attempts, error_code FROM payment_events WHERE event_id = 'evt_exhausted123'").get();
+  assert.equal(exhaustedRow.status, "failed");
+  assert.equal(exhaustedRow.attempts, 24);
+  assert.equal(exhaustedRow.error_code, "webhook_attempts_exhausted");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'payment.webhook_attempts_exhausted'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_exhausted123'").get().count, 1);
+
+  const replay = await signedStripeRequest(worker, env, exhaustedEvent);
+  assert.equal(replay.status, 503);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'payment.webhook_attempts_exhausted'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM commerce_outbox WHERE subject_ref = 'payment-event:evt_exhausted123'").get().count, 1);
+});
+
+test("maintenance converts a paid expiring Checkout into an ops-visible non-routable exception", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 29).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "paid123");
+  const providerState = { emails: [] };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = expiryProviderFetch(providerState, seeded, "paid");
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const maintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(maintenance.status, 200, await maintenance.clone().text());
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "paid_exception");
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "consumed");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
+  const exceptionOrder = native.prepare(`
+    SELECT id, status, provider_payment_ref, subtotal_amount, delivery_amount, tax_amount, total_amount
+    FROM orders WHERE checkout_id = ?
+  `).get(seeded.checkoutId);
+  assert.equal(exceptionOrder.status, "paid_exception");
+  assert.equal(exceptionOrder.provider_payment_ref, "pi_paid123");
+  assert.deepEqual(
+    {
+      subtotal_amount: exceptionOrder.subtotal_amount,
+      delivery_amount: exceptionOrder.delivery_amount,
+      tax_amount: exceptionOrder.tax_amount,
+      total_amount: exceptionOrder.total_amount
+    },
+    { subtotal_amount: 2000, delivery_amount: 500, tax_amount: 200, total_amount: 2700 }
+  );
+  const exceptionDelivery = native.prepare("SELECT status, failed_reason FROM deliveries WHERE order_id = ?").get(exceptionOrder.id);
+  assert.equal(exceptionDelivery.status, "cancelled");
+  assert.equal(exceptionDelivery.failed_reason, "payment_confirmed_during_expiry_reconciliation");
+  assert.equal(native.prepare("SELECT quantity FROM order_items WHERE order_id = ?").get(exceptionOrder.id).quantity, 2);
+
+  const ops = await callApi(worker, env, "/api/v1/internal/orders?status=paid_exception", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` }
+  });
+  assert.equal(ops.status, 200, await ops.clone().text());
+  assert.equal((await ops.json()).orders[0].id, exceptionOrder.id);
+
+  const delayedEvent = JSON.stringify({
+    id: "evt_delayedpaid123",
+    type: "checkout.session.completed",
+    livemode: false,
+    data: { object: { id: seeded.sessionId } }
+  });
+  const delayedWebhook = await signedStripeRequest(worker, env, delayedEvent);
+  assert.equal(delayedWebhook.status, 200, await delayedWebhook.clone().text());
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 1);
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "consumed");
+});
+
+test("maintenance releases stock only after Stripe confirms an unpaid session is expired", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  seedCommerce(native, now);
+  const encodedKey = Buffer.alloc(32, 31).toString("base64");
+  const env = lifecycleEnv(db, encodedKey);
+  const seeded = await seedCreatedCheckout(native, encodedKey, now, "unpaid123");
+  const providerState = { emails: [] };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url) === env.EMAIL_PROVIDER_ENDPOINT) return Response.json({ queued: true });
+    throw new Error("Stripe unavailable");
+  };
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const unavailableMaintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(unavailableMaintenance.status, 200, await unavailableMaintenance.clone().text());
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "created");
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "reserved");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
+
+  globalThis.fetch = expiryProviderFetch(providerState, seeded, "unpaid");
+  const maintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(maintenance.status, 200, await maintenance.clone().text());
+  assert.equal(providerState.expired, true);
+  assert.equal(native.prepare("SELECT status FROM checkout_attempts WHERE id = ?").get(seeded.checkoutId).status, "expired");
+  assert.equal(native.prepare("SELECT status FROM inventory_reservations WHERE checkout_id = ?").get(seeded.checkoutId).status, "expired");
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders WHERE checkout_id = ?").get(seeded.checkoutId).count, 0);
+});
+
+function lifecycleEnv(db, encodedKey) {
+  return {
+    DB: db,
+    PAYMENT_PROVIDER: "stripe",
+    PAYMENT_PROVIDER_SECRET: "sk_test_not_real",
+    PAYMENT_WEBHOOK_SECRET: "whsec_checkout_integration",
+    PAYMENT_EXPECT_LIVEMODE: "false",
+    PII_ENCRYPTION_KEY: encodedKey,
+    PII_KEY_VERSION: "1",
+    RATE_LIMIT_HMAC_KEY: encodedKey,
+    MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
+    OPS_API_TOKEN: "operations-token-at-least-32-bytes",
+    EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
+    EMAIL_PROVIDER_TOKEN: "email-provider-secret",
+    OPERATIONS_EMAIL: "operations@example.com",
+    PUBLIC_ORIGIN: ORIGIN
+  };
+}
+
+async function seedCreatedCheckout(database, encodedKey, now, suffix) {
+  const flowId = crypto.randomUUID();
+  const ageGrantId = crypto.randomUUID();
+  const deliveryGrantId = crypto.randomUUID();
+  const checkoutId = crypto.randomUUID();
+  const sessionId = `cs_test_${suffix}`;
+  const expiresAt = now - 30 * 60 * 1000;
+  const grantExpiresAt = now + 60 * 60 * 1000;
+  const delivery = {
+    recipientName: "Ada Lovelace",
+    email: "ada@example.com",
+    phone: "+13035550199",
+    address: {
+      line1: "123 Main Street",
+      line2: "4B",
+      city: "Denver",
+      state: "CO",
+      postalCode: "80202",
+      country: "US"
+    }
+  };
+  const encrypted = await encryptText(JSON.stringify(delivery), encodedKey, `${flowId}:${deliveryGrantId}:delivery`);
+  database.prepare(`
+    INSERT INTO checkout_flows (id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
+    VALUES (?, ?, 'checkout_created', ?, ?, ?)
+  `).run(flowId, `cookie-${suffix}`, now - 60 * 60 * 1000, now, grantExpiresAt);
+  database.prepare(`
+    INSERT INTO verification_grants (
+      id, flow_id, kind, provider, provider_ref, status, verified_at, expires_at
+    ) VALUES (?, ?, 'age', 'age-test', ?, 'verified', ?, ?)
+  `).run(ageGrantId, flowId, `age_${suffix}`, now - 60 * 60 * 1000, grantExpiresAt);
+  database.prepare(`
+    INSERT INTO verification_grants (
+      id, flow_id, kind, provider, provider_ref, status, zone_id, payload_key_version,
+      payload_cipher, payload_iv, verified_at, expires_at
+    ) VALUES (?, ?, 'delivery', 'address-test', ?, 'verified', 'zone_1', 1, ?, ?, ?, ?)
+  `).run(deliveryGrantId, flowId, `delivery_${suffix}`, encrypted.cipher, encrypted.iv, now - 60 * 60 * 1000, grantExpiresAt);
+  database.prepare(`
+    INSERT INTO checkout_attempts (
+      id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, retail_location_id,
+      idempotency_hash, request_fingerprint, payment_provider, provider_session_id, provider_session_url,
+      provider_customer_ref, status, mode, subtotal_amount, discount_amount, delivery_amount,
+      tax_amount, total_amount, currency, privacy_policy_version, terms_version, created_at, updated_at, expires_at
+    ) VALUES (?, ?, ?, ?, 'zone_1', 'location_1', ?, ?, 'stripe', ?, ?, ?, 'created', 'one_time',
+      2000, 0, 500, 0, 2500, 'usd', 'privacy-2026-08-02', 'terms-2026-08-02', ?, ?, ?)
+  `).run(
+    checkoutId, flowId, ageGrantId, deliveryGrantId, `idem-${suffix}`, `fingerprint-${suffix}`,
+    sessionId, `https://checkout.stripe.com/c/pay/${sessionId}`, `cus_${suffix}`,
+    now - 60 * 60 * 1000, now - 60 * 60 * 1000, expiresAt
+  );
+  database.prepare(`
+    INSERT INTO checkout_lines (checkout_id, sku, quantity, unit_amount, price_ref)
+    VALUES (?, 'SKU-1', 2, 1000, 'price_123ABC')
+  `).run(checkoutId);
+  database.prepare(`
+    INSERT INTO inventory_reservations (id, checkout_id, lot_id, quantity, status, created_at, expires_at)
+    VALUES (?, ?, 'lot_1', 2, 'reserved', ?, ?)
+  `).run(crypto.randomUUID(), checkoutId, now - 60 * 60 * 1000, now - 1);
+  return { checkoutId, flowId, sessionId, customerRef: `cus_${suffix}` };
+}
+
+function expiryProviderFetch(state, seeded, paymentState) {
+  const session = (status, paymentStatus) => ({
+    id: seeded.sessionId,
+    client_reference_id: seeded.checkoutId,
+    metadata: { checkout_id: seeded.checkoutId, flow_id: seeded.flowId },
+    customer: seeded.customerRef,
+    customer_details: { email: "ada@example.com" },
+    payment_intent: paymentStatus === "paid" ? `pi_${seeded.sessionId.replace(/^cs_test_/, "")}` : null,
+    payment_status: paymentStatus,
+    mode: "payment",
+    status,
+    livemode: false,
+    automatic_tax: { enabled: true, status: "complete" },
+    currency: "usd",
+    amount_subtotal: 2500,
+    amount_total: 2700,
+    total_details: { amount_discount: 0, amount_tax: 200 }
+  });
+  return async (url, options = {}) => {
+    const target = String(url);
+    if (target === "https://email.example.test/send") {
+      state.emails.push(JSON.parse(options.body));
+      return Response.json({ queued: true });
+    }
+    if (target.endsWith(`/v1/checkout/sessions/${seeded.sessionId}`) && options.method === "GET") {
+      return Response.json(paymentState === "paid" ? session("complete", "paid") : session("open", "unpaid"));
+    }
+    if (target.endsWith(`/v1/checkout/sessions/${seeded.sessionId}/expire`) && options.method === "POST") {
+      state.expired = true;
+      return Response.json(session("expired", "unpaid"));
+    }
+    throw new Error(`Unexpected provider request: ${options.method || "GET"} ${target}`);
+  };
+}
+
+async function signedStripeRequest(targetWorker, env, payload, pendingTasks) {
+  return targetWorker.fetch(new Request(`${ORIGIN}/api/v1/webhooks/stripe`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Stripe-Signature": await timedSignature(payload, env.PAYMENT_WEBHOOK_SECRET)
+    },
+    body: payload
+  }), env, testContext(pendingTasks));
+}
 
 function seedCommerce(database, now) {
   const through = now + 45 * 24 * 60 * 60 * 1000;
   database.prepare(`
     UPDATE site_settings
-    SET privacy_policy_version = 'privacy-2026-08-02', terms_version = 'terms-2026-08-02', updated_at = ?
+    SET privacy_policy_version = 'privacy-2026-08-02', terms_version = 'terms-2026-08-02',
+      subscription_terms_version = 'subscription-2026-08-03', updated_at = ?
     WHERE id = 1
   `).run(now);
   database.prepare(`
     INSERT INTO retail_locations VALUES ('location_1', 'Snooze Supply', 'active', 'license_ref', ?, 'permit_ref', ?, ?, ?)
   `).run(through, through, now, now);
   database.prepare(`
-    INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?)
+    INSERT INTO delivery_zones VALUES ('zone_1', 'location_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, ?, ?, ?, ?, 'price_deliveryMonthly')
   `).run(now - 1000, through, now, now);
   const controls = [
     "processor_approval", "state_retail_license", "delivery_permit", "exact_sku_catalog",
-    "tax_configuration", "age_verification", "service_zone"
+    "tax_configuration", "age_verification", "service_zone", "promotion_approval", "subscription_approval"
   ];
   const insertControl = database.prepare(`
     INSERT INTO compliance_controls (control, approved, jurisdiction, evidence_ref, approved_at, expires_at, last_reviewed_at, updated_at)
@@ -269,8 +653,33 @@ function seedCommerce(database, now) {
     INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'one_time', 'price_123ABC', 1000, 'usd', NULL, 1, ?, ?)
   `).run(now, now);
   database.prepare(`
+    INSERT INTO catalog_prices VALUES ('SKU-1', 'stripe', 'subscription', 'price_recurringABC', 900, 'usd', NULL, 1, ?, ?)
+  `).run(now, now);
+  database.prepare(`
     INSERT INTO inventory_lots VALUES ('lot_1', 'SKU-1', 'LOT-1', 'invoice_ref', 10, 10, ?, ?, ?, ?)
   `).run(now, through, now, now);
+  database.prepare(`
+    INSERT INTO promotions (
+      id, code, kind, configuration_json, status, starts_at, ends_at,
+      compliance_evidence_ref, created_at, updated_at
+    ) VALUES (?, ?, 'fixed_bundle', ?, 'active', ?, ?, ?, ?, ?)
+  `).run(
+    "promotion_bogo_1",
+    "BOGO-RARE-MINT",
+    JSON.stringify({
+      label: "Buy one Rare Mint, get one",
+      eligibleSku: "SKU-1",
+      buyQuantity: 1,
+      freeQuantity: 1,
+      stripeCouponRef: "BOGO_RARE_MINT",
+      priority: 100
+    }),
+    now - 1000,
+    through,
+    "promotion_evidence_ref",
+    now,
+    now
+  );
 }
 
 function providerFetch(state, now) {
@@ -293,6 +702,29 @@ function providerFetch(state, now) {
       state.emails.push(JSON.parse(options.body));
       return Response.json({ queued: true });
     }
+    if (target.endsWith("/v1/coupons/BOGO_RARE_MINT")) {
+      state.offerValidated = true;
+      return Response.json({
+        id: "BOGO_RARE_MINT",
+        valid: true,
+        duration: "once",
+        currency: "usd",
+        amount_off: 1000,
+        percent_off: null,
+        applies_to: { products: ["prod_rareMint"] }
+      });
+    }
+    if (target.endsWith("/v1/prices/price_123ABC")) {
+      return Response.json({
+        id: "price_123ABC",
+        active: true,
+        currency: "usd",
+        type: "one_time",
+        recurring: null,
+        unit_amount: 1000,
+        product: "prod_rareMint"
+      });
+    }
     if (target.endsWith("/v1/customers")) {
       const form = new URLSearchParams(options.body);
       state.checkoutId = form.get("metadata[checkout_id]");
@@ -303,6 +735,7 @@ function providerFetch(state, now) {
       const form = new URLSearchParams(options.body);
       state.checkoutId = form.get("metadata[checkout_id]");
       state.flowId = form.get("metadata[flow_id]");
+      state.couponRef = form.get("discounts[0][coupon]");
       return Response.json({
         id: "cs_test_checkout123",
         url: "https://checkout.stripe.com/c/pay/cs_test_checkout123",
@@ -325,8 +758,8 @@ function providerFetch(state, now) {
         automatic_tax: { enabled: true, status: "complete" },
         currency: "usd",
         amount_subtotal: 2500,
-        amount_total: 2720,
-        total_details: { amount_discount: 0, amount_tax: 220 }
+        amount_total: 1720,
+        total_details: { amount_discount: 1000, amount_tax: 220 }
       });
     }
     throw new Error(`Unexpected provider request: ${options.method || "GET"} ${target}`);

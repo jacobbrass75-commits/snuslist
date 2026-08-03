@@ -1,4 +1,12 @@
-import { createStripeSession, expireStripeSession, retrieveStripeSession } from "./stripe.js";
+import {
+  createStripePortalSession,
+  createStripeSession,
+  expireStripeSession,
+  pauseStripeSubscriptionCollection,
+  retrieveStripeInvoice,
+  retrieveStripeSession,
+  retrieveStripeSubscription
+} from "./stripe.js";
 
 export function paymentAdapter(env) {
   if (env.PAYMENT_PROVIDER !== "stripe") throw unavailable();
@@ -6,6 +14,10 @@ export function paymentAdapter(env) {
     provider: "stripe",
     createSession: (input) => createStripeSession(input, env),
     retrieveSession: (sessionId) => retrieveStripeSession(sessionId, env),
+    retrieveInvoice: (invoiceId) => retrieveStripeInvoice(invoiceId, env),
+    retrieveSubscription: (subscriptionId) => retrieveStripeSubscription(subscriptionId, env),
+    pauseSubscriptionCollection: (input) => pauseStripeSubscriptionCollection(input, env),
+    createPortalSession: (input) => createStripePortalSession(input, env),
     expireSession: (sessionId) => expireStripeSession(sessionId, env)
   };
 }

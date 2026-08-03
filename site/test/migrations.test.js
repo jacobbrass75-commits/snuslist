@@ -1,15 +1,248 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createMigratedD1 } from "./helpers/d1.js";
+import { applyD1Migrations, createMigratedD1 } from "./helpers/d1.js";
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 7);
+  assert.equal(migrations.length, 12);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 26);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 29);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
+  database.close();
+});
+
+test("subscription migration preserves a historical order, item, and delivery with foreign keys enforced", () => {
+  const { native: database } = createMigratedD1({ through: "0007_sharp_post.sql" });
+  database.exec(`
+    INSERT INTO retail_locations VALUES ('loc_history', 'Snooze Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
+    INSERT INTO delivery_zones (
+      id, retail_location_id, postal_code, locality, zone_version, status, delivery_day, order_cutoff,
+      delivery_fee_amount, effective_at, expires_at, created_at, updated_at
+    ) VALUES ('zone_history', 'loc_history', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1);
+    INSERT INTO catalog_skus VALUES (
+      'SKU-HISTORY', 'Historic Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
+      'authority_ref', 1, 9999999999999, 'distributor_sku', 'txcd_123', 1, 1
+    );
+    INSERT INTO catalog_prices VALUES ('SKU-HISTORY', 'stripe', 'one_time', 'price_historyABC', 1000, 'usd', NULL, 1, 1, 1);
+    INSERT INTO inventory_lots VALUES ('lot_history', 'SKU-HISTORY', 'LOT-H', 'invoice_ref', 10, 9, 1, 9999999999999, 1, 1);
+    INSERT INTO checkout_flows VALUES ('11111111-1111-4111-8111-222222222222', 'cookie_hash_history', 'closed', 1, 1, 9999999999999);
+    INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, verified_at, expires_at, consumed_at)
+      VALUES ('age_history', '11111111-1111-4111-8111-222222222222', 'age', 'age-provider', 'age_ref_history', 'consumed', 1, 9999999999999, 2);
+    INSERT INTO verification_grants (id, flow_id, kind, provider, provider_ref, status, zone_id, verified_at, expires_at, consumed_at)
+      VALUES ('delivery_history', '11111111-1111-4111-8111-222222222222', 'delivery', 'address-provider', 'delivery_ref_history', 'consumed', 'zone_history', 1, 9999999999999, 2);
+    INSERT INTO checkout_attempts (
+      id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, retail_location_id,
+      idempotency_hash, request_fingerprint, payment_provider, provider_session_id, provider_payment_ref,
+      status, mode, subtotal_amount, discount_amount, delivery_amount, tax_amount, total_amount, currency,
+      privacy_policy_version, terms_version, created_at, updated_at, expires_at
+    ) VALUES (
+      'checkout_history', '11111111-1111-4111-8111-222222222222', 'age_history', 'delivery_history', 'zone_history', 'loc_history',
+      'idem_hash_history', 'fingerprint_history', 'stripe', 'cs_test_history123', 'pi_history123',
+      'paid', 'one_time', 1000, 0, 500, 100, 1600, 'usd',
+      'privacy-2026-08-02', 'terms-2026-08-02', 1, 2, 9999999999999
+    );
+    INSERT INTO orders (
+      id, checkout_id, payment_provider, provider_payment_ref, recipient_name_cipher, recipient_name_iv,
+      customer_email_cipher, customer_email_iv, customer_phone_cipher, customer_phone_iv,
+      delivery_address_cipher, delivery_address_iv, pii_key_version, service_zip, age_verification_ref,
+      source_retail_location_id, status, subtotal_amount, discount_amount, delivery_amount, tax_amount,
+      total_amount, currency, privacy_policy_version, terms_version, created_at, updated_at, retention_delete_at
+    ) VALUES (
+      'order_history', 'checkout_history', 'stripe', 'pi_history123', 'name_cipher', 'name_iv',
+      'email_cipher', 'email_iv', 'phone_cipher', 'phone_iv', 'address_cipher', 'address_iv', 1,
+      '80202', 'age_ref_history', 'loc_history', 'paid_pending_review', 1000, 0, 500, 100, 1600,
+      'usd', 'privacy-2026-08-02', 'terms-2026-08-02', 1, 2, 9999999999999
+    );
+    INSERT INTO order_items VALUES ('order_history', 'SKU-HISTORY', 'Historic Mint', 1, 1000, 'lot_history');
+    INSERT INTO deliveries (
+      id, order_id, invoice_number, order_received_at, status, delivery_address_cipher, delivery_address_iv,
+      pii_key_version, created_at, updated_at, retention_delete_at
+    ) VALUES ('delivery_record_history', 'order_history', 'SS-HISTORY', 1, 'pending', 'address_cipher', 'address_iv', 1, 1, 2, 9999999999999);
+  `);
+
+  assert.deepEqual(applyD1Migrations(database, { after: "0007_sharp_post.sql" }), [
+    "0008_glossy_electro.sql", "0009_uneven_grandmaster.sql", "0010_checkout_attempt_invariants.sql",
+    "0011_brainy_madame_hydra.sql"
+  ]);
+  assert.deepEqual({ ...database.prepare(`
+    SELECT checkout_id, subscription_id, provider_invoice_ref, status, total_amount FROM orders WHERE id = 'order_history'
+  `).get() }, {
+    checkout_id: "checkout_history", subscription_id: null, provider_invoice_ref: null,
+    status: "paid_pending_review", total_amount: 1600
+  });
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM order_items WHERE order_id = 'order_history'").get().count, 1);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM deliveries WHERE order_id = 'order_history'").get().count, 1);
+  assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
+  assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  database.exec(`
+    UPDATE deliveries SET status = 'scheduled', assigned_employee_ref = 'driver-history', scheduled_at = 1000, updated_at = 3
+    WHERE id = 'delivery_record_history'
+  `);
+  assert.equal(database.prepare("SELECT status FROM orders WHERE id = 'order_history'").get().status, "scheduled");
+  database.close();
+});
+
+test("checkout invariant migration preserves valid populated attempts and rejects invalid direct SQL", () => {
+  const { native: database } = createMigratedD1({ through: "0009_uneven_grandmaster.sql" });
+  seedCheckoutInvariantBase(database);
+  seedCheckoutFlow(database, "promo");
+  seedCheckoutFlow(database, "monthly");
+  insertCheckoutAttempt(database, {
+    id: "checkout_promo",
+    suffix: "promo",
+    mode: "one_time",
+    promotionId: "promotion_1",
+    promotionCode: "WELCOME-10",
+    promotionCouponRef: "coupon_welcome10",
+    promotionConfigDigest: "digest_welcome10",
+    subtotalAmount: 1000,
+    discountAmount: 100,
+    deliveryAmount: 500,
+    taxAmount: 100,
+    totalAmount: 1500
+  });
+  insertCheckoutAttempt(database, {
+    id: "checkout_monthly",
+    suffix: "monthly",
+    mode: "subscription",
+    recurringConsentAt: 10,
+    subscriptionTermsVersion: "subscription-v1",
+    subtotalAmount: 900,
+    discountAmount: 0,
+    deliveryAmount: 500,
+    taxAmount: 90,
+    totalAmount: 1490
+  });
+
+  assert.deepEqual(applyD1Migrations(database, { after: "0009_uneven_grandmaster.sql", through: "0010_checkout_attempt_invariants.sql" }), [
+    "0010_checkout_attempt_invariants.sql"
+  ]);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM checkout_attempts").get().count, 2);
+  assert.deepEqual({ ...database.prepare(`
+    SELECT mode, promotion_id, promotion_code, promotion_coupon_ref, promotion_config_digest,
+      recurring_consent_at, subscription_terms_version, discount_amount
+    FROM checkout_attempts WHERE id = 'checkout_promo'
+  `).get() }, {
+    mode: "one_time",
+    promotion_id: "promotion_1",
+    promotion_code: "WELCOME-10",
+    promotion_coupon_ref: "coupon_welcome10",
+    promotion_config_digest: "digest_welcome10",
+    recurring_consent_at: null,
+    subscription_terms_version: null,
+    discount_amount: 100
+  });
+  assert.deepEqual({ ...database.prepare(`
+    SELECT mode, promotion_id, recurring_consent_at, subscription_terms_version, discount_amount
+    FROM checkout_attempts WHERE id = 'checkout_monthly'
+  `).get() }, {
+    mode: "subscription",
+    promotion_id: null,
+    recurring_consent_at: 10,
+    subscription_terms_version: "subscription-v1",
+    discount_amount: 0
+  });
+  assert.equal(database.prepare(`
+    SELECT COUNT(*) AS count FROM sqlite_master
+    WHERE type = 'trigger' AND name LIKE 'trg_checkout_%'
+  `).get().count, 4);
+
+  assert.throws(
+    () => database.exec("UPDATE checkout_attempts SET recurring_consent_at = NULL WHERE id = 'checkout_monthly'"),
+    /checkout_subscription_consent_invalid/
+  );
+  assert.throws(
+    () => database.exec("UPDATE checkout_attempts SET subscription_terms_version = '   ' WHERE id = 'checkout_monthly'"),
+    /checkout_subscription_consent_invalid/
+  );
+  assert.throws(
+    () => database.exec(`
+      UPDATE checkout_attempts
+      SET promotion_id = 'promotion_monthly', promotion_code = 'MONTHLY',
+        promotion_coupon_ref = 'coupon_monthly', promotion_config_digest = 'digest_monthly',
+        discount_amount = 100, total_amount = 1390
+      WHERE id = 'checkout_monthly'
+    `),
+    /checkout_promotion_snapshot_invalid/
+  );
+  assert.throws(
+    () => database.exec("UPDATE checkout_attempts SET promotion_coupon_ref = NULL WHERE id = 'checkout_promo'"),
+    /checkout_promotion_snapshot_invalid/
+  );
+  assert.throws(
+    () => database.exec(`
+      UPDATE checkout_attempts
+      SET promotion_id = NULL, promotion_code = NULL, promotion_coupon_ref = NULL, promotion_config_digest = NULL
+      WHERE id = 'checkout_promo'
+    `),
+    /checkout_promotion_snapshot_invalid/
+  );
+  assert.throws(
+    () => database.exec(`
+      UPDATE checkout_attempts
+      SET recurring_consent_at = 11, subscription_terms_version = 'subscription-v1'
+      WHERE id = 'checkout_promo'
+    `),
+    /checkout_subscription_consent_invalid/
+  );
+
+  seedCheckoutFlow(database, "invalid");
+  assert.throws(() => insertCheckoutAttempt(database, {
+    id: "checkout_invalid",
+    suffix: "invalid",
+    mode: "subscription",
+    subtotalAmount: 900,
+    discountAmount: 0,
+    deliveryAmount: 500,
+    taxAmount: 90,
+    totalAmount: 1490
+  }), /checkout_subscription_consent_invalid/);
+
+  database.exec(`
+    UPDATE checkout_attempts
+    SET promotion_id = 'promotion_2', promotion_code = 'WELCOME-20',
+      promotion_coupon_ref = 'coupon_welcome20', promotion_config_digest = 'digest_welcome20',
+      discount_amount = 200, total_amount = 1400
+    WHERE id = 'checkout_promo'
+  `);
+  database.exec(`
+    UPDATE checkout_attempts SET subscription_terms_version = 'subscription-v2'
+    WHERE id = 'checkout_monthly'
+  `);
+  assert.equal(database.prepare("SELECT promotion_code FROM checkout_attempts WHERE id = 'checkout_promo'").get().promotion_code, "WELCOME-20");
+  assert.equal(database.prepare("SELECT subscription_terms_version FROM checkout_attempts WHERE id = 'checkout_monthly'").get().subscription_terms_version, "subscription-v2");
+  assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
+  assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  database.close();
+});
+
+test("checkout invariant migration refuses populated legacy rows that cannot be enforced safely", () => {
+  const { native: database } = createMigratedD1({ through: "0009_uneven_grandmaster.sql" });
+  seedCheckoutInvariantBase(database);
+  seedCheckoutFlow(database, "legacy");
+  insertCheckoutAttempt(database, {
+    id: "checkout_legacy_partial_promotion",
+    suffix: "legacy",
+    mode: "one_time",
+    promotionId: "promotion_incomplete",
+    subtotalAmount: 1000,
+    discountAmount: 0,
+    deliveryAmount: 500,
+    taxAmount: 100,
+    totalAmount: 1600
+  });
+
+  assert.throws(
+    () => applyD1Migrations(database, { after: "0009_uneven_grandmaster.sql", through: "0010_checkout_attempt_invariants.sql" }),
+    /ck_0010_checkout_invariants_clean/
+  );
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM checkout_attempts").get().count, 1);
+  assert.equal(database.prepare(`
+    SELECT COUNT(*) AS count FROM sqlite_master
+    WHERE type = 'trigger' AND name LIKE 'trg_checkout_%'
+  `).get().count, 0);
   database.close();
 });
 
@@ -17,7 +250,7 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   const { native: database } = createMigratedD1();
   database.exec(`
     INSERT INTO retail_locations VALUES ('loc_1', 'Snooze Supply', 'active', 'license_ref', 9999999999999, 'permit_ref', 9999999999999, 1, 1);
-    INSERT INTO delivery_zones VALUES ('zone_1', 'loc_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1);
+    INSERT INTO delivery_zones VALUES ('zone_1', 'loc_1', '80202', 'Denver', 'zone-v1', 'active', 'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, NULL);
     INSERT INTO catalog_skus VALUES (
       'SKU-1', 'Rare Mint', 'Verified Brand', 'Sweden', 'nicotine_pouch', 'Mint', 'Slim', 6, 20, 12, 1,
       'authority_ref', 1, 9999999999999, 'distributor_sku', 'txcd_123', 1, 1
@@ -45,7 +278,10 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   `);
   assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 7);
   assert.throws(() => database.exec("INSERT INTO inventory_reservations VALUES ('reservation_2', 'checkout_1', 'lot_1', 8, 'reserved', 1, 9999999999999, NULL, NULL)"), /inventory_unavailable|UNIQUE/);
-  assert.throws(() => database.exec("UPDATE checkout_attempts SET discount_amount = 2000, total_amount = -1000 WHERE id = 'checkout_1'"), /CHECK constraint/);
+  assert.throws(
+    () => database.exec("UPDATE checkout_attempts SET discount_amount = 2000, total_amount = -1000 WHERE id = 'checkout_1'"),
+    /CHECK constraint|checkout_promotion_snapshot_invalid/
+  );
   database.exec("UPDATE inventory_reservations SET status = 'released', released_at = 3 WHERE id = 'reservation_1'");
   assert.equal(database.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 10);
   assert.throws(() => database.exec("UPDATE inventory_reservations SET status = 'reserved' WHERE id = 'reservation_1'"), /inventory_reservation_transition_invalid/);
@@ -58,3 +294,70 @@ test("inventory reservations are atomic, reversible, and fulfillment-guarded", (
   assert.throws(() => database.exec("INSERT INTO inventory_reservations VALUES ('reservation_4', 'checkout_1', 'lot_1', 1, 'reserved', 1, 9999999999999, NULL, NULL)"), /inventory_fulfillment_locked/);
   database.close();
 });
+
+function seedCheckoutInvariantBase(database) {
+  database.exec(`
+    INSERT INTO retail_locations VALUES (
+      'loc_invariants', 'Snooze Supply', 'active', 'license_ref', 9999999999999,
+      'permit_ref', 9999999999999, 1, 1
+    );
+    INSERT INTO delivery_zones VALUES (
+      'zone_invariants', 'loc_invariants', '80202', 'Denver', 'zone-v1', 'active',
+      'Friday', 'Thursday 5 PM', 500, 1, 9999999999999, 1, 1, 'price_deliveryMonthly'
+    );
+  `);
+}
+
+function seedCheckoutFlow(database, suffix) {
+  const flowId = `flow_${suffix}`;
+  database.prepare(`
+    INSERT INTO checkout_flows (id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
+    VALUES (?, ?, 'active', 1, 1, 9999999999999)
+  `).run(flowId, `cookie_${suffix}`);
+  database.prepare(`
+    INSERT INTO verification_grants (
+      id, flow_id, kind, provider, provider_ref, status, verified_at, expires_at
+    ) VALUES (?, ?, 'age', 'age-provider', ?, 'verified', 1, 9999999999999)
+  `).run(`age_${suffix}`, flowId, `age_ref_${suffix}`);
+  database.prepare(`
+    INSERT INTO verification_grants (
+      id, flow_id, kind, provider, provider_ref, status, zone_id, verified_at, expires_at
+    ) VALUES (?, ?, 'delivery', 'address-provider', ?, 'verified', 'zone_invariants', 1, 9999999999999)
+  `).run(`delivery_${suffix}`, flowId, `delivery_ref_${suffix}`);
+}
+
+function insertCheckoutAttempt(database, input) {
+  database.prepare(`
+    INSERT INTO checkout_attempts (
+      id, flow_id, age_grant_id, delivery_grant_id, delivery_zone_id, retail_location_id,
+      idempotency_hash, request_fingerprint, promotion_id, promotion_code, promotion_coupon_ref,
+      promotion_config_digest, recurring_consent_at, subscription_terms_version,
+      payment_provider, status, mode, subtotal_amount, discount_amount, delivery_amount,
+      tax_amount, total_amount, currency, privacy_policy_version, terms_version,
+      created_at, updated_at, expires_at
+    ) VALUES (
+      ?, ?, ?, ?, 'zone_invariants', 'loc_invariants', ?, ?, ?, ?, ?, ?, ?, ?,
+      'stripe', 'creating', ?, ?, ?, ?, ?, ?, 'usd', 'privacy-2026-08-02', 'terms-2026-08-02',
+      1, 1, 9999999999999
+    )
+  `).run(
+    input.id,
+    `flow_${input.suffix}`,
+    `age_${input.suffix}`,
+    `delivery_${input.suffix}`,
+    `idem_${input.suffix}`,
+    `fingerprint_${input.suffix}`,
+    input.promotionId ?? null,
+    input.promotionCode ?? null,
+    input.promotionCouponRef ?? null,
+    input.promotionConfigDigest ?? null,
+    input.recurringConsentAt ?? null,
+    input.subscriptionTermsVersion ?? null,
+    input.mode,
+    input.subtotalAmount,
+    input.discountAmount,
+    input.deliveryAmount,
+    input.taxAmount,
+    input.totalAmount
+  );
+}

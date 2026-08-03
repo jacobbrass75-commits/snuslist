@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getCommerceState } from "../worker/commerce.js";
+import { getCommerceState, getSubscriptionState } from "../worker/commerce.js";
 import { REQUIRED_COMMERCE_CONTROLS } from "../worker/lib.js";
 
 function configuredEnv(overrides = {}) {
   const now = 1_800_000_000_000;
   const encodedKey = Buffer.alloc(32, 7).toString("base64");
-  const settings = overrides.settings || { privacy_policy_version: "privacy-2026-08-02", terms_version: "terms-2026-08-02" };
+  const settings = overrides.settings || {
+    privacy_policy_version: "privacy-2026-08-02",
+    terms_version: "terms-2026-08-02",
+    subscription_terms_version: "subscription-2026-08-03"
+  };
   const controls = overrides.controls || REQUIRED_COMMERCE_CONTROLS.map((control) => ({ control }));
   const location = overrides.location === undefined ? { id: "loc_1", display_name: "Snooze Supply" } : overrides.location;
   return {
@@ -44,6 +48,7 @@ function configuredEnv(overrides = {}) {
             return {
               async first() {
                 if (sql.includes("FROM retail_locations")) return location;
+                if (sql.includes("FROM compliance_controls")) return controls.find((row) => row.control === "subscription_approval") || null;
                 throw new Error(`Unexpected first query: ${sql}`);
               },
               async all() {
@@ -79,4 +84,17 @@ test("commerce requires final policies, every control, and an active licensed lo
 
   const noLocationEnv = configuredEnv({ location: null });
   assert.equal((await getCommerceState(noLocationEnv, noLocationEnv.now)).reason, "retail_location");
+});
+
+test("monthly checkout has an independent kill switch, terms, portal, and approval gate", async () => {
+  const controls = [...REQUIRED_COMMERCE_CONTROLS, "subscription_approval"].map((control) => ({ control }));
+  const env = configuredEnv({
+    controls,
+    SUBSCRIPTIONS_ENABLED: "true",
+    STRIPE_BILLING_PORTAL_CONFIGURATION_ID: "bpc_monthly123"
+  });
+  const commerce = await getCommerceState(env, env.now, env.now + 1_800_000);
+  assert.equal((await getSubscriptionState(env, commerce, env.now, env.now + 1_800_000)).available, true);
+  assert.equal((await getSubscriptionState({ ...env, SUBSCRIPTIONS_ENABLED: "false" }, commerce, env.now)).reason, "kill_switch");
+  assert.equal((await getSubscriptionState({ ...env, STRIPE_BILLING_PORTAL_CONFIGURATION_ID: "" }, commerce, env.now)).reason, "portal_configuration");
 });
