@@ -109,9 +109,12 @@ async function loadRouteSlots() {
   zoneSelect.innerHTML = state.routeZones.map((zone) => `<option value="${escapeAttribute(zone.id)}">${escapeHtml(zone.locality)} · ${escapeHtml(zone.postalCode)}</option>`).join("");
   if (state.routeZones.some((zone) => zone.id === selected)) zoneSelect.value = selected;
   zoneSelect.disabled = !state.routeZones.length || state.busy;
-  document.getElementById("ops-route-slot-summary").textContent = `${state.routeSlots.filter((slot) => slot.status === "open").length} open · ${state.routeSlots.reduce((sum, slot) => sum + Number(slot.remainingStops || 0), 0)} stops available`;
+  const inactiveBookedRoutes = state.routeSlots.filter((slot) => slot.assignedEmployeeEligible === false && Number(slot.reservedStops) > 0).length;
+  const openRosteredRoutes = state.routeSlots.filter((slot) => slot.status === "open" && slot.assignedEmployeeEligible === true && Number(slot.cutoffAt) > Date.now());
+  const openRosteredStops = openRosteredRoutes.reduce((sum, slot) => sum + Number(slot.remainingStops || 0), 0);
+  document.getElementById("ops-route-slot-summary").textContent = `${openRosteredRoutes.length} open rostered · ${openRosteredStops} stops with open cutoff · ${inactiveBookedRoutes} booked inactive-driver route${inactiveBookedRoutes === 1 ? "" : "s"}`;
   document.getElementById("ops-route-slot-list").innerHTML = state.routeSlots.length
-    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)} · ${escapeHtml(statusLabel(slot.status))}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.heldStops || 0)} held · ${Number(slot.confirmedStops || 0)} confirmed · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
+    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)} · ${escapeHtml(statusLabel(slot.status))}${slot.assignedEmployeeEligible === false ? " · INACTIVE DRIVER" : ""}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.heldStops || 0)} held · ${Number(slot.confirmedStops || 0)} confirmed · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
     : '<p class="ops-note">No route slots are recorded. Checkout remains blocked.</p>';
   const transitionSelect = routeTransitionForm.elements.slotId;
   const previousTransitionSlot = transitionSelect.value;

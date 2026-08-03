@@ -474,11 +474,18 @@ export async function getOperationsReadiness(request, env) {
           AND right_slot.assigned_employee_ref = left_slot.assigned_employee_ref
           AND right_slot.status IN ('open', 'closed', 'in_progress') AND left_slot.status IN ('open', 'closed', 'in_progress')
           AND left_slot.starts_at < right_slot.ends_at AND left_slot.ends_at > right_slot.starts_at) AS driver_conflicts,
+      (SELECT COUNT(*) FROM delivery_route_slots slot
+        WHERE slot.status IN ('open', 'closed', 'in_progress')
+          AND slot.assigned_employee_ref NOT IN (${routeEmployeeBindings.map(() => "?").join(",")})
+          AND EXISTS (
+            SELECT 1 FROM delivery_route_reservations reservation
+            WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')
+          )) AS ineligible_booked_routes,
       (SELECT COUNT(*) FROM delivery_route_reservations reservation
         WHERE reservation.status = 'held' AND reservation.hold_expires_at <= ?) AS stale_holds
   `).bind(
     now + 60 * 60 * 1000, now + 60 * 60 * 1000, now + OPERATING_HORIZON_MS,
-    ...routeEmployeeBindings, now
+    ...routeEmployeeBindings, ...routeEmployeeBindings, now
   ).first();
   const deliveryRecovery = await env.DB.prepare(`
     SELECT
@@ -642,9 +649,11 @@ export async function getOperationsReadiness(request, env) {
     readinessCheck(
       "route_capacity",
       "Attended route capacity",
-      Number(routeCapacity?.available_slots || 0) > 0 && Number(routeCapacity?.over_capacity_slots || 0) === 0 && Number(routeCapacity?.driver_conflicts || 0) === 0 && Number(routeCapacity?.stale_holds || 0) === 0 ? "ready" : "blocked",
-      `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
-      "Open an evidenced Boulder route with an eligible driver and clear every capacity or hold exception before checkout."
+      Number(routeCapacity?.available_slots || 0) > 0 && Number(routeCapacity?.over_capacity_slots || 0) === 0 && Number(routeCapacity?.driver_conflicts || 0) === 0 && Number(routeCapacity?.ineligible_booked_routes || 0) === 0 && Number(routeCapacity?.stale_holds || 0) === 0 ? "ready" : "blocked",
+      `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.ineligible_booked_routes || 0)} booked route${Number(routeCapacity?.ineligible_booked_routes || 0) === 1 ? " is" : "s are"} assigned to an inactive driver; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
+      Number(routeCapacity?.ineligible_booked_routes || 0)
+        ? "Stop new checkout. Move every paid pre-dispatch stop to an eligible Boulder route; preserve the assigned roster reference for any in-flight stop until its evidenced handoff or failure is recorded."
+        : "Open an evidenced Boulder route with an eligible driver and clear every capacity or hold exception before checkout."
     ),
     readinessCheck(
       "delivery_recovery",
@@ -702,6 +711,7 @@ export async function getOperationsReadiness(request, env) {
       retryingCheckoutSessions,
       renewalRecoveryIssues,
       deliveryRecoveryIssues,
+      ineligibleBookedRoutes: Number(routeCapacity?.ineligible_booked_routes || 0),
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
     checks,
@@ -1179,6 +1189,8 @@ export async function resolveOperationsNotification(request, env, queue, outboxI
 export async function listDeliveryRouteSlots(request, env, url) {
   await requireOperator(request, env);
   const now = Date.now();
+  const activeEmployeeRefs = new Set(String(env.DELIVERY_EMPLOYEE_REFS || "").split(",")
+    .map((value) => value.trim()).filter((value) => /^[A-Za-z0-9._:-]{2,80}$/.test(value)));
   const through = clampInteger(url.searchParams.get("through"), now, now + 30 * 24 * 60 * 60 * 1000, now + OPERATING_HORIZON_MS);
   const [rows, zones] = await Promise.all([env.DB.prepare(`
     SELECT slot.id, slot.zone_id, zone.locality, zone.postal_code,
@@ -1226,6 +1238,7 @@ export async function listDeliveryRouteSlots(request, env, url) {
         status: row.status,
         availableActions,
         assignedEmployeeRef: row.assigned_employee_ref,
+        assignedEmployeeEligible: activeEmployeeRefs.has(row.assigned_employee_ref),
         evidenceRef: row.evidence_ref,
         createdAt: row.created_at,
         updatedAt: row.updated_at

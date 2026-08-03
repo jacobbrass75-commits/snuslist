@@ -418,7 +418,7 @@ function setupWaitlist() {
     const turnstileContainer = document.getElementById("turnstile-container");
     if (!turnstileContainer.hidden && !form.elements.turnstileToken.value) {
       error.textContent = "Complete the secure bot-protection check before joining.";
-      turnstileContainer.querySelector("button")?.focus();
+      (turnstileContainer.querySelector("button, iframe") || turnstileContainer).focus();
       return;
     }
 
@@ -1253,7 +1253,8 @@ function renderCheckoutProgress() {
     element.classList.toggle("is-active", status === "active");
     element.classList.toggle("is-complete", status === "complete");
     element.classList.toggle("is-attention", status === "attention");
-    element.toggleAttribute("aria-current", status === "active" || status === "attention");
+    if (status === "active" || status === "attention") element.setAttribute("aria-current", "step");
+    else element.removeAttribute("aria-current");
     element.setAttribute("aria-label", `${element.textContent.trim()}, ${status}`);
   });
 }

@@ -941,6 +941,22 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   );
   const originalRoster = env.DELIVERY_EMPLOYEE_REFS;
   env.DELIVERY_EMPLOYEE_REFS = "employee_8";
+  const rosterDriftReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal(rosterDriftReadiness.status, 200, await rosterDriftReadiness.clone().text());
+  const rosterDriftReport = await rosterDriftReadiness.json();
+  const rosterDriftCheck = rosterDriftReport.checks.find((check) => check.id === "route_capacity");
+  assert.equal(rosterDriftCheck.status, "blocked");
+  assert.match(rosterDriftCheck.detail, /1 booked route is assigned to an inactive driver/);
+  assert.equal(rosterDriftReport.summary.ineligibleBookedRoutes, 1);
+  const rosterDriftRoutes = await callApi(worker, env, "/api/v1/internal/route-slots", {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal(rosterDriftRoutes.status, 200, await rosterDriftRoutes.clone().text());
+  const rosterDriftRouteList = (await rosterDriftRoutes.json()).slots;
+  assert.equal(rosterDriftRouteList.find((slot) => slot.id === originalRouteSlotId).assignedEmployeeEligible, false);
+  assert.equal(rosterDriftRouteList.find((slot) => slot.id === replacementRouteSlotId).assignedEmployeeEligible, true);
   const financialBeforeRouteMove = { ...native.prepare(`
     SELECT status, subtotal_amount, discount_amount, delivery_amount, tax_amount,
       total_amount, refunded_amount FROM orders WHERE id = ?
@@ -1109,7 +1125,9 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const recoveredReadiness = await callApi(worker, env, "/api/v1/internal/readiness", {
     method: "GET", headers: operatorHeaders
   });
-  assert.equal((await recoveredReadiness.json()).summary.deliveryRecoveryIssues, 0);
+  const recoveredReadinessReport = await recoveredReadiness.json();
+  assert.equal(recoveredReadinessReport.summary.deliveryRecoveryIssues, 0);
+  assert.equal(recoveredReadinessReport.summary.ineligibleBookedRoutes, 0);
   routeSlotId = recoveryRouteSlotId;
   const routeCloseBody = {
     action: "close",
@@ -1675,6 +1693,17 @@ test("Stripe webhook leases and exhausted attempts remain retryable and escalate
   assert.ok(durableInbox.payload_cipher.length > 20);
   assert.doesNotMatch(durableInbox.payload_cipher, /customer\.created|cus_durable123/);
   assert.equal(durableInbox.payload_hash, await sha256(durableEvent));
+  native.prepare("UPDATE payment_events SET next_attempt_at = ? WHERE event_id = 'evt_durable123'").run(Date.now() - 1);
+  const failedDurableRecovery = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    body: {}
+  });
+  assert.equal(failedDurableRecovery.status, 200, await failedDurableRecovery.clone().text());
+  assert.deepEqual({ ...native.prepare("SELECT status, attempts FROM payment_events WHERE event_id = 'evt_durable123'").get() }, {
+    status: "failed",
+    attempts: 2
+  });
   native.exec("DROP TRIGGER fail_durable_event_once");
   native.prepare("UPDATE payment_events SET next_attempt_at = ? WHERE event_id = 'evt_durable123'").run(Date.now() - 1);
   const durableRecovery = await callApi(worker, env, "/api/v1/internal/maintenance", {

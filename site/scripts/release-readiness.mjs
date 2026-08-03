@@ -13,6 +13,9 @@ export function inspectStaticRelease(sources) {
   const termsStatus = sources.terms.match(/data-policy-status="([^"]+)"/i)?.[1] || "";
   const researchImagesPublished = /(?:src|content)="[^"']*product-reference\//i.test(sources.index);
   const commercialRights = String(sources.catalog?.usage?.commercialRights || "").trim();
+  const federalMarketingAuthority = String(sources.catalog?.usage?.federalMarketingAuthority || "").trim();
+  const exactProductAuthorityDocumented = Array.isArray(sources.catalog?.products) && sources.catalog.products.length > 0 &&
+    sources.catalog.products.every((product) => product?.federalMarketingAuthority === "documented");
 
   if (privacyStatus !== "final" || termsStatus !== "final") {
     add("policies_not_final", "Privacy and Terms must both be counsel-approved final releases.");
@@ -31,6 +34,9 @@ export function inspectStaticRelease(sources) {
   }
   if (researchImagesPublished && commercialRights !== "documented") {
     add("product_media_rights_missing", "Remove research imagery or document commercial rights before public launch.");
+  }
+  if (researchImagesPublished && (federalMarketingAuthority !== "documented" || !exactProductAuthorityDocumented)) {
+    add("product_marketing_authority_missing", "Remove the research products or document current federal marketing authority for every exact SKU before public sales or advertising.");
   }
   if (/private preview|launch draft|draft terms|draft explains/i.test(`${sources.index}\n${sources.privacy}\n${sources.terms}`)) {
     add("preview_copy_present", "Remove private-preview and draft-policy copy from the authorized public release.");

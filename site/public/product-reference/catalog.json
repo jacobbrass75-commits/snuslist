@@ -9,12 +9,15 @@
   "usage": {
     "status": "research_only",
     "commercialRights": "not_documented",
-    "launchRequirement": "Replace with manufacturer/distributor-authorized media or retain written commercial-use permission before public sales."
+    "federalMarketingAuthority": "not_documented",
+    "authoritySourceUrl": "https://www.fda.gov/tobacco-products/market-and-distribute-tobacco-product/nicotine-pouch-products-authorized-fda",
+    "launchRequirement": "Replace with manufacturer/distributor-authorized media or retain written commercial-use permission, and document current federal marketing authority for every exact SKU before public sales or advertising."
   },
   "products": [
     {
       "displayName": "77 Watermelon Ice Strong",
       "distributorSku": "773020",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/77-watermelon-ice-strong.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/77WatermelonIce_Snusme_New.jpg",
       "sourceImageSha256": "ddd9d0eb947a5649523ee7860524614a9f628fb5314afbb39cde89486a48f98f",
@@ -24,6 +27,7 @@
     {
       "displayName": "HELWIT Mint",
       "distributorSku": "HLW1030",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/helwit-mint-slim-all-white.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/HELWITMint_snusme_s.jpg",
       "sourceImageSha256": "9ee7a1974c5affe01c698ca0c1df6d4f7bac074c5211d3cf2689962226b05636",
@@ -33,6 +37,7 @@
     {
       "displayName": "DUNC Ice Slim",
       "distributorSku": "DC1011",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/dunc-ice-slim.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/DuncIce_Snusme.jpg",
       "sourceImageSha256": "0180c7f501311071b62f7ff5416ed014857cf9f67b77621a0ca28751b107671b",
@@ -42,6 +47,7 @@
     {
       "displayName": "XQS Tropical Strong",
       "distributorSku": "3082",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/xqs-tropical-strong-limited-edition.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/XqsTropicalStrong_Snusme_2026.jpg",
       "sourceImageSha256": "b0d9875a7741fbc5897ebed41d91f6ea176dd8fc41a410a9ba01b6f855e34a8f",
@@ -51,6 +57,7 @@
     {
       "displayName": "GOAT Double Apple #16",
       "distributorSku": "2305190",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/goat-double-apple-16.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/GoatDoubleApple16_Snusme.jpg",
       "sourceImageSha256": "14e4a4c4112ab814e6688e5ea4ba0388dd76dcd2a971d041757d6d5543547718",
@@ -60,6 +67,7 @@
     {
       "displayName": "ON! Licorice 3",
       "distributorSku": "9097",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/ca/on-licorice-3.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/onlicorice3mg_snusme_s.jpg",
       "sourceImageSha256": "d21dc1d71e805b5ae4ce9c50b279bcbaedfa9cb44eea045131b535b36d462f09",
@@ -69,6 +77,7 @@
     {
       "displayName": "Glitch Frozen Cherry Cola",
       "distributorSku": "961060",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/glitch-frozen-cherry-cola.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/GlitchFrozenCherryCola2_snusme.jpg",
       "sourceImageSha256": "182999273aeb7493e48fbce299ea09a2d7894108c20dc982c140e2b96f53d44d",
@@ -78,6 +87,7 @@
     {
       "displayName": "DOSH Cola 16mg",
       "distributorSku": "697140",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/dosh-cola-16mg.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/DoshCola16mg_Snusme.jpg",
       "sourceImageSha256": "64a3078c76cc8d9edff7996bfd0a30d13be671cc9cbe8c95ffb56e20bddeb3d1",
@@ -87,6 +97,7 @@
     {
       "displayName": "DOSH Citrus 16mg",
       "distributorSku": "697139",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/dosh-citrus-16mg.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/DoshCitrus16mg_Snusme.jpg",
       "sourceImageSha256": "05254694b401b9f0c1e9b488d5881c8b34cac10e74e8cb1d4989b07259008190",
@@ -96,6 +107,7 @@
     {
       "displayName": "LOOP Fresh Peppermint Hyper Strong",
       "distributorSku": "SMD17251",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/loop-fresh-peppermint-hyper-strong.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/LoopFreshPeppermintHyperStrong_Snusme.jpg",
       "sourceImageSha256": "8f704c4e7e31c04093c54c06e0667d7853a0638738d4b7f0d9483d2047ad88d4",
@@ -105,6 +117,7 @@
     {
       "displayName": "ICE Freeze XL Extreme",
       "distributorSku": "ICE1122",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/ice-freeze-xl-extreme.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/IceFreezeXlExtreme_Snusme.jpg",
       "sourceImageSha256": "096a52bff6a79a82a12b83382bd21e0857c43c12f699ca7d232ef1b463018d2e",
@@ -114,6 +127,7 @@
     {
       "displayName": "RUSH Grape Ice Extreme",
       "distributorSku": "971280",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/rush-grape-ice-extreme.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/RushGrapeIceExtreme_Snusme_2026.jpg",
       "sourceImageSha256": "7d1522d2996f4fbab35161558ba93ec33dbc7e5bbbbec1a370b3c37b476a23ce",
@@ -123,6 +137,7 @@
     {
       "displayName": "CUBA White Grape",
       "distributorSku": "331194",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/cuba-white-grape.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/CubaWhiteGrape_Snusme.jpg",
       "sourceImageSha256": "027697b81bbae99b73d7964ac1099f33887a550d93bef6f1692867ff8eb209d0",
@@ -132,6 +147,7 @@
     {
       "displayName": "HELWIT Banana Extra Strong",
       "distributorSku": "HLWSE20",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/helwit-banana-extra-strong.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/helwitbananaextrastrongslimallwhite_snusme.jpg",
       "sourceImageSha256": "d19a53706c0ab61a77662bb500b7b6f91a50e8e33202418afdcdceaf80445962",
@@ -141,6 +157,7 @@
     {
       "displayName": "GOAT Cool Mint #12",
       "distributorSku": "2305090",
+      "federalMarketingAuthority": "not_documented",
       "sourcePageUrl": "https://snusme.io/goat-cool-mint-12.html",
       "sourceImageUrl": "https://snusme.io/__media-service/img/product/1280/GoatCoolMint12_snusme.jpg",
       "sourceImageSha256": "4bac8330d6e3a4f5bfae70f28461c3a718245788d9eebc88e9685212f35e5f8a",

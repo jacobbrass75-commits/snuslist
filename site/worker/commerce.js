@@ -1688,11 +1688,14 @@ async function recordStoredPaymentEventRecoveryFailure(env, candidate, error, no
     env.DB.prepare(`
       UPDATE payment_events SET status = 'failed', attempts = CASE WHEN attempts < 24 THEN attempts + 1 ELSE attempts END,
         error_code = ?, next_attempt_at = ?
-      WHERE provider = 'stripe' AND event_id = ? AND (
+      WHERE provider = 'stripe' AND event_id = ? AND attempts = ? AND (
         (status IN ('received', 'failed') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
         OR (status = 'processing' AND last_attempt_at = ? AND last_attempt_at < ?)
       )
-    `).bind(errorCode, terminal ? null : now + 6 * 60 * 60 * 1000, candidate.event_id, now, candidate.last_attempt_at, staleBefore)
+    `).bind(
+      errorCode, terminal ? null : now + 6 * 60 * 60 * 1000,
+      candidate.event_id, Number(candidate.attempts || 0), now, candidate.last_attempt_at, staleBefore
+    )
   ];
   let alert = null;
   if (terminal) {

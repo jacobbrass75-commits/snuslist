@@ -33,6 +33,7 @@ test("storefront metadata has durable absolute sharing references and app identi
     assert.ok(existsSync(resolve(root, "public", asset)), `missing optimized identity asset ${asset}`);
   }
   assert.ok(statSync(resolve(root, "public", "og-v2.jpg")).size < 500_000, "share image should stay below 500 KB");
+  assert.equal(existsSync(resolve(root, "public", "og.jpg")), false, "retired research-photo social card must not ship");
   assert.equal(readFileSync(resolve(root, "public", "robots.txt"), "utf8"), "User-agent: *\nDisallow: /\n");
 });
 
@@ -148,6 +149,14 @@ test("conversion controls and accessible status updates fail closed", () => {
   assert.match(styles, /\.text-button \{[\s\S]*min-height: 44px/);
   assert.match(styles, /\.microcopy--dark \{ color: rgb\(7 17 14 \/ 66%\)/);
   assert.match(styles, /\.field em \{[\s\S]*opacity: 0\.72/);
+  assert.match(styles, /\.route-steps \{[\s\S]*grid-template-columns: repeat\(3, 1fr\)/);
+  assert.match(styles, /\.sw-brand__words small \{ color: rgb\(241 238 229 \/ 62%\)/);
+  assert.match(styles, /\.sw-copy__meta \{[\s\S]*color: rgb\(241 238 229 \/ 62%\)/);
+  assert.match(app, /element\.setAttribute\("aria-current", "step"\)/);
+  assert.doesNotMatch(app, /toggleAttribute\("aria-current"/);
+  assert.match(index, /id="turnstile-container"[^>]+aria-label="Secure signup verification"[^>]+tabindex="-1"/);
+  assert.match(index, /id="checkout-turnstile-container"[^>]+aria-label="Secure checkout verification"[^>]+tabindex="-1"/);
+  assert.match(app, /querySelector\("button, iframe"\) \|\| turnstileContainer/);
   assert.match(styles, /env\(safe-area-inset-top\)/);
   assert.match(styles, /env\(safe-area-inset-right\)/);
   assert.match(styles, /env\(safe-area-inset-bottom\)/);
@@ -456,7 +465,11 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(ops, /route-reassignments/);
   assert.match(ops, /original slot, reservation history, payment, and inventory records remain preserved/i);
   assert.match(ops, /route window missed without dispatch/i);
-  assert.match(readFileSync(resolve(root, "worker", "operations.js"), "utf8"), /Post-payment delivery recovery/);
+  assert.match(ops, /INACTIVE DRIVER/);
+  assert.match(ops, /openRosteredRoutes/);
+  const operations = readFileSync(resolve(root, "worker", "operations.js"), "utf8");
+  assert.match(operations, /Post-payment delivery recovery/);
+  assert.match(operations, /ineligible_booked_routes/);
   assert.match(ops, /Evidence reference/);
   assert.match(opsHtml, /id="ops-provider-probe"/);
   assert.match(ops, /provider-probes\/stripe-webhook/);
@@ -491,7 +504,12 @@ test("every displayed pouch uses an exact cited product package image", () => {
   assert.equal(manifest.auditedAt, "2026-08-03");
   assert.equal(manifest.usage.status, "research_only");
   assert.equal(manifest.usage.commercialRights, "not_documented");
+  assert.equal(manifest.usage.federalMarketingAuthority, "not_documented");
+  assert.match(manifest.usage.authoritySourceUrl, /^https:\/\/www\.fda\.gov\//);
+  assert.match(index, /A source listing does not establish our stock, federal marketing authority/);
   assert.equal(manifest.products.length, 15);
+  assert.equal(manifest.products.filter((product) => product.federalMarketingAuthority === "documented").length, 0);
+  assert.ok(manifest.products.every((product) => product.federalMarketingAuthority === "not_documented"));
   assert.equal(new Set(manifest.products.map((product) => product.distributorSku)).size, 15);
   assert.equal(new Set(manifest.products.map((product) => product.sourcePageUrl)).size, 15);
   assert.equal(new Set(manifest.products.map((product) => product.localAsset)).size, 15);

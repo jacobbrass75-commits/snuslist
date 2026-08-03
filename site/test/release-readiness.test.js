@@ -12,7 +12,10 @@ const readySources = {
   terms: '<main data-policy-status="final">Terms</main>',
   config: 'window.SNUS_CONFIG = { supportEmail: "help@snussupply.example" };',
   robots: "User-agent: *\nAllow: /\n",
-  catalog: { usage: { commercialRights: "documented" } }
+  catalog: {
+    usage: { commercialRights: "documented", federalMarketingAuthority: "documented" },
+    products: [{ federalMarketingAuthority: "documented" }]
+  }
 };
 
 test("static release inspection accepts a finalized brand-safe surface", () => {
@@ -32,7 +35,10 @@ test("static release inspection reports every private-preview gate", () => {
     terms: '<main data-policy-status="draft">Draft terms</main>',
     config: 'window.SNUS_CONFIG = { supportEmail: "" };',
     robots: "User-agent: *\nDisallow: /\n",
-    catalog: { usage: { commercialRights: "not_documented" } }
+    catalog: {
+      usage: { commercialRights: "not_documented", federalMarketingAuthority: "not_documented" },
+      products: [{ federalMarketingAuthority: "not_documented" }]
+    }
   });
   assert.deepEqual(new Set(blockers.map(({ code }) => code)), new Set([
     "policies_not_final",
@@ -41,6 +47,7 @@ test("static release inspection reports every private-preview gate", () => {
     "indexing_still_private",
     "public_support_missing",
     "product_media_rights_missing",
+    "product_marketing_authority_missing",
     "preview_copy_present"
   ]));
 });
