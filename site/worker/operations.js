@@ -278,6 +278,8 @@ export async function getOperationsReadiness(request, env) {
     env.DB.prepare(`
       SELECT
         (SELECT COUNT(*) FROM waitlist_outbox WHERE status IN ('pending', 'sending')) AS waitlist_pending,
+        (SELECT COUNT(*) FROM waitlist_outbox
+          WHERE status IN ('pending', 'sending') AND (attempts >= 3 OR created_at <= ?)) AS waitlist_degraded,
         (SELECT COUNT(*) FROM audit_events incident
           WHERE incident.action = 'notification.delivery_terminal'
             AND json_extract(incident.metadata_json, '$.queue') = 'waitlist'
@@ -294,6 +296,8 @@ export async function getOperationsReadiness(request, env) {
                   AND incident.action = 'notification.delivery_terminal'
               )) AS waitlist_failed,
         (SELECT COUNT(*) FROM commerce_outbox WHERE status IN ('pending', 'sending')) AS commerce_pending,
+        (SELECT COUNT(*) FROM commerce_outbox
+          WHERE status IN ('pending', 'sending') AND (attempts >= 3 OR created_at <= ?)) AS commerce_degraded,
         (SELECT COUNT(*) FROM audit_events incident
           WHERE incident.action = 'notification.delivery_terminal'
             AND json_extract(incident.metadata_json, '$.queue') = 'commerce'
@@ -309,7 +313,7 @@ export async function getOperationsReadiness(request, env) {
                 WHERE incident.id = 'notification:terminal:commerce:' || outbox.id
                   AND incident.action = 'notification.delivery_terminal'
               )) AS commerce_failed
-    `).first(),
+    `).bind(now - 15 * 60 * 1000, now - 15 * 60 * 1000).first(),
     env.DB.prepare(`
       SELECT
         COUNT(*) AS total,
@@ -361,11 +365,21 @@ export async function getOperationsReadiness(request, env) {
         (SELECT COUNT(*) FROM delivery_route_reservations reservation
           JOIN delivery_route_slots slot ON slot.id = reservation.slot_id
           WHERE reservation.renewal_attempt_id IS NOT NULL AND reservation.status = 'held'
-            AND slot.cutoff_at <= ?) AS renewal_holds_past_cutoff
+            AND slot.cutoff_at <= ?) AS renewal_holds_past_cutoff,
+        (SELECT COUNT(*) FROM subscriptions
+          WHERE payment_provider = 'stripe' AND status = 'active' AND collection_guarded = 1
+            AND cancel_at IS NULL AND next_charge_at > ? AND next_charge_at <= ?
+            AND (renewal_scan_at IS NULL OR renewal_scan_at < ?)) AS upcoming_unscanned_renewals,
+        (SELECT COUNT(*) FROM subscriptions
+          WHERE payment_provider = 'stripe' AND status = 'active' AND collection_guarded = 1
+            AND cancel_at IS NULL AND (next_charge_at IS NULL OR next_charge_at <= ?)
+            AND (renewal_scan_at IS NULL OR renewal_scan_at < ?)) AS overdue_unscanned_renewals
     `).bind(
       now - 5 * 60 * 1000, now - 5 * 60 * 1000,
       now - 15 * 60 * 1000, now - 5 * 60 * 1000, now - 5 * 60 * 1000, now - 15 * 60 * 1000,
-      now - 5 * 60 * 1000, now - 5 * 60 * 1000, now
+      now - 5 * 60 * 1000, now - 5 * 60 * 1000, now,
+      now, now + 15 * 60 * 1000, now - 15 * 60 * 1000,
+      now, now - 15 * 60 * 1000
     ).first(),
     env.DB.prepare("SELECT status, started_at, completed_at, last_success_at, last_error_code FROM maintenance_state WHERE id = 1").first(),
     env.DB.prepare(`
@@ -519,7 +533,13 @@ export async function getOperationsReadiness(request, env) {
         JOIN retail_locations location ON location.id = zone.retail_location_id
         WHERE slot.status IN ('open', 'closed', 'in_progress')
           AND (
-            slot.assigned_employee_ref NOT IN (${routeEmployeeBindings.map(() => "?").join(",")})
+            zone.status != 'active'
+            OR zone.effective_at > slot.starts_at
+            OR (zone.expires_at IS NOT NULL AND zone.expires_at <= slot.ends_at)
+            OR location.status != 'active'
+            OR location.license_expires_at <= slot.ends_at
+            OR location.delivery_permit_expires_at <= slot.ends_at
+            OR slot.assigned_employee_ref NOT IN (${routeEmployeeBindings.map(() => "?").join(",")})
             OR NOT EXISTS (
               SELECT 1
               FROM delivery_employee_eligibility_reviews employee
@@ -708,6 +728,7 @@ export async function getOperationsReadiness(request, env) {
     return !row || row.approved !== 1 || !evidenceReady || row.approved_at > now || (row.expires_at && row.expires_at <= now + OPERATING_HORIZON_MS);
   });
   const failedNotifications = Number(queues?.waitlist_failed || 0) + Number(queues?.commerce_failed || 0);
+  const degradedNotifications = Number(queues?.waitlist_degraded || 0) + Number(queues?.commerce_degraded || 0);
   const pendingNotifications = Number(queues?.waitlist_pending || 0) + Number(queues?.commerce_pending || 0);
   const paidExceptions = Number(orders?.paid_exceptions || 0)
     + Number(exceptions?.renewal_paid_exceptions || 0)
@@ -720,6 +741,8 @@ export async function getOperationsReadiness(request, env) {
     + Number(exceptions?.stale_renewal_attempts || 0)
     + Number(exceptions?.paid_unmaterialized_renewals || 0)
     + Number(exceptions?.renewal_holds_past_cutoff || 0);
+  const upcomingUnscannedRenewals = Number(exceptions?.upcoming_unscanned_renewals || 0);
+  const overdueUnscannedRenewals = Number(exceptions?.overdue_unscanned_renewals || 0);
   const deliveryRecoveryIssues = Number(deliveryRecovery?.issue_deliveries || 0);
   const maintenanceHealthy = ["succeeded", "running"].includes(maintenance?.status)
     && Number(maintenance.last_success_at || 0) >= now - 15 * 60 * 1000
@@ -744,15 +767,16 @@ export async function getOperationsReadiness(request, env) {
     && Boolean(configuredPolicyEvidenceRef(env))
     && env.WORKERS_PAID_PLAN_CONFIRMED === "true"
     && waitlistKeysAvailable
-    && (env.REQUIRE_TURNSTILE !== "true" || Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY));
+    && env.REQUIRE_TURNSTILE === "true"
+    && Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET_KEY);
   const waitlistPolicyReady = !missingControls.includes("final_policies")
     && isFinalPolicyVersion(settings?.privacy_policy_version)
     && isFinalPolicyVersion(settings?.terms_version);
   const waitlistEffectiveOpen = settings?.waitlist_open === 1 && waitlistRuntimeConfigured && maintenanceHealthy
     && waitlistPolicyReady
     && Number(settings?.waitlist_legacy || 0) === 0 && Number(settings?.waitlist_stale_consent || 0) === 0
-    && Number(queues?.waitlist_failed || 0) === 0
-    && Number(settings?.waitlist_active || 0) + Number(settings?.waitlist_pending || 0) < Math.min(100, Number(settings?.waitlist_capacity || 0));
+    && failedNotifications === 0 && degradedNotifications === 0
+    && Number(settings?.waitlist_active || 0) < Math.min(100, Number(settings?.waitlist_capacity || 0));
   const checks = [
     readinessCheck("operator_pause", "Emergency checkout pause", settings?.commerce_paused === 1 ? "waiting" : "ready", settings?.commerce_paused === 1 ? "New checkout is paused in the durable operator latch." : "The operator latch permits new checkout when the deployment switch and every readiness gate also pass.", settings?.commerce_paused === 1 ? "Keep paused until the controlled launch is approved; resume only through the deployment-admin procedure." : "Use the pause control immediately if payment, inventory, licensing, identity, or delivery state becomes uncertain."),
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
@@ -784,7 +808,7 @@ export async function getOperationsReadiness(request, env) {
       "route_capacity",
       "Attended route capacity",
       Number(routeCapacity?.available_slots || 0) > 0 && Number(routeCapacity?.over_capacity_slots || 0) === 0 && Number(routeCapacity?.driver_conflicts || 0) === 0 && Number(routeCapacity?.ineligible_booked_routes || 0) === 0 && Number(routeCapacity?.stale_holds || 0) === 0 ? "ready" : "blocked",
-      `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.ineligible_booked_routes || 0)} booked route${Number(routeCapacity?.ineligible_booked_routes || 0) === 1 ? " has" : "s have"} inactive roster or exact evidence; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
+      `${Number(routeCapacity?.available_slots || 0)} open route slot${Number(routeCapacity?.available_slots || 0) === 1 ? "" : "s"} with room; ${Number(routeCapacity?.over_capacity_slots || 0)} over capacity; ${Number(routeCapacity?.driver_conflicts || 0)} driver conflict${Number(routeCapacity?.driver_conflicts || 0) === 1 ? "" : "s"}; ${Number(routeCapacity?.ineligible_booked_routes || 0)} booked route${Number(routeCapacity?.ineligible_booked_routes || 0) === 1 ? " has" : "s have"} inactive zone, location, roster, or exact evidence; ${Number(routeCapacity?.stale_holds || 0)} stale hold${Number(routeCapacity?.stale_holds || 0) === 1 ? "" : "s"}.`,
       Number(routeCapacity?.ineligible_booked_routes || 0)
         ? "Stop new checkout. Move every paid pre-dispatch stop to an eligible Boulder route; preserve the assigned roster reference for any in-flight stop until its evidenced handoff or failure is recorded."
         : "Open an evidenced Boulder route with an eligible driver and clear every capacity or hold exception before checkout."
@@ -801,7 +825,7 @@ export async function getOperationsReadiness(request, env) {
         : "Review this check before each route and after the final attended stop."
     ),
     readinessCheck("product_media", "Product photography", (mediaExceptions.results || []).length ? "blocked" : "ready", (mediaExceptions.results || []).length ? `${mediaExceptions.results.length} active SKU${mediaExceptions.results.length === 1 ? " needs" : "s need"} current product-specific photo authorization.` : "Every active SKU has current product-specific photo authorization through the operating horizon.", (mediaExceptions.results || []).length ? "Review the affected SKU records before enabling checkout." : "Re-review each authorization before it expires."),
-    readinessCheck("notifications", "Notification delivery", failedNotifications ? "blocked" : pendingNotifications ? "warning" : "ready", failedNotifications ? `${failedNotifications} notification${failedNotifications === 1 ? "" : "s"} exhausted delivery attempts.` : pendingNotifications ? `${pendingNotifications} notification${pendingNotifications === 1 ? "" : "s"} waiting to send.` : "No delayed or terminal notifications.", failedNotifications ? "Resolve terminal email failures before accepting more orders." : "Monitor during every live drop."),
+    readinessCheck("notifications", "Notification delivery", failedNotifications || degradedNotifications ? "blocked" : pendingNotifications ? "warning" : "ready", failedNotifications ? `${failedNotifications} notification${failedNotifications === 1 ? "" : "s"} exhausted delivery attempts.` : degradedNotifications ? `${degradedNotifications} notification${degradedNotifications === 1 ? " has" : "s have"} reached three attempts or remained unsent for more than 15 minutes.` : pendingNotifications ? `${pendingNotifications} notification${pendingNotifications === 1 ? "" : "s"} waiting to send.` : "No delayed or terminal notifications.", failedNotifications || degradedNotifications ? "Restore email delivery and clear the degraded queue before accepting more signups or orders." : "Monitor during every live drop."),
     readinessCheck("paid_exceptions", "Payment exceptions", paidExceptions ? "blocked" : "ready", paidExceptions
       ? `${paidExceptions} unresolved payment exception${paidExceptions === 1 ? "" : "s"}: ${Number(orders?.paid_exceptions || 0)} orders, ${Number(exceptions?.renewal_paid_exceptions || 0)} renewals, ${Number(exceptions?.unmaterialized_paid_exceptions || 0)} unmaterialized checkouts.`
       : "No payments are stranded outside fulfillment.", paidExceptions ? "Reconcile every exception before launch." : "Treat any future payment exception as launch-stopping."),
@@ -820,9 +844,20 @@ export async function getOperationsReadiness(request, env) {
         : "Every active monthly subscription is provider-guarded and no renewal claim is stale, past cutoff, or paid without an order.",
       renewalRecoveryIssues ? "Reconcile Stripe state before enabling or continuing monthly renewal." : "Keep the one-minute reconciler and exact webhook event set active."
     ),
+    readinessCheck(
+      "renewal_discovery",
+      "Renewal discovery",
+      overdueUnscannedRenewals ? "blocked" : upcomingUnscannedRenewals ? "warning" : "ready",
+      overdueUnscannedRenewals
+        ? `${overdueUnscannedRenewals} overdue or anomalous renewal${overdueUnscannedRenewals === 1 ? " has" : "s have"} not been scanned in the last 15 minutes.`
+        : upcomingUnscannedRenewals
+          ? `${upcomingUnscannedRenewals} renewal${upcomingUnscannedRenewals === 1 ? " is" : "s are"} due within 15 minutes and waiting for discovery.`
+          : "Every renewal due within 15 minutes has a recent discovery scan.",
+      overdueUnscannedRenewals ? "Restore the discovery worker before accepting new commerce." : "Keep the one-minute scheduler active so the warning clears before charge time."
+    ),
     readinessCheck("maintenance", "Maintenance heartbeat", maintenanceHealthy ? "ready" : "blocked", maintenanceHealthy ? `Last succeeded ${relativeMinutes(now, maintenance.last_success_at)}.` : maintenance?.status === "failed" ? `The last maintenance run failed (${reasonLabel(maintenance.last_error_code)}).` : "No successful maintenance run was recorded in the last 15 minutes.", maintenanceHealthy ? "Keep the one-minute schedule and alert if this check ages out." : "Restore the scheduled worker before opening the list or checkout."),
     readinessCheck("waitlist", "Snus List", waitlistEffectiveOpen ? "ready" : settings?.waitlist_open === 1 ? "blocked" : "waiting",
-      `${Number(settings?.waitlist_active || 0)} confirmed, ${Number(settings?.waitlist_pending || 0)} pending, ${Math.max(0, Math.min(100, Number(settings?.waitlist_capacity || 0)) - Number(settings?.waitlist_active || 0) - Number(settings?.waitlist_pending || 0))} of 100 maximum places remaining; ${Number(settings?.waitlist_legacy || 0)} legacy token and ${Number(settings?.waitlist_stale_consent || 0)} stale-consent record${Number(settings?.waitlist_legacy || 0) + Number(settings?.waitlist_stale_consent || 0) === 1 ? "" : "s"}; public signup is ${waitlistEffectiveOpen ? "open" : "closed"}.`,
+      `${Number(settings?.waitlist_active || 0)} confirmed, ${Number(settings?.waitlist_pending || 0)} pending confirmation, ${Math.max(0, Math.min(100, Number(settings?.waitlist_capacity || 0)) - Number(settings?.waitlist_active || 0))} of 100 confirmed places remaining; ${Number(settings?.waitlist_legacy || 0)} legacy token and ${Number(settings?.waitlist_stale_consent || 0)} stale-consent record${Number(settings?.waitlist_legacy || 0) + Number(settings?.waitlist_stale_consent || 0) === 1 ? "" : "s"}; public signup is ${waitlistEffectiveOpen ? "open" : "closed"}.`,
       waitlistEffectiveOpen ? "Monitor confirmation delivery while the list is open." : settings?.waitlist_open === 1 ? "Restore the runtime, maintenance, and email prerequisites or close the database switch." : "Open only after the effective runtime check passes."),
     readinessCheck("subscriptions", "Monthly renewal", subscription.available ? "ready" : "waiting", subscription.available ? `${Number(subscriptions?.active || 0)} active renewal${Number(subscriptions?.active || 0) === 1 ? "" : "s"}.` : `Unavailable: ${reasonLabel(subscription.reason)}.`, "Launch one-time checkout first; enable renewal after a complete portal and renewal test.")
   ];
@@ -844,6 +879,9 @@ export async function getOperationsReadiness(request, env) {
       staleCheckoutSessions,
       retryingCheckoutSessions,
       renewalRecoveryIssues,
+      upcomingUnscannedRenewals,
+      overdueUnscannedRenewals,
+      degradedNotifications,
       deliveryRecoveryIssues,
       ineligibleBookedRoutes: Number(routeCapacity?.ineligible_booked_routes || 0),
       activeSubscriptions: Number(subscriptions?.active || 0)
@@ -861,6 +899,8 @@ export async function getOperationsReadiness(request, env) {
       providerConfigDigest,
       employeeRosterDigest,
       catalogStateDigest,
+      providerVersionId: String(env.DEPLOYED_SITE_VERSION_ID || "").trim(),
+      providerArchiveSha256: String(env.DEPLOYED_SITE_ARCHIVE_SHA256 || "").trim().toLowerCase(),
       policySha256: POLICY_RELEASE.sha256,
       policyEvidenceRef: configuredPolicyEvidenceRef(env),
       policyStatus: POLICY_RELEASE.status,

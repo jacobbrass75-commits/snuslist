@@ -2,11 +2,42 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
-import { getCommerceState, getSubscriptionState } from "../worker/commerce.js";
+import { getCommerceState, getSubscriptionState, normalizeProviderAddress } from "../worker/commerce.js";
 import { REQUIRED_COMMERCE_CONTROLS } from "../worker/lib.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
 
 setFinalPolicyFixture();
+
+test("provider-normalized delivery addresses enforce customer field limits and reject control characters", () => {
+  assert.deepEqual(normalizeProviderAddress({
+    line1: " 123   Main Street ",
+    line2: " Unit 4B ",
+    city: " Boulder ",
+    state: "co",
+    postalCode: "80302",
+    country: "us"
+  }), {
+    line1: "123 Main Street",
+    line2: "Unit 4B",
+    city: "Boulder",
+    state: "CO",
+    postalCode: "80302",
+    country: "US"
+  });
+
+  for (const normalizedAddress of [
+    { line1: "x".repeat(121), line2: "", city: "Boulder" },
+    { line1: "123 Main Street", line2: "x".repeat(81), city: "Boulder" },
+    { line1: "123 Main Street", line2: "", city: "x".repeat(81) },
+    { line1: "123 Main\nStreet", line2: "", city: "Boulder" },
+    { line1: "123 Main Street", line2: "Unit\u00004B", city: "Boulder" }
+  ]) {
+    assert.throws(
+      () => normalizeProviderAddress({ ...normalizedAddress, state: "CO", postalCode: "80302", country: "US" }),
+      (error) => error?.status === 502 && error?.code === "address_provider_response_invalid"
+    );
+  }
+});
 
 function setFinalPolicyFixture() {
   POLICY_RELEASE.status = "final";
@@ -229,11 +260,18 @@ test("monthly checkout has an independent kill switch, terms, portal, and approv
 
 test("commerce incident gate covers readiness notification, renewal, route, and active-delivery blockers", () => {
   const commerce = readFileSync(resolve(import.meta.dirname, "..", "worker", "commerce.js"), "utf8");
+  assert.match(commerce, /waitlist_outbox[\s\S]*attempts >= 3 OR created_at <= \?/);
+  assert.match(commerce, /commerce_outbox[\s\S]*attempts >= 3 OR created_at <= \?/);
+  assert.match(commerce, /inventory_custody_movements[\s\S]*expired_available_lots|inventory_lots[\s\S]*expires_at IS NOT NULL AND expires_at <= \?/);
+  assert.match(commerce, /inventory_lot_receipts receipt WHERE receipt\.lot_id = lot\.id/);
   assert.match(commerce, /commerce_outbox outbox[\s\S]*outbox\.status = 'failed'[\s\S]*notification:terminal:commerce:/);
   assert.match(commerce, /reservation\.renewal_attempt_id IS NOT NULL[\s\S]*slot\.cutoff_at <= \?/);
+  assert.match(commerce, /next_charge_at IS NULL OR next_charge_at <= \?[\s\S]*renewal_scan_at IS NULL OR renewal_scan_at < \?/);
+  assert.doesNotMatch(commerce, /next_charge_at IS NULL OR next_charge_at <= \?[\s\S]{0,120}15 \* 60 \* 1000/);
   assert.match(commerce, /orders\.status IN \('paid_pending_review', 'scheduled', 'out_for_delivery', 'failed_delivery'\)/);
   assert.match(commerce, /reserved[^]*> slot\.stop_capacity/);
   assert.match(commerce, /right_slot\.assigned_employee_ref = left_slot\.assigned_employee_ref/);
+  assert.match(commerce, /zone\.status != 'active'[\s\S]*booked_location\.status != 'active'[\s\S]*booked_location\.license_expires_at <= slot\.ends_at/);
   assert.match(commerce, /slot\.assigned_employee_ref NOT IN/);
   assert.match(commerce, /reservation\.status = 'held' AND reservation\.hold_expires_at <= \?/);
 });

@@ -6,6 +6,7 @@ import { createMigratedD1 } from "./helpers/d1.js";
 import { POLICY_RELEASE } from "../worker/policy-release.js";
 import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../worker/provider-readiness.js";
 import { processCommerceOutbox } from "../worker/notifications.js";
+import { hasAuthenticCheckoutFlowCookie } from "../worker/commerce.js";
 
 const ORIGIN = "https://shop.example.com";
 
@@ -51,7 +52,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     occurredAt: now + 1
   });
   native.prepare(`
-    INSERT INTO inventory_lots VALUES ('lot_bad', 'SKU-1', '', '', 5, 5, ?, ?, ?, ?)
+    INSERT INTO inventory_lots VALUES ('lot_bad', 'SKU-1', '', '', 5, 0, ?, ?, ?, ?)
   `).run(now - 1000, now + 30 * 24 * 60 * 60 * 1000, now, now);
   native.prepare(`
     INSERT INTO catalog_skus (
@@ -68,7 +69,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     INSERT INTO catalog_prices VALUES ('SKU-BAD', 'stripe', 'one_time', 'price_badABC', 1000, 'usd', NULL, 1, ?, ?)
   `).run(now, now);
   native.prepare(`
-    INSERT INTO inventory_lots VALUES ('lot_bad_sku', 'SKU-BAD', 'LOT-BAD-SKU', 'invoice_bad_sku', 5, 5, ?, ?, ?, ?)
+    INSERT INTO inventory_lots VALUES ('lot_bad_sku', 'SKU-BAD', 'LOT-BAD-SKU', 'invoice_bad_sku', 5, 0, ?, ?, ?, ?)
   `).run(now, now + 45 * 24 * 60 * 60 * 1000, now, now);
   const encodedKey = Buffer.alloc(32, 17).toString("base64");
   const env = {
@@ -201,7 +202,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const storefrontResponse = await callApi(worker, env, "/api/v1/storefront", { method: "GET" });
   assert.equal(storefrontResponse.status, 200);
   const storefront = await storefrontResponse.json();
-  assert.equal(storefront.commerce.available, true);
+  assert.equal(storefront.commerce.available, true, JSON.stringify(storefront.commerce));
   assert.equal(storefront.commerce.turnstileSiteKey, "turnstile-site-key");
   assert.equal(storefront.products.length, 1);
   assert.equal(storefront.products[0].displayName, "77 Watermelon Ice Strong");
@@ -368,7 +369,6 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal((await duplicatePause.json()).duplicate, true);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'commerce.checkout_paused'").get().count, 1);
   native.prepare("UPDATE site_settings SET commerce_paused = 0 WHERE id = 1").run();
-  native.prepare("UPDATE inventory_lots SET quantity_available = 5 WHERE id IN ('lot_bad', 'lot_bad_sku')").run();
 
   const validInviteStatus = await callApi(worker, env, "/api/v1/member-invites/status", {
     method: "POST", body: { memberInvite }
@@ -397,6 +397,13 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     method: "POST", body: { turnstileToken: "wrong-host" }
   });
   assert.equal(wrongHostBotCheck.status, 400);
+  providerState.oversizedTurnstileResponse = true;
+  const oversizedBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", {
+    method: "POST", body: { turnstileToken: "oversized-response" }
+  });
+  providerState.oversizedTurnstileResponse = false;
+  assert.equal(oversizedBotCheck.status, 400);
+  assert.equal((await oversizedBotCheck.json()).error, "bot_check_failed");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM checkout_flows").get().count, 0);
   const missingMemberInvite = await callApi(worker, env, "/api/v1/checkout/flows", {
     method: "POST", body: { turnstileToken: "valid-no-member-invite" }
@@ -412,8 +419,17 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(flowPayload.privacyPolicyVersion, "privacy-2026-08-02");
   const cookie = flowResponse.headers.get("set-cookie").split(";", 1)[0];
   assert.match(cookie, /^__Host-snus_flow=/);
+  const signedCookieParts = cookie.split("=", 2)[1].split(".");
+  assert.equal(signedCookieParts.length, 4);
+  assert.match(signedCookieParts[2], /^[0-9]{13}$/);
+  const cookieRequest = new Request(`${ORIGIN}/api/v1/storefront`, { headers: { Cookie: cookie } });
+  assert.equal(await hasAuthenticCheckoutFlowCookie(cookieRequest, env), true);
+  assert.equal(await hasAuthenticCheckoutFlowCookie(cookieRequest, env, Number(signedCookieParts[2]) + 1), false);
   const flowId = cookie.split("=", 2)[1].split(".", 1)[0];
   assert.equal(native.prepare("SELECT member_id FROM checkout_flows WHERE id = ?").get(flowId).member_id, "member_checkout");
+  const privateStorefront = await callApi(worker, env, "/api/v1/storefront", { cookie });
+  assert.equal(privateStorefront.status, 200, await privateStorefront.clone().text());
+  assert.equal(privateStorefront.headers.get("Cache-Control"), "no-store");
   const reusedBotCheck = await callApi(worker, env, "/api/v1/checkout/flows", {
     method: "POST", body: { turnstileToken: "valid-checkout" }
   });
@@ -454,6 +470,15 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   assert.equal(malformedDeliveryResponse.status, 422);
   assert.equal((await malformedDeliveryResponse.json()).error, "address_unverified");
+  providerState.oversizedAddressResponse = true;
+  const oversizedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
+    method: "POST",
+    cookie,
+    body: { ...deliveryInput, phone: "303-555-0102" }
+  });
+  providerState.oversizedAddressResponse = false;
+  assert.equal(oversizedDeliveryResponse.status, 422);
+  assert.equal((await oversizedDeliveryResponse.json()).error, "address_unverified");
   providerState.addressVerified = true;
 
   const deliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
@@ -470,7 +495,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.deepEqual(delivery.normalizedAddress, {
     line1: "123 Main Street", line2: "4B", city: "Boulder", state: "CO", postalCode: "80302", country: "US"
   });
-  assert.equal(providerState.addressCalls, 2);
+  assert.equal(providerState.addressCalls, 3);
   const reusedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
     method: "POST",
     cookie,
@@ -484,10 +509,10 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   });
   assert.equal(reusedDeliveryResponse.status, 200, await reusedDeliveryResponse.clone().text());
   assert.deepEqual(await reusedDeliveryResponse.json(), delivery);
-  assert.equal(providerState.addressCalls, 2);
+  assert.equal(providerState.addressCalls, 3);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM verification_grants WHERE flow_id = ? AND kind = 'delivery'").get(flowId).count, 1);
 
-  for (let attempt = 3; attempt <= 5; attempt += 1) {
+  for (let attempt = 4; attempt <= 5; attempt += 1) {
     const editedDeliveryResponse = await callApi(worker, env, "/api/v1/checkout/delivery-grants", {
       method: "POST",
       cookie,
@@ -545,8 +570,21 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     WHERE flow_id = ? AND kind = 'age' AND status = 'pending'
   `).run(now - 1, flowId);
   providerState.ageResponseStatus = null;
+  providerState.oversizedAgeResponse = true;
+  const oversizedAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
+  assert.equal(oversizedAgeStart.status, 503);
+  assert.equal((await oversizedAgeStart.json()).error, "age_provider_reconciliation_pending");
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, failure_code FROM verification_grants
+    WHERE flow_id = ? AND kind = 'age' ORDER BY rowid DESC LIMIT 1
+  `).get(flowId) }, { status: "pending", failure_code: "provider_response_invalid" });
+  native.prepare(`
+    UPDATE verification_grants SET expires_at = ?
+    WHERE flow_id = ? AND kind = 'age' AND status = 'pending'
+  `).run(now - 1, flowId);
+  providerState.oversizedAgeResponse = false;
   const retryFlow = native.prepare("SELECT id, expires_at FROM checkout_flows WHERE id = ?").get(flowId);
-  for (let attempt = 1; attempt <= 4; attempt += 1) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     const historicalFlowId = crypto.randomUUID();
     native.prepare(`
       INSERT INTO checkout_flows (id, member_id, cookie_secret_hash, status, created_at, last_seen_at, expires_at)
@@ -567,7 +605,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const concurrentAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
   assert.equal(concurrentAgeStart.status, 409);
   assert.equal((await concurrentAgeStart.json()).error, "age_verification_pending");
-  assert.equal(providerState.ageCalls, 2);
+  assert.equal(providerState.ageCalls, 3);
   releaseAgeProvider();
   const ageStartResponse = await ageStartPromise;
   assert.equal(ageStartResponse.status, 201);
@@ -579,7 +617,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const duplicateAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
   assert.equal(duplicateAgeStart.status, 409);
   assert.equal((await duplicateAgeStart.json()).error, "age_verification_pending");
-  assert.equal(providerState.ageCalls, 2);
+  assert.equal(providerState.ageCalls, 3);
 
   const ageEvent = JSON.stringify({
     providerRef: "age_ref_123",
@@ -601,7 +639,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const budgetedAgeStart = await callApi(worker, env, "/api/v1/checkout/age-grants", { method: "POST", cookie, body: checkoutIntent });
   assert.equal(budgetedAgeStart.status, 429);
   assert.equal((await budgetedAgeStart.json()).error, "age_verification_limit");
-  assert.equal(providerState.ageCalls, 2);
+  assert.equal(providerState.ageCalls, 3);
   assert.equal(native.prepare(`
     SELECT COUNT(*) AS count FROM verification_grants grant
     JOIN checkout_flows flow ON flow.id = grant.flow_id
@@ -752,7 +790,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(new Set(providerState.sessionIdempotencyKeys).size, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE object_ref = ? AND action = 'checkout.provider_session_recovered'").get(ambiguousAttempt.id).count, 1);
   assert.equal(native.prepare("SELECT SUM(quantity_available) AS quantity FROM inventory_lots WHERE id IN ('lot_1', 'lot_2')").get().quantity, 0);
-  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_bad'").get().quantity_available, 5);
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_bad'").get().quantity_available, 0);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations").get().count, 2);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM inventory_reservations WHERE lot_id = 'lot_bad'").get().count, 0);
 
@@ -1080,7 +1118,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const rosterDriftReport = await rosterDriftReadiness.json();
   const rosterDriftCheck = rosterDriftReport.checks.find((check) => check.id === "route_capacity");
   assert.equal(rosterDriftCheck.status, "blocked");
-  assert.match(rosterDriftCheck.detail, /1 booked route has inactive roster or exact evidence/);
+  assert.match(rosterDriftCheck.detail, /1 booked route has inactive zone, location, roster, or exact evidence/);
   assert.equal(rosterDriftReport.summary.ineligibleBookedRoutes, 1);
   const rosterDriftRoutes = await callApi(worker, env, "/api/v1/internal/route-slots", {
     method: "GET", headers: operatorHeaders
@@ -3029,6 +3067,10 @@ function recordInventoryReceipt(database, { lotId, supplierInvoiceRef, quantity,
   );
 }
 
+function oversizedProviderJsonResponse() {
+  return Response.json({ padding: "x".repeat(512 * 1024) });
+}
+
 function providerFetch(state, now) {
   return async (url, options = {}) => {
     const target = String(url);
@@ -3049,6 +3091,7 @@ function providerFetch(state, now) {
       const usedTurnstileTokens = state.usedTurnstileTokens ||= new Set();
       const valid = Boolean(token) && !usedTurnstileTokens.has(token);
       if (token) usedTurnstileTokens.add(token);
+      if (state.oversizedTurnstileResponse) return oversizedProviderJsonResponse();
       return Response.json({
         success: valid,
         action: token === "wrong-action" ? "waitlist" : "checkout_flow",
@@ -3057,6 +3100,7 @@ function providerFetch(state, now) {
     }
     if (target === "https://address.example.test/verify") {
       state.addressCalls = Number(state.addressCalls || 0) + 1;
+      if (state.oversizedAddressResponse) return oversizedProviderJsonResponse();
       return Response.json({
         verified: state.addressVerified ?? true,
         reference: `address_ref_${state.addressCalls}`,
@@ -3072,6 +3116,7 @@ function providerFetch(state, now) {
       state.ageState = request.state;
       state.ageSubjectBinding = request.subjectBinding;
       assert.equal(request.expectedRecipientName, "Ada Lovelace");
+      if (state.oversizedAgeResponse) return oversizedProviderJsonResponse();
       if (state.ageResponseStatus) {
         return Response.json({ error: "provider unavailable" }, { status: state.ageResponseStatus });
       }

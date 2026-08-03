@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readMigrationJournalHead, readPackagedBuildProvenance } from "./build-provenance.mjs";
@@ -25,23 +25,26 @@ const PACKET_MAX_BYTES = 64 * 1024;
 const PACKET_MAX_AGE_MS = 15 * 60 * 1000;
 const PACKET_MAX_LIFETIME_MS = 60 * 60 * 1000;
 const READINESS_MAX_AGE_MS = 5 * 60 * 1000;
+const DEPLOYMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const OPERATING_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
 const HEX_40 = /^[a-f0-9]{40}$/;
 const HEX_64 = /^[a-f0-9]{64}$/;
 const MIGRATION_HEAD = /^\d{4}_[A-Za-z0-9_]+$/;
 const RELEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$/;
+const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._~-]{7,199}$/;
+const PROVIDER_CONTENT_HASH = /^sha256:([a-f0-9]{64})$/;
 const OPAQUE_REF = /^[a-z][a-z0-9._-]{1,31}:[A-Za-z0-9][A-Za-z0-9._:/#-]{2,159}$/;
 const FORBIDDEN_VALUE = /(?:\bBearer\s|\b(?:sk|rk)_(?:test|live)_|\bwhsec_|\b(?:token|password|secret|private[_-]?key|api[_-]?key)\b)/i;
 const FORBIDDEN_KEY = /(?:secret|password|token|privateKey|apiKey|encryptionKey|webhookKey)/i;
 
 const ROOT_KEYS = ["schemaVersion", "releaseId", "scope", "generatedAt", "validUntil", "source", "deployment", "controls", "ownerDecision"];
-const SOURCE_KEYS = ["gitCommit", "migrationHead", "artifactSha256", "policySha256", "policyEvidenceRef", "catalogSha256"];
-const DEPLOYMENT_KEYS = ["buildGitCommit", "buildDirty", "buildTimestamp", "migrationHead", "publicOrigin", "supportEmail", "businessName", "sourceRetailLocationId", "paymentMode", "providerConfigDigest", "employeeRosterDigest", "catalogStateDigest", "switches"];
+const SOURCE_KEYS = ["gitCommit", "migrationHead", "artifactSha256", "uploadedArchiveSha256", "uploadedArchiveFileCount", "policySha256", "policyEvidenceRef", "catalogSha256"];
+const DEPLOYMENT_KEYS = ["buildGitCommit", "buildDirty", "buildTimestamp", "migrationHead", "publicOrigin", "supportEmail", "businessName", "sourceRetailLocationId", "paymentMode", "providerConfigDigest", "employeeRosterDigest", "catalogStateDigest", "providerProjectId", "providerVersionId", "providerVersionNumber", "providerArchiveSha256", "providerDeploymentId", "providerEnvRevision", "switches"];
 const SWITCH_KEYS = ["waitlistEnabled", "liveCheckoutEnabled", "promotionsEnabled", "subscriptionsEnabled", "allowTestCheckout", "commercePaused"];
 const CONTROL_KEYS = ["control", "jurisdiction", "evidenceRef", "ownerRef", "approvedAt", "lastReviewedAt", "expiresAt"];
 const DECISION_KEYS = ["status", "ownerRef", "decidedAt", "evidenceRef"];
 
-export function inspectProductionEvidence({ packet, readiness, deployedPolicy, sourceContext }, options = {}) {
+export function inspectProductionEvidence({ packet, readiness, deployedPolicy, deployedVersion, deploymentStatus, siteState, environmentState, sourceContext }, options = {}) {
   const now = options.now ?? Date.now();
   const blockers = [];
   const add = (code, path, message) => blockers.push({ code, path, message });
@@ -60,11 +63,15 @@ export function inspectProductionEvidence({ packet, readiness, deployedPolicy, s
   for (const field of ["artifactSha256", "policySha256", "catalogSha256"]) {
     if (!HEX_64.test(String(source[field] || ""))) add("digest_invalid", `$.source.${field}`, "Record a lowercase SHA-256 digest.");
   }
+  if (!HEX_64.test(String(source.uploadedArchiveSha256 || ""))) add("uploaded_archive_digest_invalid", "$.source.uploadedArchiveSha256", "Record the exact retained upload's lowercase SHA-256 digest.");
+  if (!Number.isSafeInteger(source.uploadedArchiveFileCount) || source.uploadedArchiveFileCount < 1) add("uploaded_archive_file_count_invalid", "$.source.uploadedArchiveFileCount", "Record the exact retained upload's positive file count.");
   if (source.policyEvidenceRef !== `policy-sha256:${source.policySha256 || ""}`) add("policy_ref_invalid", "$.source.policyEvidenceRef", "The policy evidence reference must bind the recorded policy digest.");
   if (sourceContext?.clean !== true) add("source_dirty", "sourceContext.clean", "Commit or remove every source change before recording launch evidence.");
   compare(source.gitCommit, sourceContext?.gitCommit, "git_commit_mismatch", "$.source.gitCommit", "The packet does not bind the checked source commit.", add);
   compare(source.migrationHead, sourceContext?.migrationHead, "migration_head_mismatch", "$.source.migrationHead", "The packet does not bind the checked migration journal head.", add);
   compare(source.artifactSha256, sourceContext?.artifactSha256, "artifact_digest_mismatch", "$.source.artifactSha256", "The packet does not bind the checked deployment artifact.", add);
+  compare(source.uploadedArchiveSha256, sourceContext?.uploadedArchiveSha256, "uploaded_archive_digest_mismatch", "$.source.uploadedArchiveSha256", "The packet does not bind the exact retained upload bytes.", add);
+  compare(source.uploadedArchiveFileCount, sourceContext?.uploadedArchiveFileCount, "uploaded_archive_file_count_mismatch", "$.source.uploadedArchiveFileCount", "The packet does not bind the exact retained upload file count.", add);
   compare(source.catalogSha256, sourceContext?.catalogSha256, "catalog_digest_mismatch", "$.source.catalogSha256", "The packet does not bind the checked product manifest.", add);
   compare(source.policySha256, sourceContext?.localPolicy?.sha256, "local_policy_mismatch", "$.source.policySha256", "The packet does not bind the local policy release.", add);
   compare(source.policyEvidenceRef, sourceContext?.localPolicy?.evidenceRef, "local_policy_ref_mismatch", "$.source.policyEvidenceRef", "The packet policy reference differs from the local release.", add);
@@ -74,6 +81,7 @@ export function inspectProductionEvidence({ packet, readiness, deployedPolicy, s
 
   validateDeployedPolicy(deployedPolicy, sourceContext?.localPolicy, source, add);
   validateDeployment(packet?.deployment, readiness, source, sourceContext?.packagedBuildProvenance, add);
+  validateProviderDeployment(packet?.deployment, deployedVersion, deploymentStatus, siteState, environmentState, readiness, source, sourceContext, now, add);
   validateReadiness(readiness, now, add);
   validateControls(packet?.controls, scopeControls, readiness?.controlEvidence, source.policyEvidenceRef, now, add);
   validateOwnerDecision(packet?.ownerDecision, packet, readiness, now, add);
@@ -84,7 +92,7 @@ export function inspectProductionEvidence({ packet, readiness, deployedPolicy, s
     technicalStatus: blockers.length ? "blocked" : "passed",
     evidenceReferencesStatus: blockers.length ? "incomplete_or_mismatched" : "recorded_and_matched",
     blockers,
-    note: "This check verifies freshness, completeness, and technical consistency of evidence references. It does not verify document contents, establish legal approval, enable checkout, or replace owner, counsel, regulator, tax, or payment-provider review."
+    note: "This check verifies freshness, completeness, and technical consistency of supplied evidence references. Sites connector result JSON and capturedAt values are operator-attested inputs: this local checker cannot authenticate their acquisition provenance or independently prove the provider's current live-version identity. It does not verify document contents, establish legal approval, enable checkout, or replace owner, counsel, regulator, tax, or payment-provider review."
   };
 }
 
@@ -172,6 +180,121 @@ function validateDeployment(deployment, readiness, source, packaged, add) {
     compare(deployment?.[field], binding?.[field], "deployment_binding_mismatch", `$.deployment.${field}`, `${field} differs from authenticated readiness.`, add);
   }
   for (const key of SWITCH_KEYS) compare(deployment?.switches?.[key], binding?.switches?.[key], "switch_binding_mismatch", `$.deployment.switches.${key}`, `${key} differs from authenticated readiness.`, add);
+}
+
+function validateProviderDeployment(deployment, deployedVersion, deploymentStatus, siteState, environmentState, readiness, source, sourceContext, now, add) {
+  if (!isPlainObject(deployedVersion)) {
+    add("deployed_version_missing", "deployedVersion", "Capture the exact Sites saved-version result used for this deployment.");
+    return;
+  }
+  if (!isPlainObject(deploymentStatus)) {
+    add("deployment_status_missing", "deploymentStatus", "Capture the successful Sites deployment result for the saved version.");
+    return;
+  }
+  const archive = deployedVersion.archive_storage;
+  const versionSource = deployedVersion.source;
+  if (!PROVIDER_ID.test(String(deployedVersion.id || ""))) add("provider_version_id_invalid", "deployedVersion.id", "The Sites version capture has no valid version identifier.");
+  if (!PROVIDER_ID.test(String(deployedVersion.project_id || ""))) add("provider_project_id_invalid", "deployedVersion.project_id", "The Sites version capture has no valid project identifier.");
+  if (!Number.isSafeInteger(deployedVersion.version_number) || deployedVersion.version_number < 1) add("provider_version_number_invalid", "deployedVersion.version_number", "The Sites version number must be a positive integer.");
+  if (!isPlainObject(versionSource) || !HEX_40.test(String(versionSource?.commit_sha || ""))) add("provider_version_commit_invalid", "deployedVersion.source.commit_sha", "The Sites version must expose its exact source commit.");
+  if (!isPlainObject(archive) || !PROVIDER_CONTENT_HASH.test(String(archive?.content_hash || ""))) add("provider_archive_digest_invalid", "deployedVersion.archive_storage.content_hash", "The Sites version must expose a SHA-256 archive content hash.");
+  if (archive?.file_count != null && (!Number.isSafeInteger(archive.file_count) || archive.file_count < 1)) add("provider_archive_file_count_invalid", "deployedVersion.archive_storage.file_count", "When present, the Sites archive file count must be a positive integer.");
+  if (archive?.size_bytes != null && (!Number.isSafeInteger(archive.size_bytes) || archive.size_bytes < 1)) add("provider_archive_size_invalid", "deployedVersion.archive_storage.size_bytes", "When present, the Sites archive byte size must be a positive integer.");
+
+  compare(deployment?.providerProjectId, deployedVersion.project_id, "provider_project_binding_mismatch", "$.deployment.providerProjectId", "The packet does not bind the captured Sites project.", add);
+  compare(deployedVersion.project_id, sourceContext?.siteProjectId, "configured_project_mismatch", "deployedVersion.project_id", "The saved version does not belong to the Sites project configured in .openai/hosting.json.", add);
+  compare(deployment?.providerVersionId, deployedVersion.id, "provider_version_binding_mismatch", "$.deployment.providerVersionId", "The packet does not bind the captured Sites version.", add);
+  compare(deployment?.providerVersionNumber, deployedVersion.version_number, "provider_version_number_mismatch", "$.deployment.providerVersionNumber", "The packet does not bind the captured Sites version number.", add);
+  compare(deployment?.providerArchiveSha256, String(archive?.content_hash || "").replace(/^sha256:/, ""), "provider_archive_binding_mismatch", "$.deployment.providerArchiveSha256", "The packet does not bind the provider-stored deployment archive.", add);
+  if (archive?.file_count != null) compare(archive.file_count, source?.uploadedArchiveFileCount, "provider_archive_file_count_mismatch", "deployedVersion.archive_storage.file_count", "The provider-stored archive file count differs from the exact retained upload.", add);
+  if (sourceContext?.archiveMatchesDist !== true) add("uploaded_archive_dist_mismatch", "sourceContext.archiveMatchesDist", "The retained upload does not contain the exact retained dist plus only the expected Sites metadata.");
+  compare(versionSource?.commit_sha, source?.gitCommit, "provider_version_commit_mismatch", "deployedVersion.source.commit_sha", "The provider-stored version was not built from the packet source commit.", add);
+  compare(readiness?.releaseBinding?.providerVersionId, deployedVersion.id, "runtime_version_binding_mismatch", "readiness.releaseBinding.providerVersionId", "The current Worker does not report the captured saved version.", add);
+  compare(readiness?.releaseBinding?.providerArchiveSha256, String(archive?.content_hash || "").replace(/^sha256:/, ""), "runtime_archive_binding_mismatch", "readiness.releaseBinding.providerArchiveSha256", "The current Worker does not report the provider-stored archive digest.", add);
+  if (!HEX_64.test(String(deployment?.providerArchiveSha256 || ""))) add("provider_archive_packet_digest_invalid", "$.deployment.providerArchiveSha256", "Record the provider-stored archive SHA-256 digest.");
+
+  if (!PROVIDER_ID.test(String(deploymentStatus.id || ""))) add("provider_deployment_id_invalid", "deploymentStatus.id", "The Sites deployment capture has no valid deployment identifier.");
+  if (deploymentStatus.status !== "succeeded" || deploymentStatus.type !== "publish") add("provider_deployment_not_live", "deploymentStatus.status", "Production evidence requires a successful published Sites deployment.");
+  if (!Number.isSafeInteger(deploymentStatus.env_set_revision) || deploymentStatus.env_set_revision < 1) add("provider_env_revision_invalid", "deploymentStatus.env_set_revision", "The Sites deployment must expose a positive environment revision.");
+  compare(deployment?.providerDeploymentId, deploymentStatus.id, "provider_deployment_binding_mismatch", "$.deployment.providerDeploymentId", "The packet does not bind the captured Sites deployment.", add);
+  compare(deployment?.providerEnvRevision, deploymentStatus.env_set_revision, "provider_env_revision_mismatch", "$.deployment.providerEnvRevision", "The packet does not bind the deployed environment revision.", add);
+  compare(deploymentStatus.version_id, deployedVersion.id, "provider_deployed_version_mismatch", "deploymentStatus.version_id", "The successful deployment does not reference the captured saved version.", add);
+  compare(deploymentStatus.project_id, deployedVersion.project_id, "provider_deployment_project_mismatch", "deploymentStatus.project_id", "The version and deployment belong to different Sites projects.", add);
+  if (!parseCapturedDeploymentOrigin(deploymentStatus.url)) add("provider_deployment_url_invalid", "deploymentStatus.url", "The successful deployment must expose an HTTPS provider URL.");
+  const deploymentUpdatedAt = Date.parse(String(deploymentStatus.updated_at || ""));
+  if (!Number.isFinite(deploymentUpdatedAt)) add("provider_deployment_time_invalid", "deploymentStatus.updated_at", "The Sites deployment must expose a valid update timestamp.");
+  else if (isTimestamp(readiness?.generatedAt) && (deploymentUpdatedAt > readiness.generatedAt || deploymentUpdatedAt < readiness.generatedAt - DEPLOYMENT_MAX_AGE_MS)) add("provider_deployment_stale", "deploymentStatus.updated_at", "Capture readiness within 24 hours of the successful deployment and after it completed.");
+
+  validateCurrentSiteState(siteState, deployedVersion, deploymentStatus, sourceContext, readiness, deploymentUpdatedAt, now, add);
+  validateCurrentEnvironmentState(environmentState, deployedVersion, deploymentStatus, deployment, archive, readiness, deploymentUpdatedAt, now, add);
+}
+
+function validateCurrentSiteState(siteState, deployedVersion, deploymentStatus, sourceContext, readiness, deploymentUpdatedAt, now, add) {
+  if (!isPlainObject(siteState)) {
+    add("site_state_missing", "siteState", "Capture the current Sites project result after deployment.");
+    return;
+  }
+  compare(siteState.id, sourceContext?.siteProjectId, "site_state_project_mismatch", "siteState.id", "The current Sites state does not match .openai/hosting.json.", add);
+  compare(siteState.id, deployedVersion?.project_id, "site_version_project_mismatch", "siteState.id", "The current Sites state and saved version belong to different projects.", add);
+  compare(siteState.latest_version_number, deployedVersion?.version_number, "site_latest_version_mismatch", "siteState.latest_version_number", "The captured saved version is not the current latest Sites version.", add);
+  if (siteState.status !== "active" || siteState.disabled_by != null) add("site_state_inactive", "siteState.status", "The Sites project is not active.");
+  validateCaptureFreshness(siteState.capturedAt, readiness?.generatedAt, deploymentUpdatedAt, now, "siteState.capturedAt", add);
+  const siteUpdatedAt = Date.parse(String(siteState.updated_at || ""));
+  if (!Number.isFinite(siteUpdatedAt) || !Number.isFinite(deploymentUpdatedAt) || Math.abs(siteUpdatedAt - deploymentUpdatedAt) > 5_000) {
+    add("site_live_deployment_time_mismatch", "siteState.updated_at", "The current Sites project update does not match the captured successful deployment; capture the deployment that is live now.");
+  }
+  const currentLive = parseCapturedDeploymentUrl(siteState.current_live_url);
+  const deployedLive = parseCapturedDeploymentUrl(deploymentStatus?.url);
+  if (!currentLive || currentLive !== deployedLive) add("site_live_deployment_mismatch", "siteState.current_live_url", "The current live Sites URL does not match the captured successful deployment.");
+}
+
+function validateCurrentEnvironmentState(environmentState, deployedVersion, deploymentStatus, deployment, archive, readiness, deploymentUpdatedAt, now, add) {
+  if (!isPlainObject(environmentState)) {
+    add("environment_state_missing", "environmentState", "Capture the current Sites environment result after deployment.");
+    return;
+  }
+  compare(environmentState.project_id, deployedVersion?.project_id, "environment_project_mismatch", "environmentState.project_id", "The current environment and saved version belong to different Sites projects.", add);
+  compare(environmentState.revision, deploymentStatus?.env_set_revision, "environment_revision_deployment_mismatch", "environmentState.revision", "The current Sites environment revision differs from the deployed revision.", add);
+  compare(environmentState.revision, deployment?.providerEnvRevision, "environment_revision_packet_mismatch", "environmentState.revision", "The packet does not bind the current Sites environment revision.", add);
+  validateCaptureFreshness(environmentState.capturedAt, readiness?.generatedAt, deploymentUpdatedAt, now, "environmentState.capturedAt", add);
+  if (!Number.isSafeInteger(environmentState.revision) || environmentState.revision < 1) add("environment_revision_invalid", "environmentState.revision", "The current Sites environment revision must be a positive integer.");
+  if (!Array.isArray(environmentState.entries)) add("environment_entries_invalid", "environmentState.entries", "The current Sites environment capture is incomplete.");
+  else {
+    if (environmentState.entries.some((entry) => entry?.is_secret === true && entry.value != null)) add("environment_secret_exposed", "environmentState.entries", "The environment capture must not contain secret values.");
+    const values = new Map(environmentState.entries.map((entry) => [entry?.key, entry?.value]));
+    compare(values.get("DEPLOYED_SITE_VERSION_ID"), deployedVersion?.id, "environment_version_binding_mismatch", "environmentState.entries", "The current Sites environment does not bind the deployed saved version.", add);
+    compare(values.get("DEPLOYED_SITE_ARCHIVE_SHA256"), String(archive?.content_hash || "").replace(/^sha256:/, ""), "environment_archive_binding_mismatch", "environmentState.entries", "The current Sites environment does not bind the deployed archive digest.", add);
+  }
+}
+
+function validateCaptureFreshness(capturedAt, readinessAt, deploymentUpdatedAt, now, path, add) {
+  if (
+    !isTimestamp(capturedAt) || !isTimestamp(readinessAt) || !Number.isFinite(deploymentUpdatedAt) ||
+    capturedAt < now - READINESS_MAX_AGE_MS || capturedAt > readinessAt ||
+    capturedAt < readinessAt - 60_000 || capturedAt < deploymentUpdatedAt
+  ) {
+    add("provider_capture_stale", path, "Capture current provider state after deployment and no more than one minute before the live readiness snapshot.");
+  }
+}
+
+function parseCapturedDeploymentOrigin(value) {
+  try {
+    const url = new URL(String(value || ""));
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+function parseCapturedDeploymentUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return null;
+    return `${url.origin}${url.pathname.replace(/\/$/, "") || "/"}`;
+  } catch {
+    return null;
+  }
 }
 
 function validateReadiness(readiness, now, add) {
@@ -292,7 +415,7 @@ function compare(actual, expected, code, path, message, add) {
   if (actual !== expected) add(code, path, message);
 }
 
-export function createProductionEvidenceDraft({ readiness, sourceContext }, options = {}) {
+export function createProductionEvidenceDraft({ readiness, deployedVersion, deploymentStatus, sourceContext }, options = {}) {
   const now = options.now ?? Date.now();
   const scope = options.scope || "one_time_checkout";
   const requiredControls = expectedControls(scope, (code, path, message) => {
@@ -312,6 +435,8 @@ export function createProductionEvidenceDraft({ readiness, sourceContext }, opti
       gitCommit: sourceContext.gitCommit || "",
       migrationHead: sourceContext.migrationHead || "",
       artifactSha256: sourceContext.artifactSha256 || "",
+      uploadedArchiveSha256: sourceContext.uploadedArchiveSha256 || "",
+      uploadedArchiveFileCount: sourceContext.uploadedArchiveFileCount || 0,
       policySha256: sourceContext.localPolicy?.sha256 || "",
       policyEvidenceRef: sourceContext.localPolicy?.evidenceRef || "",
       catalogSha256: sourceContext.catalogSha256 || ""
@@ -329,6 +454,12 @@ export function createProductionEvidenceDraft({ readiness, sourceContext }, opti
       providerConfigDigest: binding.providerConfigDigest || "",
       employeeRosterDigest: binding.employeeRosterDigest || "",
       catalogStateDigest: binding.catalogStateDigest || "",
+      providerProjectId: deployedVersion?.project_id || "",
+      providerVersionId: deployedVersion?.id || "",
+      providerVersionNumber: deployedVersion?.version_number || 0,
+      providerArchiveSha256: String(deployedVersion?.archive_storage?.content_hash || "").replace(/^sha256:/, ""),
+      providerDeploymentId: deploymentStatus?.id || "",
+      providerEnvRevision: deploymentStatus?.env_set_revision || 0,
       switches: {
         waitlistEnabled: binding.switches?.waitlistEnabled ?? null,
         liveCheckoutEnabled: binding.switches?.liveCheckoutEnabled ?? null,
@@ -370,6 +501,42 @@ export function hashArtifact(root) {
   return createHash("sha256").update(JSON.stringify({ schemaVersion: 1, files: manifest })).digest("hex");
 }
 
+export function archiveContainsExactDist(archivePath, distRoot, projectRoot) {
+  const expectedFiles = [];
+  walkFiles(distRoot, distRoot, expectedFiles);
+  const expectedByArchivePath = new Map(expectedFiles.map((file) => [`dist/${file.path}`, file.sha256]));
+  const hostingPath = resolve(projectRoot, ".openai", "hosting.json");
+  if (!existsSync(hostingPath)) return false;
+  expectedByArchivePath.set("dist/.openai/hosting.json", hashFile(hostingPath));
+  const drizzleRoot = resolve(projectRoot, "drizzle");
+  if (existsSync(drizzleRoot)) {
+    const drizzleFiles = [];
+    walkFiles(drizzleRoot, drizzleRoot, drizzleFiles);
+    for (const file of drizzleFiles) expectedByArchivePath.set(`dist/.openai/drizzle/${file.path}`, file.sha256);
+  }
+  const listing = archiveListing(archivePath);
+  if (listing.length !== new Set(listing).size) return false;
+  const archivedFiles = listing.filter((entry) => !entry.endsWith("/"));
+  if (archivedFiles.some((entry) => !expectedByArchivePath.has(entry))) return false;
+  if ([...expectedByArchivePath.keys()].some((entry) => !archivedFiles.includes(entry))) return false;
+  for (const [entry, expectedHash] of expectedByArchivePath) {
+    const bytes = execFileSync("tar", ["-xOzf", archivePath, entry], { encoding: null, maxBuffer: 32 * 1024 * 1024 });
+    if (createHash("sha256").update(bytes).digest("hex") !== expectedHash) return false;
+  }
+  return true;
+}
+
+export function archiveFileCount(archivePath) {
+  const listing = archiveListing(archivePath);
+  if (listing.length !== new Set(listing).size) throw new Error("The retained upload contains duplicate archive entries.");
+  return listing.filter((entry) => !entry.endsWith("/")).length;
+}
+
+function archiveListing(archivePath) {
+  return execFileSync("tar", ["-tzf", archivePath], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 })
+    .split(/\r?\n/).filter(Boolean);
+}
+
 function walkFiles(root, current, files) {
   for (const name of readdirSync(current).sort()) {
     const absolute = resolve(current, name);
@@ -389,17 +556,17 @@ function parseArgs(argv) {
       continue;
     }
     const value = argv[index + 1];
-    if (!new Set(["--packet", "--readiness", "--deployed-policy", "--dist", "--scope"]).has(key) || !value) throw new Error(evidenceUsage());
+    if (!new Set(["--packet", "--readiness", "--deployed-policy", "--deployed-version", "--deployment-status", "--site-state", "--environment", "--dist", "--archive", "--scope"]).has(key) || !value) throw new Error(evidenceUsage());
     result[key.slice(2)] = value;
     index += 2;
   }
-  for (const key of ["readiness", "deployed-policy", "dist"]) if (!result[key]) throw new Error(evidenceUsage());
+  for (const key of ["readiness", "deployed-policy", "deployed-version", "deployment-status", "site-state", "environment", "dist", "archive"]) if (!result[key]) throw new Error(evidenceUsage());
   if (!result.draft && !result.packet) throw new Error(evidenceUsage());
   return result;
 }
 
 function evidenceUsage() {
-  return "Usage: npm run release:evidence -- [--draft] [--scope one_time_checkout] [--packet <private.json>] --readiness <capture.json> --deployed-policy <capture.json> --dist dist";
+  return "Usage: npm run release:evidence -- [--draft] [--scope one_time_checkout] [--packet <private.json>] --readiness <capture.json> --deployed-policy <capture.json> --deployed-version <capture.json> --deployment-status <capture.json> --site-state <capture.json> --environment <capture.json> --dist dist --archive <exact-upload.tar.gz>";
 }
 
 function readJson(path, maximumBytes = Infinity) {
@@ -416,25 +583,35 @@ async function runCli() {
   const gitStatus = execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: root, encoding: "utf8" }).trim();
   const readiness = readJson(resolve(args.readiness));
   const deployedPolicy = readJson(resolve(args["deployed-policy"]));
+  const deployedVersion = readJson(resolve(args["deployed-version"]));
+  const deploymentStatus = readJson(resolve(args["deployment-status"]));
+  const siteState = readJson(resolve(args["site-state"]));
+  const environmentState = readJson(resolve(args.environment));
   const distRoot = resolve(args.dist);
+  const archivePath = resolve(args.archive);
+  const hosting = readJson(resolve(root, ".openai", "hosting.json"));
   const sourceContext = {
     gitCommit,
     clean: gitStatus.length === 0,
     migrationHead: readMigrationJournalHead(root),
     packagedBuildProvenance: readPackagedBuildProvenance(distRoot),
     artifactSha256: hashArtifact(distRoot),
+    uploadedArchiveSha256: hashFile(archivePath),
+    uploadedArchiveFileCount: archiveFileCount(archivePath),
+    archiveMatchesDist: archiveContainsExactDist(archivePath, distRoot, root),
+    siteProjectId: hosting.project_id,
     catalogSha256: hashFile(resolve(root, "public", "product-reference", "catalog.json")),
     localPolicy: policyModule.POLICY_RELEASE,
     staticBlockers: inspectStaticRelease(readStaticReleaseSources(root))
   };
   if (args.draft) {
-    console.log(JSON.stringify(createProductionEvidenceDraft({ readiness, deployedPolicy, sourceContext }, {
+    console.log(JSON.stringify(createProductionEvidenceDraft({ readiness, deployedPolicy, deployedVersion, deploymentStatus, siteState, environmentState, sourceContext }, {
       scope: args.scope || "one_time_checkout"
     }), null, 2));
     return;
   }
   const packet = readJson(resolve(args.packet), PACKET_MAX_BYTES);
-  const result = inspectProductionEvidence({ packet, readiness, deployedPolicy, sourceContext });
+  const result = inspectProductionEvidence({ packet, readiness, deployedPolicy, deployedVersion, deploymentStatus, siteState, environmentState, sourceContext });
   console.log(JSON.stringify(result, null, 2));
   if (result.status !== "technically_consistent") process.exitCode = 1;
 }

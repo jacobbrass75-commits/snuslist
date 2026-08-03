@@ -127,14 +127,36 @@ export async function readBoundedFormData(request, maximumBytes) {
   }).formData();
 }
 
-async function readBoundedBytes(request, maximumBytes) {
-  const declaredLength = Number(request.headers.get("Content-Length"));
-  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
-    throw httpError(413, "request_too_large", "Request is too large.");
+export async function readBoundedResponseJson(response, maximumBytes = 512 * 1024) {
+  const tooLarge = () => {
+    const error = new Error("Provider response is too large.");
+    error.code = "provider_response_too_large";
+    return error;
+  };
+  const body = new TextDecoder().decode(await readBoundedBytes(response, maximumBytes, tooLarge));
+  try {
+    return JSON.parse(body);
+  } catch (error) {
+    if (error?.code === "provider_response_too_large") throw error;
+    const invalid = new Error("Provider response is not valid JSON.");
+    invalid.code = "provider_response_invalid_json";
+    throw invalid;
   }
-  if (!request.body) return new Uint8Array();
+}
 
-  const reader = request.body.getReader();
+async function readBoundedBytes(message, maximumBytes, tooLarge = () => httpError(413, "request_too_large", "Request is too large.")) {
+  const declaredLength = Number(message.headers.get("Content-Length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
+    try {
+      await message.body?.cancel();
+    } catch {
+      // The size error remains authoritative if cancellation itself fails.
+    }
+    throw tooLarge();
+  }
+  if (!message.body) return new Uint8Array();
+
+  const reader = message.body.getReader();
   const chunks = [];
   let totalBytes = 0;
   try {
@@ -148,7 +170,7 @@ async function readBoundedBytes(request, maximumBytes) {
         } catch {
           // The size error remains authoritative if cancellation itself fails.
         }
-        throw httpError(413, "request_too_large", "Request is too large.");
+        throw tooLarge();
       }
       chunks.push(value);
     }

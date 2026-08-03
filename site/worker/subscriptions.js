@@ -19,6 +19,7 @@ const RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
 const ORDER_STATUS_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const RENEWAL_DISPATCH_LEASE_MS = 5 * 60 * 1000;
 const RENEWAL_PAY_SAFETY_MS = 5 * 60 * 1000;
+const RENEWAL_DISCOVERY_LOOKAHEAD_MS = 15 * 60 * 1000;
 const RENEWAL_PERIOD_GRACE_MS = 24 * 60 * 60 * 1000;
 
 export async function subscriptionStatus(request, env) {
@@ -138,7 +139,7 @@ export async function prepareSubscriptionRenewal(event, env) {
   return [];
 }
 
-export async function discoverSubscriptionRenewalInvoices(env, limit = 4) {
+export async function discoverSubscriptionRenewalInvoices(env, limit = 10) {
   const now = Date.now();
   const subscriptions = await env.DB.prepare(`
     SELECT * FROM subscriptions
@@ -146,7 +147,7 @@ export async function discoverSubscriptionRenewalInvoices(env, limit = 4) {
       AND cancel_at IS NULL
       AND (next_charge_at IS NULL OR next_charge_at <= ?)
     ORDER BY COALESCE(renewal_scan_at, 0), COALESCE(next_charge_at, 0), id LIMIT ?
-  `).bind(now + RENEWAL_PAY_SAFETY_MS, Math.max(1, Math.min(10, Number(limit) || 4))).all();
+  `).bind(now + RENEWAL_DISCOVERY_LOOKAHEAD_MS, Math.max(1, Math.min(10, Number(limit) || 10))).all();
   if (!(subscriptions.results || []).length) return { attempted: 0, failures: 0, outboxIds: [] };
   const adapter = paymentAdapter(env);
   const outboxIds = [];

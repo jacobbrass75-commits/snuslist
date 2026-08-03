@@ -11,6 +11,14 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body class="legal-page subscription-page">
+    <noscript>
+      <style>.subscription-page > :not(noscript) { display: none !important; } .subscription-page > noscript { display: block !important; } .subscription-page .noscript-gate { display: grid !important; }</style>
+      <main class="noscript-gate">
+        <p><strong>Monthly renewal management needs JavaScript.</strong></p>
+        <p>No billing, renewal, payment-method, or cancellation setting was changed. Enable JavaScript and reload this page, or open the latest secure management link in a supported browser.</p>
+        <p><strong>WARNING: This product contains nicotine. Nicotine is an addictive chemical.</strong></p>
+      </main>
+    </noscript>
     <a class="skip-link" href="#subscription-state">Skip to renewal status</a>
 
     <main class="subscription-shell" id="subscription-main" aria-busy="true">
@@ -23,6 +31,7 @@
       </header>
 
       <section class="subscription-state" id="subscription-state" tabindex="-1" aria-label="Renewal status">
+        <p class="sr-only" id="subscription-announcement" role="status" aria-live="polite" aria-atomic="true"></p>
         <section class="subscription-loading" id="subscription-loading" role="status">
           <span class="subscription-loading__dot" aria-hidden="true"></span>
           <p>Loading the server-confirmed renewal status&hellip;</p>

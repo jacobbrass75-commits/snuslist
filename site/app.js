@@ -146,7 +146,7 @@ loadStorefront();
 const callbackStatus = new URLSearchParams(window.location.search).get("waitlist");
 const callbackMessage = {
   confirmed: ["Email confirmed", "Your Snus List email is confirmed."],
-  full: ["The list is full", "The 100-person Snus List is full. Your request remains pending in case a place opens."],
+  full: ["The list is full", "The 100-person Snus List is full. Retry this confirmation link before it expires if a place opens, or request a new link later."],
   unsubscribed: ["Updates stopped", "You have been unsubscribed from The Snus List."],
   invalid: ["Link expired", "That Snus List link is invalid or expired. Join again to request a new confirmation email."]
 }[callbackStatus];
@@ -310,6 +310,39 @@ function renderSiteStatus() {
     retryList.hidden = state.waitlistStatus !== "error";
     retryList.disabled = state.storefrontLoading;
   }
+  syncStorefrontMetadata();
+}
+
+function syncStorefrontMetadata() {
+  const metadata = state.storefrontLoaded && state.commerceAvailable
+    ? {
+        title: "Snus Supply | Verified Boulder drop",
+        description: "Member checkout is available for a server-verified Snus Supply drop with scheduled, attended delivery to approved Boulder addresses. Adults 21+ only."
+      }
+    : state.storefrontLoaded && state.waitlistOpen
+      ? {
+          title: "Join the Snus List | Snus Supply",
+          description: "The 100-person Snus List is accepting requests for verified-drop updates. Checkout is currently off. Adults 21+ only."
+        }
+      : state.waitlistStatus === "error"
+        ? {
+            title: "Snus Supply | Availability unavailable",
+            description: "Current Snus List and checkout availability could not be confirmed. No order or signup was submitted."
+          }
+        : {
+            title: "Snus Supply | Private Boulder preview",
+            description: "Private preview for a planned 100-person Boulder club. Signup and checkout are currently off. Adults 21+ only."
+          };
+  document.title = metadata.title;
+  setMetadataContent('meta[name="description"]', metadata.description);
+  setMetadataContent('meta[property="og:title"]', metadata.title);
+  setMetadataContent('meta[property="og:description"]', metadata.description);
+  setMetadataContent('meta[name="twitter:title"]', metadata.title);
+  setMetadataContent('meta[name="twitter:description"]', metadata.description);
+}
+
+function setMetadataContent(selector, value) {
+  document.querySelector(selector)?.setAttribute("content", value);
 }
 
 function renderCatalog(message = "", options = {}) {
@@ -1573,13 +1606,14 @@ function delay(milliseconds) {
 
 async function apiFetch(path, options = {}) {
   const { timeoutMs = 12000, ...requestOptions } = options;
+  const method = String(requestOptions.method || "GET").toUpperCase();
   const controller = requestOptions.signal ? null : new AbortController();
   const timeout = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
   let response;
   try {
     response = await fetch(`${config.apiBase}${path}`, {
       credentials: "same-origin",
-      cache: "no-store",
+      cache: method === "GET" ? "default" : "no-store",
       ...requestOptions,
       signal: requestOptions.signal || controller?.signal,
       headers: { "Content-Type": "application/json", ...(requestOptions.headers || {}) }

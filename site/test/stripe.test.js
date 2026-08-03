@@ -379,6 +379,30 @@ test("Stripe retrieval uses an authenticated server request", async () => {
   );
 });
 
+test("Stripe rejects and cancels an oversized provider response", async () => {
+  const chunk = new TextEncoder().encode("x".repeat(16 * 1024));
+  let delivered = 0;
+  let cancelled = false;
+  await assert.rejects(
+    () => retrieveStripeSession("cs_test_oversized123", env, async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (delivered >= 64) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+        delivered += 1;
+      },
+      cancel() {
+        cancelled = true;
+      }
+    }), { headers: { "Content-Type": "application/json", "Content-Length": "1" } })),
+    (error) => error?.code === "stripe_invalid_response" && error?.retryable === true && error?.ambiguous === false
+  );
+  assert.equal(cancelled, true);
+  assert.ok(delivered < 64, `expected early cancellation, received ${delivered} chunks`);
+});
+
 test("Stripe invoice retrieval and hosted portal stay server authenticated", async () => {
   const calls = [];
   const fakeFetch = async (url, options) => {

@@ -817,7 +817,7 @@
     text-transform: uppercase;
   }
 
-  .subscription-status[data-status="past_due"] { color: var(--cream); background: var(--copper); }
+  .subscription-status[data-status="past_due"] { color: var(--ink); background: var(--copper); }
   .subscription-status[data-status="paused"] { background: var(--fjord); }
   .subscription-status[data-status="cancelled"],
   .subscription-status[data-status="ended"] { color: var(--cream); background: var(--graphite); }
@@ -1654,7 +1654,7 @@
   .product-card__meta p { margin: 0; color: rgb(7 17 14 / 65%); font-size: 0.76rem; }
 
   .product-card__offer { display: flex; align-items: center; gap: 9px; margin-top: 14px; color: rgb(7 17 14 / 68%); font: 0.62rem/1.3 var(--mono); }
-  .product-card__offer strong { padding: 6px 7px; color: var(--cream); background: var(--copper); letter-spacing: 0.06em; }
+  .product-card__offer strong { padding: 6px 7px; color: var(--ink); background: var(--copper); letter-spacing: 0.06em; }
 
   .product-card__foot {
     display: flex;
@@ -1765,7 +1765,7 @@
     border-bottom: 1px solid rgb(7 17 14 / 12%);
   }
 
-  .promo-note span { padding: 7px; color: var(--cream); background: var(--copper); font: 800 0.62rem/1 var(--mono); }
+  .promo-note span { padding: 7px; color: var(--ink); background: var(--copper); font: 800 0.62rem/1 var(--mono); }
   .promo-note p { margin: 0; color: rgb(7 17 14 / 72%); font-size: 0.7rem; line-height: 1.45; }
   .promo-note.is-applied span { color: var(--ink); background: var(--chartreuse); }
 
@@ -2529,7 +2529,8 @@
   .order-status-card h2 { margin: 0 0 10px; font: 400 clamp(2rem, 5vw, 3.8rem)/0.95 var(--display); }
   .order-status-card > p { margin: 0; color: rgb(7 17 14 / 66%); line-height: 1.6; }
   .order-status-card > .order-support { margin-top: 24px; color: rgb(7 17 14 / 72%); font-size: 0.78rem; }
-  .order-support a { color: var(--spruce); font-weight: 750; }
+  .order-status-card .order-support a { color: var(--spruce); font-weight: 750; }
+  .subscription-error .order-support a { color: var(--chartreuse); font-weight: 750; }
   .status-timeline { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; margin: 28px 0; padding: 1px; list-style: none; background: rgb(7 17 14 / 14%); }
   .status-timeline li { display: grid; gap: 8px; min-height: 104px; padding: 16px; background: #e7e2d6; }
   .status-timeline strong { font: 700 0.68rem/1 var(--mono); text-transform: uppercase; }

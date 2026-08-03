@@ -7,6 +7,7 @@ import {
   hmacText,
   piiKeyForVersion,
   readBoundedFormData,
+  readBoundedResponseJson,
   readJson,
   readRawBody,
   securityHeaders,
@@ -196,6 +197,35 @@ test("bounded form parsing rejects an oversized chunked form and parses a small 
     body: "token=small-token"
   });
   assert.equal((await readBoundedFormData(small, 32)).get("token"), "small-token");
+});
+
+test("provider JSON limits ignore a lying Content-Length and cancel oversized streams", async () => {
+  const chunks = Array.from({ length: 20 }, () => new TextEncoder().encode("12345678"));
+  let delivered = 0;
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    pull(controller) {
+      if (delivered >= chunks.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunks[delivered]);
+      delivered += 1;
+    },
+    cancel() {
+      cancelled = true;
+    }
+  }), { headers: { "Content-Type": "application/json", "Content-Length": "1" } });
+
+  await assert.rejects(
+    () => readBoundedResponseJson(response, 32),
+    (error) => error?.code === "provider_response_too_large"
+  );
+  assert.equal(cancelled, true);
+  assert.ok(delivered < chunks.length, `expected early cancellation, received ${delivered} chunks`);
+
+  const valid = await readBoundedResponseJson(Response.json({ verified: true }), 64);
+  assert.deepEqual(valid, { verified: true });
 });
 
 test("static responses cache hashed builds aggressively and release documents defensively", () => {

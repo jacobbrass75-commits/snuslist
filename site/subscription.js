@@ -10,6 +10,7 @@ const portalButton = document.getElementById("subscription-portal");
 const actionStatus = document.getElementById("subscription-action-status");
 const support = document.getElementById("subscription-support");
 const supportLink = document.getElementById("subscription-support-link");
+const subscriptionAnnouncement = document.getElementById("subscription-announcement");
 
 document.getElementById("subscription-retry").addEventListener("click", loadSubscription);
 document.getElementById("subscription-refresh").addEventListener("click", loadSubscription);
@@ -33,6 +34,7 @@ async function loadSubscription() {
     showSupportContact(subscription.supportEmail);
     errorPanel.hidden = true;
     content.hidden = false;
+    announceSubscriptionLoaded();
   } catch (error) {
     showError(error.userMessage || "This secure management link is invalid, expired, or temporarily unavailable.");
   } finally {
@@ -122,14 +124,14 @@ function readAndRemoveManageToken() {
   const storageKey = "snus-subscription-manage-token";
   const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const query = new URLSearchParams(window.location.search);
-  const queryCredential = query.get("token") || "";
-  if (queryCredential) {
+  if (query.has("token")) {
     try { sessionStorage.removeItem(storageKey); } catch { /* Fail closed even when storage is unavailable. */ }
     window.history.replaceState({}, document.title, window.location.pathname);
     return "";
   }
+  const fragmentCredentialPresent = fragment.has("token");
   const supplied = fragment.get("token") || "";
-  if (/^[A-Za-z0-9_-]{40,100}$/.test(supplied)) {
+  if (fragmentCredentialPresent && /^[A-Za-z0-9_-]{40,100}$/.test(supplied)) {
     let persisted = false;
     try {
       sessionStorage.setItem(storageKey, supplied);
@@ -138,7 +140,11 @@ function readAndRemoveManageToken() {
     if (persisted) window.history.replaceState({}, document.title, window.location.pathname);
     return supplied;
   }
-  if (supplied) window.history.replaceState({}, document.title, window.location.pathname);
+  if (fragmentCredentialPresent) {
+    try { sessionStorage.removeItem(storageKey); } catch { /* Explicit invalid access still fails closed. */ }
+    window.history.replaceState({}, document.title, window.location.pathname);
+    return "";
+  }
   let stored = "";
   try { stored = sessionStorage.getItem(storageKey) || ""; } catch { /* Require a fresh secure link. */ }
   if (/^[A-Za-z0-9_-]{40,100}$/.test(stored)) return stored;
@@ -150,6 +156,13 @@ function setLoading(isLoading) {
   main.setAttribute("aria-busy", String(isLoading));
   loading.hidden = !isLoading;
   document.getElementById("subscription-refresh").disabled = isLoading;
+  if (isLoading) subscriptionAnnouncement.textContent = "";
+}
+
+function announceSubscriptionLoaded() {
+  const status = document.getElementById("subscription-status").textContent.trim();
+  const nextCharge = document.getElementById("subscription-next-charge").textContent.trim();
+  subscriptionAnnouncement.textContent = `Renewal loaded. ${status}. Next charge: ${nextCharge}.`;
 }
 
 function showError(message, allowRetry = true) {

@@ -8,6 +8,8 @@
     "gitCommit": "",
     "migrationHead": "",
     "artifactSha256": "",
+    "uploadedArchiveSha256": "",
+    "uploadedArchiveFileCount": 0,
     "policySha256": "",
     "policyEvidenceRef": "",
     "catalogSha256": ""
@@ -25,6 +27,12 @@
     "providerConfigDigest": "",
     "employeeRosterDigest": "",
     "catalogStateDigest": "",
+    "providerProjectId": "",
+    "providerVersionId": "",
+    "providerVersionNumber": 0,
+    "providerArchiveSha256": "",
+    "providerDeploymentId": "",
+    "providerEnvRevision": 0,
     "switches": {
       "waitlistEnabled": false,
       "liveCheckoutEnabled": false,

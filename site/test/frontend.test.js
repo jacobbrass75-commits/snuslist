@@ -20,9 +20,9 @@ test("storefront metadata has durable absolute sharing references and app identi
   assert.match(index, /<meta property="og:image:width" content="1731" \/>/);
   assert.match(index, /<meta property="og:image:height" content="909" \/>/);
   assert.match(index, /<meta name="twitter:image:alt"/);
-  assert.match(index, /content="Snus Supply is a private preview for a planned 100-person Boulder availability club for adults 21\+; signup and checkout are currently off\."/);
-  assert.match(index, /<meta property="og:description" content="Private preview for a planned 100-person Boulder club\. Signup and checkout are currently off\. Adults 21\+ only\." \/>/);
-  assert.match(index, /<meta name="twitter:description" content="Private preview for a planned 100-person Boulder club\. Signup and checkout are currently off\. Adults 21\+ only\." \/>/);
+  assert.match(index, /content="Snus Supply is a private 100-person Boulder availability club for verified adults 21\+, built around verified products and scheduled attended local delivery\."/);
+  assert.match(index, /<meta property="og:description" content="A private 100-person Boulder club for verified adults 21\+, with exact-product availability and scheduled attended local delivery\." \/>/);
+  assert.match(index, /<meta name="twitter:description" content="A private 100-person Boulder club for verified adults 21\+, with exact-product availability and scheduled attended local delivery\." \/>/);
   assert.doesNotMatch(index, /<meta[^>]+content="Join The Snus List/);
   assert.doesNotMatch(index, /<meta[^>]+attended local-delivery service/);
   assert.match(index, /<link rel="icon" type="image\/png" sizes="32x32" href="\.\/favicon-32\.png" \/>/);
@@ -78,6 +78,7 @@ test("customer-facing identity, Boulder map, and 100-person cap are explicit", (
   const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
   assert.match(index, /Snus Supply/);
   assert.match(index, /The Snus List stops at 100 people/);
+  assert.match(index, /Exactly 100 confirmed people maximum\. A pending request does not reserve a place/);
   assert.doesNotMatch([index, app, story, worker].join("\n"), /\bSnooze (?:Supply|List)\b/i);
   assert.match(index, /100 places total—never more/);
   assert.match(index, /Boulder-area ZIP/);
@@ -146,7 +147,9 @@ test("customer callbacks persist visibly and subscription credentials are fragme
   assert.match(app, /url\.searchParams\.delete\("waitlist"\)/);
   assert.match(subscription, /fragment\.get\("token"\)/);
   assert.doesNotMatch(subscription, /fragment\.get\("token"\) \|\| query\.get\("token"\)/);
-  assert.match(subscription, /if \(queryCredential\)[\s\S]*sessionStorage\.removeItem\(storageKey\)[\s\S]*return "";/);
+  assert.match(subscription, /if \(query\.has\("token"\)\)[\s\S]*sessionStorage\.removeItem\(storageKey\)[\s\S]*return "";/);
+  assert.match(subscription, /const fragmentCredentialPresent = fragment\.has\("token"\)/);
+  assert.match(subscription, /if \(fragmentCredentialPresent\)[\s\S]*sessionStorage\.removeItem\(storageKey\)[\s\S]*return "";/);
   assert.match(app, /hash\.startsWith\("#invite="\)/);
   assert.match(app, /sessionStore\.setItem\("snus-member-invite", invite\)/);
   assert.match(app, /memberInvite: state\.memberInvite/);
@@ -285,6 +288,36 @@ test("subscription skip navigation always targets the resolved-state region", ()
   assert.ok(subscription.indexOf('id="subscription-state"') < subscription.indexOf('id="subscription-loading"'));
   assert.ok(subscription.indexOf('id="subscription-state"') < subscription.indexOf('id="subscription-error"'));
   assert.ok(subscription.indexOf('id="subscription-state"') < subscription.indexOf('id="subscription-content"'));
+});
+
+test("subscription management fails closed without JavaScript and announces a resolved renewal", () => {
+  const subscriptionPage = readFileSync(resolve(root, "subscription.html"), "utf8");
+  const subscriptionScript = readFileSync(resolve(root, "subscription.js"), "utf8");
+  assert.match(subscriptionPage, /<noscript>[\s\S]*Monthly renewal management needs JavaScript\.[\s\S]*No billing, renewal, payment-method, or cancellation setting was changed\./);
+  assert.match(subscriptionPage, /id="subscription-announcement" role="status" aria-live="polite" aria-atomic="true"/);
+  assert.match(subscriptionScript, /announceSubscriptionLoaded\(\)/);
+  assert.match(subscriptionScript, /Renewal loaded\. \$\{status\}\. Next charge: \$\{nextCharge\}\./);
+});
+
+test("storefront metadata stays truthful before and after availability resolves", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  assert.match(index, /<title>Snus Supply \| Private Boulder availability club<\/title>/);
+  assert.doesNotMatch(index.match(/<meta[\s\S]+?<\/head>/)?.[0] || "", /signup and checkout are currently off/i);
+  assert.match(app, /function syncStorefrontMetadata\(\)/);
+  assert.match(app, /state\.storefrontLoaded && state\.commerceAvailable[\s\S]*Snus Supply \| Verified Boulder drop/);
+  assert.match(app, /state\.storefrontLoaded && state\.waitlistOpen[\s\S]*Join the Snus List \| Snus Supply/);
+  assert.match(app, /meta\[property="og:title"\]/);
+  assert.match(app, /meta\[name="twitter:description"\]/);
+});
+
+test("customer status and offer labels preserve accessible contrast", () => {
+  const styles = readFileSync(resolve(root, "styles.css"), "utf8");
+  assert.match(styles, /\.subscription-status\[data-status="past_due"\] \{ color: var\(--ink\); background: var\(--copper\); \}/);
+  assert.match(styles, /\.product-card__offer strong \{[^}]*color: var\(--ink\);[^}]*background: var\(--copper\);/);
+  assert.match(styles, /\.promo-note span \{[^}]*color: var\(--ink\);[^}]*background: var\(--copper\);/);
+  assert.match(styles, /\.order-status-card \.order-support a \{ color: var\(--spruce\);/);
+  assert.match(styles, /\.subscription-error \.order-support a \{ color: var\(--chartreuse\);/);
+  assert.doesNotMatch(styles, /\n\s*\.order-support a \{/);
 });
 
 test("customer support has an API-independent public configuration fallback", () => {
@@ -497,6 +530,8 @@ test("story exits before the shop and closed list actions lead to persistent rec
   assert.match(app, /Retry the availability check below\./);
   assert.match(app, /No information was submitted\./);
   assert.match(app, /Availability updates are currently closed in this private preview\./);
+  assert.match(app, /Retry this confirmation link before it expires if a place opens, or request a new link later\./);
+  assert.doesNotMatch(app, /remains pending in case a place opens/);
 });
 
 test("story art is rights-safe, generic, and does not promote research product photography", () => {
@@ -529,6 +564,15 @@ test("checkout requires a private member capability and never restores a stale v
   assert.match(commerce, /subjectMatch === true/);
   assert.match(commerce, /age\.delivery_grant_id !== delivery\.id/);
   assert.doesNotMatch(commerce, /SELECT grant\.\*, zone\.delivery_fee_amount/);
+});
+
+test("public GET requests can use short server caches while mutations remain uncached", () => {
+  const app = readFileSync(resolve(root, "app.js"), "utf8");
+  const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  assert.match(app, /cache: method === "GET" \? "default" : "no-store"/);
+  assert.match(worker, /PUBLIC_PROBE_CACHE_CONTROL = "public, max-age=5, must-revalidate"/);
+  assert.match(worker, /new Request\(`\$\{url\.origin\}\$\{url\.pathname\}`/);
+  assert.doesNotMatch(worker, /stale-if-error/);
 });
 
 test("monthly authorization follows calendar-month language and exact route pricing", () => {
@@ -665,10 +709,19 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
 
 test("renewal maintenance rotates discovery and cannot starve paid recovery", () => {
   const subscriptions = readFileSync(resolve(root, "worker", "subscriptions.js"), "utf8");
+  const worker = readFileSync(resolve(root, "worker", "index.js"), "utf8");
+  const operations = readFileSync(resolve(root, "worker", "operations.js"), "utf8");
   const schema = readFileSync(resolve(root, "db", "schema.ts"), "utf8");
   assert.match(schema, /renewalScanAt: integer\("renewal_scan_at"/);
+  assert.match(subscriptions, /RENEWAL_PAY_SAFETY_MS = 5 \* 60 \* 1000/);
+  assert.match(subscriptions, /RENEWAL_DISCOVERY_LOOKAHEAD_MS = 15 \* 60 \* 1000/);
+  assert.match(subscriptions, /discoverSubscriptionRenewalInvoices\(env, limit = 10\)/);
+  assert.match(worker, /discoverSubscriptionRenewalInvoices\(env, 10\)/);
   assert.match(subscriptions, /ORDER BY COALESCE\(renewal_scan_at, 0\), COALESCE\(next_charge_at, 0\), id LIMIT \?/);
   assert.match(subscriptions, /finally \{[\s\S]*UPDATE subscriptions SET renewal_scan_at = \?/);
+  assert.match(operations, /upcoming_unscanned_renewals/);
+  assert.match(operations, /overdue_unscanned_renewals/);
+  assert.match(operations, /overdueUnscannedRenewals \? "blocked" : upcomingUnscannedRenewals \? "warning" : "ready"/);
   assert.match(subscriptions, /ORDER BY CASE status WHEN 'paid' THEN 0 WHEN 'void_dispatching' THEN 1 ELSE 2 END/);
   assert.match(subscriptions, /subscription_pay_provider_indeterminate[\s\S]*UPDATE subscription_renewal_attempts SET lease_until = \?, updated_at = \?/);
 });

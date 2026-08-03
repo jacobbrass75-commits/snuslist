@@ -16,8 +16,10 @@ POLICY_RELEASE.evidenceRef = `policy-sha256:${POLICY_RELEASE.sha256}`;
 POLICY_RELEASE.documents.find((document) => document.kind === "privacy").version = "privacy-2026-08-02";
 POLICY_RELEASE.documents.find((document) => document.kind === "terms").version = "terms-2026-08-02";
 
-test("legacy query actions retire to the fragment page and dynamic waitlist responses include HSTS", async () => {
-  const env = { DB: {}, PUBLIC_ORIGIN: ORIGIN };
+test("legacy query actions retire to the fragment page and dynamic waitlist responses include HSTS", async (context) => {
+  const { db, native } = createMigratedD1();
+  context.after(() => native.close());
+  const env = { DB: db, PUBLIC_ORIGIN: ORIGIN, RATE_LIMIT_HMAC_KEY: CURRENT_KEY };
   const token = "a".repeat(40);
   const retired = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/confirm?token=${token}`), env, testContext([]));
   assert.equal(retired.status, 303);
@@ -48,6 +50,146 @@ test("legacy query actions retire to the fragment page and dynamic waitlist resp
   assert.equal(insecureRetired.headers.get("Strict-Transport-Security"), null);
 });
 
+test("the public maintenance deadman distinguishes a fresh heartbeat from a stale scheduler", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  context.after(() => native.close());
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+
+  const healthy = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance`), { DB: db }, testContext([]));
+  assert.equal(healthy.status, 200, await healthy.clone().text());
+  assert.equal(healthy.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
+  assert.deepEqual(await healthy.json(), {
+    ok: true,
+    status: "succeeded",
+    lastSuccessAt: now,
+    maximumAgeSeconds: 900
+  });
+
+  const staleAt = now - 16 * 60 * 1000;
+  native.prepare("UPDATE maintenance_state SET started_at = ?, last_success_at = ?, updated_at = ? WHERE id = 1")
+    .run(staleAt, staleAt, staleAt);
+  const stale = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance`), { DB: db }, testContext([]));
+  assert.equal(stale.status, 503, await stale.clone().text());
+  assert.equal(stale.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
+  assert.deepEqual(await stale.json(), {
+    ok: false,
+    status: "succeeded",
+    lastSuccessAt: staleAt,
+    maximumAgeSeconds: 900
+  });
+});
+
+test("public health probes share a five-second query-insensitive edge-cache entry", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  const entries = new Map();
+  const pending = [];
+  let reads = 0;
+  context.after(() => {
+    delete globalThis.caches;
+    native.close();
+  });
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match(request) {
+          return entries.get(request.url)?.clone();
+        },
+        async put(request, response) {
+          entries.set(request.url, response.clone());
+        }
+      }
+    }
+  });
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const countingDb = {
+    prepare(sql) {
+      if (String(sql).includes("FROM maintenance_state WHERE id = 1")) reads += 1;
+      return db.prepare(sql);
+    }
+  };
+
+  const first = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance?probe=one`), { DB: countingDb }, testContext(pending));
+  await Promise.all(pending);
+  const staleAt = now - 16 * 60 * 1000;
+  native.prepare("UPDATE maintenance_state SET started_at = ?, last_success_at = ?, updated_at = ? WHERE id = 1")
+    .run(staleAt, staleAt, staleAt);
+  const second = await worker.fetch(new Request(`${ORIGIN}/api/v1/health/maintenance?probe=two`), { DB: countingDb }, testContext([]));
+
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal((await second.json()).lastSuccessAt, now);
+  assert.equal(reads, 1);
+  assert.equal(entries.size, 1);
+});
+
+test("anonymous storefront and list status collapse query and forged-cookie cache bypasses", async (context) => {
+  const { db, native } = createMigratedD1();
+  const entries = new Map();
+  const pending = [];
+  let prepares = 0;
+  context.after(() => {
+    delete globalThis.caches;
+    native.close();
+  });
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match(request) {
+          return entries.get(request.url)?.clone();
+        },
+        async put(request, response) {
+          entries.set(request.url, response.clone());
+        }
+      }
+    }
+  });
+  const countingDb = {
+    prepare(sql) {
+      prepares += 1;
+      return db.prepare(sql);
+    }
+  };
+  const env = {
+    DB: countingDb,
+    RATE_LIMIT_HMAC_KEY: CURRENT_KEY,
+    CHECKOUT_HMAC_KEY: CURRENT_KEY,
+    LIVE_CHECKOUT_ENABLED: "false",
+    WAITLIST_ENABLED: "false"
+  };
+  const headers = { "CF-Connecting-IP": "203.0.113.90" };
+
+  const firstStorefront = await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront?nonce=one`, { headers }), env, testContext(pending));
+  await Promise.all(pending.splice(0));
+  const afterStorefrontMiss = prepares;
+  const forgedCookie = `${crypto.randomUUID()}.${"a".repeat(43)}.${"b".repeat(64)}`;
+  const secondStorefront = await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront?nonce=two`, {
+    headers: { ...headers, Cookie: `__Host-snus_flow=${forgedCookie}` }
+  }), env, testContext(pending));
+  assert.equal(firstStorefront.status, 200);
+  assert.equal(secondStorefront.status, 200);
+  assert.equal(secondStorefront.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
+  assert.equal(prepares, afterStorefrontMiss);
+
+  const firstStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status?nonce=one`, { headers }), env, testContext(pending));
+  await Promise.all(pending.splice(0));
+  const afterStatusMiss = prepares;
+  const secondStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status?nonce=two`, { headers }), env, testContext(pending));
+  assert.equal(firstStatus.status, 200);
+  assert.equal(secondStatus.status, 200);
+  assert.equal(prepares, afterStatusMiss);
+  assert.equal(entries.size, 2);
+});
+
 test("closed preview returns a stable route result without a rate-limit secret", async (context) => {
   const { db, native } = createMigratedD1();
   context.after(() => native.close());
@@ -75,6 +217,213 @@ test("closed preview returns a stable route result without a rate-limit secret",
     currency: null,
     previewClosed: true
   });
+});
+
+test("production waitlist requires Turnstile and only confirmed members consume the hard cap", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare("UPDATE site_settings SET waitlist_capacity = 1 WHERE id = 1").run();
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const emails = [];
+  const pendingTasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = emailProvider(emails);
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  for (const incompleteBotProtection of [
+    { ...env, REQUIRE_TURNSTILE: "false" },
+    { ...env, TURNSTILE_SITE_KEY: "" },
+    { ...env, TURNSTILE_SECRET_KEY: "" }
+  ]) {
+    const status = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), incompleteBotProtection, testContext([]));
+    assert.equal(status.status, 200, await status.clone().text());
+    assert.equal((await status.json()).open, false);
+  }
+  const disabledBotJoin = await worker.fetch(waitlistSignupRequest(), { ...env, REQUIRE_TURNSTILE: "false" }, testContext([]));
+  assert.equal(disabledBotJoin.status, 503, await disabledBotJoin.clone().text());
+
+  const firstJoin = await worker.fetch(waitlistSignupRequest({ email: "first-cap@example.com" }), env, testContext(pendingTasks));
+  const secondJoin = await worker.fetch(waitlistSignupRequest({ email: "second-cap@example.com" }), env, testContext(pendingTasks));
+  assert.equal(firstJoin.status, 202, await firstJoin.clone().text());
+  assert.equal(secondJoin.status, 202, await secondJoin.clone().text());
+  await Promise.all(pendingTasks.splice(0));
+  assert.equal(emails.length, 2);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members WHERE status = 'pending'").get().count, 2);
+
+  const pendingStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  assert.equal(pendingStatus.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
+  assert.doesNotMatch(pendingStatus.headers.get("Cache-Control"), /stale/i);
+  assert.deepEqual(await pendingStatus.json(), {
+    open: true,
+    full: false,
+    capacity: 1,
+    remaining: 1,
+    consentVersion: "waitlist-2026-08-02"
+  });
+
+  const anonymousStorefront = await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront`, {
+    headers: { "CF-Connecting-IP": "203.0.113.41" }
+  }), env, testContext([]));
+  assert.equal(anonymousStorefront.status, 200, await anonymousStorefront.clone().text());
+  assert.equal(anonymousStorefront.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
+  assert.equal(anonymousStorefront.headers.get("Vary"), "Cookie");
+  assert.doesNotMatch(anonymousStorefront.headers.get("Cache-Control"), /stale/i);
+  const cookieStorefront = await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront`, {
+    headers: { Cookie: "checkout_flow=not-a-valid-checkout-cookie", "CF-Connecting-IP": "203.0.113.42" }
+  }), env, testContext([]));
+  assert.equal(cookieStorefront.status, 200, await cookieStorefront.clone().text());
+  assert.equal(cookieStorefront.headers.get("Cache-Control"), "public, max-age=5, must-revalidate");
+  assert.equal(cookieStorefront.headers.get("Vary"), "Cookie");
+
+  const firstConfirmation = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext([]));
+  assert.equal(firstConfirmation.status, 303);
+  assert.match(firstConfirmation.headers.get("Location"), /waitlist=confirmed/);
+  const fullStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  assert.deepEqual(await fullStatus.json(), {
+    open: false,
+    full: true,
+    capacity: 1,
+    remaining: 0,
+    consentVersion: "waitlist-2026-08-02"
+  });
+  const secondConfirmation = await worker.fetch(waitlistActionRequest(emails[1].confirmationUrl), env, testContext([]));
+  assert.equal(secondConfirmation.status, 303);
+  assert.match(secondConfirmation.headers.get("Location"), /waitlist=full/);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members WHERE status = 'active'").get().count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members WHERE status = 'pending'").get().count, 1);
+});
+
+test("public waitlist routes are rate-limited before readiness and token parsing", async (context) => {
+  const { db, native } = createMigratedD1();
+  context.after(() => native.close());
+  const env = { DB: db, RATE_LIMIT_HMAC_KEY: CURRENT_KEY, PUBLIC_ORIGIN: ORIGIN };
+  const commonHeaders = { "CF-Connecting-IP": "203.0.113.52", Origin: ORIGIN, "Sec-Fetch-Site": "same-origin" };
+
+  await worker.fetch(new Request(`${ORIGIN}/api/v1/storefront`, { headers: commonHeaders }), env, testContext([]));
+  await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`, { headers: commonHeaders }), env, testContext([]));
+  const unavailableSignup = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist`, {
+    method: "POST",
+    headers: { ...commonHeaders, "Content-Type": "application/json" },
+    body: "not-json"
+  }), env, testContext([]));
+  assert.equal(unavailableSignup.status, 503);
+  for (const action of ["confirm", "unsubscribe"]) {
+    const unsupported = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/${action}`, {
+      method: "POST",
+      headers: { ...commonHeaders, "Content-Type": "text/plain" },
+      body: "a".repeat(4096)
+    }), env, testContext([]));
+    assert.equal(unsupported.status, 415);
+  }
+
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM rate_limits").get().count, 5);
+  assert.equal(native.prepare("SELECT SUM(hits) AS hits FROM rate_limits").get().hits, 5);
+});
+
+test("waitlist lifecycle batches roll back member, event, outbox, and cleanup changes together", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const emails = [];
+  const pendingTasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = emailProvider(emails);
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const failedJoin = await worker.fetch(waitlistSignupRequest({ email: "atomic@example.com" }), {
+    ...env,
+    DB: failNextMatchingBatch(db, "INSERT INTO waitlist_members")
+  }, testContext(pendingTasks));
+  assert.equal(failedJoin.status, 500);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_members").get().count, 0);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events").get().count, 0);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox").get().count, 0);
+
+  const joined = await worker.fetch(waitlistSignupRequest({ email: "atomic@example.com" }), env, testContext(pendingTasks));
+  assert.equal(joined.status, 202, await joined.clone().text());
+  await Promise.all(pendingTasks.splice(0));
+  const memberId = native.prepare("SELECT id FROM waitlist_members").get().id;
+  const failedConfirmation = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), {
+    ...env,
+    DB: failNextMatchingBatch(db, "SET status = 'active'")
+  }, testContext([]));
+  assert.equal(failedConfirmation.status, 500);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(memberId).status, "pending");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ? AND kind = 'confirmed'").get(memberId).count, 0);
+
+  const confirmed = await worker.fetch(waitlistActionRequest(emails[0].confirmationUrl), env, testContext([]));
+  assert.equal(confirmed.status, 303);
+  native.prepare("UPDATE site_settings SET marketing_consent_version = 'waitlist-2026-08-03' WHERE id = 1").run();
+  const failedReconsentRequest = await worker.fetch(waitlistSignupRequest({
+    email: "atomic@example.com",
+    consentVersion: "waitlist-2026-08-03"
+  }), {
+    ...env,
+    DB: failNextMatchingBatch(db, "pending_consent_version = ?")
+  }, testContext(pendingTasks));
+  assert.equal(failedReconsentRequest.status, 500);
+  assert.deepEqual({ ...native.prepare("SELECT consent_version, pending_consent_version FROM waitlist_members WHERE id = ?").get(memberId) }, {
+    consent_version: "waitlist-2026-08-02",
+    pending_consent_version: null
+  });
+  assert.equal(emails.length, 1);
+
+  const reconsentRequested = await worker.fetch(waitlistSignupRequest({
+    email: "atomic@example.com",
+    consentVersion: "waitlist-2026-08-03"
+  }), env, testContext(pendingTasks));
+  assert.equal(reconsentRequested.status, 202);
+  await Promise.all(pendingTasks.splice(0));
+  assert.equal(emails.length, 2);
+  const failedReconsentConfirmation = await worker.fetch(waitlistActionRequest(emails[1].confirmationUrl), {
+    ...env,
+    DB: failNextMatchingBatch(db, "SET consent_version = pending_consent_version")
+  }, testContext([]));
+  assert.equal(failedReconsentConfirmation.status, 500);
+  assert.deepEqual({ ...native.prepare("SELECT consent_version, pending_consent_version FROM waitlist_members WHERE id = ?").get(memberId) }, {
+    consent_version: "waitlist-2026-08-02",
+    pending_consent_version: "waitlist-2026-08-03"
+  });
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ? AND kind = 'reconsented'").get(memberId).count, 0);
+  const reconsentConfirmed = await worker.fetch(waitlistActionRequest(emails[1].confirmationUrl), env, testContext([]));
+  assert.equal(reconsentConfirmed.status, 303);
+
+  const cleanupOutboxId = crypto.randomUUID();
+  native.prepare(`
+    INSERT INTO waitlist_outbox (
+      id, member_id, kind, payload_cipher, payload_iv, pii_key_version, status, attempts, next_attempt_at, created_at
+    ) VALUES (?, ?, 'confirmation', 'test-cipher', 'test-iv', 2, 'pending', 0, ?, ?)
+  `).run(cleanupOutboxId, memberId, Date.now(), Date.now());
+  const failedUnsubscribe = await worker.fetch(waitlistActionRequest(emails[0].unsubscribeUrl), {
+    ...env,
+    DB: failNextMatchingBatch(db, "SET status = 'unsubscribed'")
+  }, testContext([]));
+  assert.equal(failedUnsubscribe.status, 500);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(memberId).status, "active");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(cleanupOutboxId).count, 1);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ? AND kind = 'unsubscribed'").get(memberId).count, 0);
+
+  const unsubscribed = await worker.fetch(waitlistActionRequest(emails[0].unsubscribeUrl), env, testContext([]));
+  assert.equal(unsubscribed.status, 303);
+  assert.equal(native.prepare("SELECT status FROM waitlist_members WHERE id = ?").get(memberId).status, "unsubscribed");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_outbox WHERE id = ?").get(cleanupOutboxId).count, 0);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM waitlist_events WHERE member_id = ? AND kind = 'unsubscribed'").get(memberId).count, 1);
 });
 
 test("pending duplicate joins preserve the live challenge across sequential and concurrent submissions", async (context) => {
@@ -731,7 +1080,7 @@ test("a provider-accepted notification retry durably resolves one terminal incid
   const pendingTasks = [];
   let providerStatus = 503;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(null, { status: providerStatus });
+  globalThis.fetch = externalFetch(async () => new Response(null, { status: providerStatus }));
   context.after(() => {
     globalThis.fetch = originalFetch;
     native.close();
@@ -783,6 +1132,48 @@ test("a provider-accepted notification retry durably resolves one terminal incid
   assert.deepEqual(readiness.notificationFailures, []);
 });
 
+test("three attempts or fifteen minutes of pending email closes signup and blocks readiness", async (context) => {
+  const { db, native } = createMigratedD1();
+  const now = Date.now();
+  enableWaitlist(native, now);
+  native.prepare(`
+    INSERT INTO maintenance_state (id, status, started_at, completed_at, last_success_at, last_error_code, updated_at)
+    VALUES (1, 'succeeded', ?, ?, ?, NULL, ?)
+  `).run(now, now, now, now);
+  const env = waitlistEnv(db);
+  const pendingTasks = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = externalFetch(async () => new Response(null, { status: 503 }));
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    native.close();
+  });
+
+  const joined = await worker.fetch(waitlistSignupRequest({ email: "degraded-email@example.com" }), env, testContext(pendingTasks));
+  assert.equal(joined.status, 202, await joined.clone().text());
+  await Promise.all(pendingTasks.splice(0));
+  const outbox = native.prepare("SELECT id FROM waitlist_outbox").get();
+
+  native.prepare("UPDATE waitlist_outbox SET attempts = 3, created_at = ? WHERE id = ?").run(now, outbox.id);
+  const attemptStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  assert.equal(attemptStatus.status, 200, await attemptStatus.clone().text());
+  assert.equal((await attemptStatus.json()).open, false);
+  const blockedJoin = await worker.fetch(waitlistSignupRequest({ email: "blocked-attempt@example.com" }), env, testContext([]));
+  assert.equal(blockedJoin.status, 503, await blockedJoin.clone().text());
+
+  native.prepare("UPDATE waitlist_outbox SET attempts = 2, created_at = ? WHERE id = ?")
+    .run(now - 16 * 60 * 1000, outbox.id);
+  const agedStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  assert.equal(agedStatus.status, 200, await agedStatus.clone().text());
+  assert.equal((await agedStatus.json()).open, false);
+
+  const readinessResponse = await opsRequest(worker, env, "/api/v1/internal/readiness");
+  assert.equal(readinessResponse.status, 200, await readinessResponse.clone().text());
+  const readiness = await readinessResponse.json();
+  assert.equal(readiness.checks.find((check) => check.id === "notifications").status, "blocked");
+  assert.equal(readiness.summary.degradedNotifications, 1);
+});
+
 test("terminal notification incidents survive outbox pruning until evidenced resolution", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();
@@ -794,7 +1185,7 @@ test("terminal notification incidents survive outbox pruning until evidenced res
   const env = waitlistEnv(db);
   const pendingTasks = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(null, { status: 503 });
+  globalThis.fetch = externalFetch(async () => new Response(null, { status: 503 }));
   context.after(() => {
     globalThis.fetch = originalFetch;
     native.close();
@@ -813,6 +1204,9 @@ test("terminal notification incidents survive outbox pruning until evidenced res
     attempts: 12,
     last_error_code: "email_http_503"
   });
+  const terminalListStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  assert.equal(terminalListStatus.status, 200, await terminalListStatus.clone().text());
+  assert.equal((await terminalListStatus.json()).open, false);
   const incident = native.prepare(`
     SELECT id, actor_ref, action, object_ref, metadata_json, occurred_at
     FROM audit_events WHERE id = ?
@@ -833,6 +1227,9 @@ test("terminal notification incidents survive outbox pruning until evidenced res
   assert.throws(() => native.prepare("UPDATE audit_events SET metadata_json = '{}' WHERE id = ?").run(incident.id), /audit_event_update_forbidden/);
 
   native.prepare("DELETE FROM waitlist_outbox WHERE id = ?").run(outbox.id);
+  const durableIncidentListStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  assert.equal(durableIncidentListStatus.status, 200, await durableIncidentListStatus.clone().text());
+  assert.equal((await durableIncidentListStatus.json()).open, false);
   const blockedResponse = await opsRequest(worker, env, "/api/v1/internal/readiness");
   assert.equal(blockedResponse.status, 200, await blockedResponse.clone().text());
   const blocked = await blockedResponse.json();
@@ -901,6 +1298,9 @@ test("terminal notification incidents survive outbox pruning until evidenced res
   const ready = await readyResponse.json();
   assert.equal(ready.checks.find((check) => check.id === "notifications").status, "ready");
   assert.deepEqual(ready.notificationFailures, []);
+  const recoveredListStatus = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist/status`), env, testContext([]));
+  assert.equal(recoveredListStatus.status, 200, await recoveredListStatus.clone().text());
+  assert.equal((await recoveredListStatus.json()).open, true);
 });
 
 async function opsRequest(workerInstance, env, path, options = {}) {
@@ -929,6 +1329,9 @@ function waitlistEnv(db) {
     RATE_LIMIT_HMAC_KEY: CURRENT_KEY,
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
+    REQUIRE_TURNSTILE: "true",
+    TURNSTILE_SITE_KEY: "turnstile-site-key",
+    TURNSTILE_SECRET_KEY: "turnstile-secret-key",
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
     WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
@@ -958,11 +1361,43 @@ function enableWaitlist(database, now) {
 }
 
 function emailProvider(emails) {
-  return async (input, options = {}) => {
+  return externalFetch(async (input, options = {}) => {
     assert.equal(String(input), "https://email.example.test/send");
     assert.equal(options.method, "POST");
     emails.push(JSON.parse(options.body));
     return new Response(null, { status: 202 });
+  });
+}
+
+function externalFetch(emailFetch) {
+  return async (input, options = {}) => {
+    if (String(input) === "https://challenges.cloudflare.com/turnstile/v0/siteverify") {
+      assert.equal(options.method, "POST");
+      return new Response(JSON.stringify({ success: true, action: "waitlist", hostname: "shop.example.com" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return emailFetch(input, options);
+  };
+}
+
+function failNextMatchingBatch(db, sqlFragment) {
+  let armed = true;
+  return {
+    prepare(sql) {
+      return db.prepare(sql);
+    },
+    async batch(statements) {
+      if (armed && statements.some((statement) => String(statement.sql || "").includes(sqlFragment))) {
+        armed = false;
+        return db.batch([
+          ...statements,
+          db.prepare("INSERT INTO forced_waitlist_batch_failure (id) VALUES (1)")
+        ]);
+      }
+      return db.batch(statements);
+    }
   };
 }
 
@@ -984,6 +1419,7 @@ function waitlistSignupRequest(overrides = {}) {
       ageAttested: true,
       marketingConsent: true,
       consentVersion: "waitlist-2026-08-02",
+      turnstileToken: "turnstile-test-token",
       website: "",
       ...overrides
     })

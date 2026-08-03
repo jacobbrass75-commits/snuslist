@@ -1,3 +1,5 @@
+import { readBoundedResponseJson } from "../lib.js";
+
 const STRIPE_API = "https://api.stripe.com/v1";
 const MAX_INVOICE_LINES = 500;
 const INVOICE_LINE_PAGE_SIZE = 100;
@@ -511,7 +513,11 @@ async function stripeRequest(path, options, env, fetchImpl) {
   }
   let payload;
   let parsed = true;
-  try { payload = await response.json(); } catch { payload = {}; parsed = false; }
+  try { payload = await readBoundedResponseJson(response); } catch { payload = {}; parsed = false; }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    payload = {};
+    parsed = false;
+  }
   if (!response.ok) {
     const code = payload?.error?.code || payload?.error?.type || `http_${response.status}`;
     const idempotencyAmbiguity = /idempotency/i.test(String(code));

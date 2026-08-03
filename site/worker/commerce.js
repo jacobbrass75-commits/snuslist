@@ -13,6 +13,7 @@ import {
   piiKeyForVersion,
   policyReleaseVersionsMatch,
   randomToken,
+  readBoundedResponseJson,
   readJson,
   readRawBody,
   sha256,
@@ -294,6 +295,43 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
     const incidentState = await env.DB.prepare(`
       SELECT (
         (SELECT COUNT(*) FROM orders WHERE status = 'paid_exception')
+        + (SELECT COUNT(*) FROM waitlist_outbox
+            WHERE status IN ('pending', 'sending') AND (attempts >= 3 OR created_at <= ?))
+        + (SELECT COUNT(*) FROM commerce_outbox
+            WHERE status IN ('pending', 'sending') AND (attempts >= 3 OR created_at <= ?))
+        + (SELECT COUNT(*) FROM (
+            SELECT orders.id, item.lot_id, SUM(item.quantity) AS allocated_quantity,
+              COALESCE((SELECT SUM(movement.quantity) FROM inventory_custody_movements movement
+                WHERE movement.order_id = orders.id AND movement.lot_id = item.lot_id
+                  AND movement.from_bucket = 'allocated'), 0) AS resolved_quantity
+            FROM orders
+            JOIN deliveries delivery ON delivery.order_id = orders.id
+            JOIN order_items item ON item.order_id = orders.id
+            WHERE orders.status IN ('paid_exception', 'cancelled', 'refunded', 'disputed')
+              AND delivery.status != 'delivered'
+            GROUP BY orders.id, item.lot_id
+            HAVING resolved_quantity < allocated_quantity))
+        + (SELECT COUNT(*) FROM (
+            SELECT incoming.order_id, incoming.lot_id, MIN(incoming.recorded_at) AS opened_at
+            FROM inventory_custody_movements incoming
+            WHERE incoming.to_bucket = 'quarantine'
+              AND (SELECT COALESCE(SUM(prior.quantity), 0)
+                FROM inventory_custody_movements prior
+                WHERE prior.order_id = incoming.order_id AND prior.lot_id = incoming.lot_id
+                  AND prior.to_bucket = 'quarantine'
+                  AND (prior.recorded_at < incoming.recorded_at
+                    OR (prior.recorded_at = incoming.recorded_at AND prior.id <= incoming.id)))
+                > (SELECT COALESCE(SUM(outgoing.quantity), 0)
+                  FROM inventory_custody_movements outgoing
+                  WHERE outgoing.order_id = incoming.order_id AND outgoing.lot_id = incoming.lot_id
+                    AND outgoing.from_bucket = 'quarantine')
+            GROUP BY incoming.order_id, incoming.lot_id
+            HAVING opened_at <= ?))
+        + (SELECT COUNT(*) FROM inventory_lots
+            WHERE quantity_available > 0 AND expires_at IS NOT NULL AND expires_at <= ?)
+        + (SELECT COUNT(*) FROM inventory_lots lot
+            WHERE lot.quantity_available > 0 AND NOT EXISTS (
+              SELECT 1 FROM inventory_lot_receipts receipt WHERE receipt.lot_id = lot.id))
         + (SELECT COUNT(*) FROM checkout_attempts checkout
             LEFT JOIN checkout_exception_financials financial ON financial.checkout_id = checkout.id
             WHERE checkout.status IN ('paid_exception', 'refunded', 'disputed')
@@ -308,6 +346,10 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
               OR (status = 'processing' AND COALESCE(last_attempt_at, received_at) < ?)
               OR (status = 'received' AND received_at < ?))
         + (SELECT COUNT(*) FROM subscriptions WHERE status = 'active' AND collection_guarded != 1)
+        + (SELECT COUNT(*) FROM subscriptions
+            WHERE payment_provider = 'stripe' AND status = 'active' AND collection_guarded = 1
+              AND cancel_at IS NULL AND (next_charge_at IS NULL OR next_charge_at <= ?)
+              AND (renewal_scan_at IS NULL OR renewal_scan_at < ?))
         + (SELECT COUNT(*) FROM subscription_renewal_claims claim
             WHERE claim.status = 'paid_exception' AND claim.financial_status NOT IN ('refunded', 'resolved')
               AND NOT EXISTS (SELECT 1 FROM orders
@@ -336,7 +378,7 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
                     AND reservation.status = 'confirmed'))))
         + (SELECT COUNT(*) FROM audit_events incident
             WHERE incident.action = 'notification.delivery_terminal'
-              AND json_extract(incident.metadata_json, '$.queue') = 'commerce'
+              AND json_extract(incident.metadata_json, '$.queue') IN ('commerce', 'waitlist')
               AND NOT EXISTS (SELECT 1 FROM audit_events resolution
                 WHERE resolution.id = 'notification:resolution:' || incident.object_ref
                   AND resolution.action = 'notification.delivery_resolved'))
@@ -344,6 +386,11 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
             WHERE outbox.status = 'failed'
               AND NOT EXISTS (SELECT 1 FROM audit_events incident
                 WHERE incident.id = 'notification:terminal:commerce:' || outbox.id
+                  AND incident.action = 'notification.delivery_terminal'))
+        + (SELECT COUNT(*) FROM waitlist_outbox outbox
+            WHERE outbox.status = 'failed'
+              AND NOT EXISTS (SELECT 1 FROM audit_events incident
+                WHERE incident.id = 'notification:terminal:waitlist:' || outbox.id
                   AND incident.action = 'notification.delivery_terminal'))
         + (SELECT COUNT(*) FROM delivery_route_slots slot
             WHERE slot.status IN ('open', 'closed', 'in_progress')
@@ -361,7 +408,13 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
             WHERE slot.status IN ('open', 'closed', 'in_progress')
               AND EXISTS (SELECT 1 FROM delivery_route_reservations reservation
                 WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed'))
-              AND (slot.assigned_employee_ref NOT IN (${employeeRefs.map(() => "?").join(",")})
+              AND (zone.status != 'active'
+                OR zone.effective_at > slot.starts_at
+                OR (zone.expires_at IS NOT NULL AND zone.expires_at <= slot.ends_at)
+                OR booked_location.status != 'active'
+                OR booked_location.license_expires_at <= slot.ends_at
+                OR booked_location.delivery_permit_expires_at <= slot.ends_at
+                OR slot.assigned_employee_ref NOT IN (${employeeRefs.map(() => "?").join(",")})
                 OR NOT EXISTS (
                   SELECT 1 FROM delivery_employee_eligibility_reviews employee
                   JOIN retail_location_authority_reviews license ON license.id = slot.retail_license_evidence_id
@@ -386,10 +439,16 @@ export async function getCommerceState(env, now = Date.now(), requiredThrough = 
             WHERE reservation.status = 'held' AND reservation.hold_expires_at <= ?)
       ) AS commerce_blocking_incidents
     `).bind(
+      now - 15 * 60 * 1000,
+      now - 15 * 60 * 1000,
+      now - 24 * 60 * 60 * 1000,
+      now,
       now - 5 * 60 * 1000,
       now - 15 * 60 * 1000,
       now - 5 * 60 * 1000,
       now - 5 * 60 * 1000,
+      now,
+      now - 15 * 60 * 1000,
       now - 5 * 60 * 1000,
       now - 5 * 60 * 1000,
       now,
@@ -512,7 +571,7 @@ export async function createCheckoutFlow(input, env) {
     expiresAt,
     privacyPolicyVersion: commerce.privacyPolicyVersion,
     termsVersion: commerce.termsVersion
-  }, 201, { "Set-Cookie": flowCookie(id, secret, FLOW_TTL_MS) });
+  }, 201, { "Set-Cookie": await flowCookie(id, secret, expiresAt, env) });
 }
 
 export async function memberInviteStatus(input, env) {
@@ -890,7 +949,7 @@ export async function createAgeGrant(request, env) {
     throw httpError(503, "age_provider_reconciliation_pending", "Identity verification is still being prepared. Check its status before trying again.");
   }
   let payload;
-  try { payload = await response.json(); } catch { payload = {}; }
+  try { payload = await readBoundedResponseJson(response); } catch { payload = {}; }
   if (!response.ok) {
     if (response.status >= 500) {
       await env.DB.prepare(`
@@ -1069,6 +1128,10 @@ export async function storefrontCheckoutContext(request, env, now = Date.now()) 
   }
   const attempt = await findReservedCheckoutAttempt(flow.id, env, now);
   return attempt ? { checkoutId: attempt.id, mode: attempt.mode } : null;
+}
+
+export async function hasAuthenticCheckoutFlowCookie(request, env, now = Date.now()) {
+  return Boolean(await authenticFlowCookie(request, env, now));
 }
 
 export async function createPaymentSession(request, env) {
@@ -4160,9 +4223,9 @@ async function callDeliveryAdapter(details, flow, env) {
     body: JSON.stringify({ flowReference: flow.id, recipientName: details.recipientName, address: details.address })
   });
   let payload;
-  try { payload = await response.json(); } catch { payload = {}; }
+  try { payload = await readBoundedResponseJson(response); } catch { payload = {}; }
   if (!response.ok) throw httpError(response.status >= 500 ? 503 : 422, "address_provider_unavailable", "Address verification is temporarily unavailable.");
-  return payload;
+  return payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
 }
 
 async function requireCommerce(env, now, requiredThrough, reservedCheckoutId = null) {
@@ -4172,12 +4235,9 @@ async function requireCommerce(env, now, requiredThrough, reservedCheckoutId = n
 }
 
 async function requireFlow(request, env, now, allowedStatuses = ["active", "checkout_created"]) {
-  const cookieValue = parseCookies(request.headers.get("Cookie"))[FLOW_COOKIE] || "";
-  const separator = cookieValue.indexOf(".");
-  if (separator < 1) throw httpError(401, "checkout_flow_required", "Start checkout again.");
-  const flowId = cookieValue.slice(0, separator);
-  const secret = cookieValue.slice(separator + 1);
-  if (!/^[0-9a-f-]{36}$/i.test(flowId) || secret.length < 32 || secret.length > 100) throw httpError(401, "checkout_flow_invalid", "Start checkout again.");
+  const authenticated = await authenticFlowCookie(request, env, now);
+  if (!authenticated) throw httpError(401, "checkout_flow_required", "Start checkout again.");
+  const { flowId, secret } = authenticated;
   const secretHash = await sha256(secret);
   const placeholders = allowedStatuses.map(() => "?").join(",");
   const flow = await env.DB.prepare(`
@@ -4207,23 +4267,57 @@ async function requirePurchasingMember(flow, env, now) {
   return member;
 }
 
-function normalizeProviderAddress(value) {
+export function normalizeProviderAddress(value) {
   const address = {
-    line1: String(value?.line1 || "").trim(),
-    line2: String(value?.line2 || "").trim(),
-    city: String(value?.city || "").trim(),
+    line1: boundedProviderAddressText(value?.line1, 120),
+    line2: boundedProviderAddressText(value?.line2, 80),
+    city: boundedProviderAddressText(value?.city, 80),
     state: String(value?.state || "").trim().toUpperCase(),
     postalCode: String(value?.postalCode || "").trim(),
     country: String(value?.country || "US").trim().toUpperCase()
   };
-  if (!address.line1 || !address.city || address.state !== "CO" || !/^803\d{2}$/.test(address.postalCode) || address.country !== "US") {
+  if (
+    address.line1.length < 4 || /\bP\.?\s*O\.?\s*Box\b/i.test(address.line1) || address.city.length < 2 ||
+    address.state !== "CO" || !/^803\d{2}$/.test(address.postalCode) || address.country !== "US"
+  ) {
     throw httpError(422, "address_unverified", "We could not verify that Boulder-area delivery address.");
   }
   return address;
 }
 
-function flowCookie(flowId, secret, ttlMs) {
-  return `${FLOW_COOKIE}=${flowId}.${secret}; Path=/; Max-Age=${Math.floor(ttlMs / 1000)}; HttpOnly; Secure; SameSite=Lax`;
+function boundedProviderAddressText(value, maximumLength) {
+  const raw = String(value || "");
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) {
+    throw httpError(502, "address_provider_response_invalid", "Address verification returned an invalid address.");
+  }
+  const text = raw.trim().replace(/\s+/g, " ");
+  if (text.length > maximumLength) {
+    throw httpError(502, "address_provider_response_invalid", "Address verification returned an invalid address.");
+  }
+  return text;
+}
+
+async function flowCookie(flowId, secret, expiresAt, env) {
+  const unsigned = `${flowId}.${secret}.${expiresAt}`;
+  const signature = await hmac(`flow-cookie:${unsigned}`, env.CHECKOUT_HMAC_KEY);
+  const maxAgeSeconds = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
+  return `${FLOW_COOKIE}=${unsigned}.${signature}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+async function authenticFlowCookie(request, env, now) {
+  if (!env.CHECKOUT_HMAC_KEY) return null;
+  const cookieValue = parseCookies(request.headers.get("Cookie"))[FLOW_COOKIE] || "";
+  const parts = cookieValue.split(".");
+  if (parts.length !== 4) return null;
+  const [flowId, secret, expiresAtText, signature] = parts;
+  const expiresAt = Number(expiresAtText);
+  if (
+    !/^[0-9a-f-]{36}$/i.test(flowId) || secret.length < 32 || secret.length > 100 ||
+    !/^[0-9]{13}$/.test(expiresAtText) || !Number.isSafeInteger(expiresAt) || expiresAt <= now ||
+    expiresAt > now + FLOW_TTL_MS || !/^[0-9a-f]{64}$/.test(signature)
+  ) return null;
+  const expected = await hmac(`flow-cookie:${flowId}.${secret}.${expiresAtText}`, env.CHECKOUT_HMAC_KEY);
+  return signature === expected ? { flowId, secret } : null;
 }
 
 function parseCookies(header) {
