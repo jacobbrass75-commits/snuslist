@@ -202,8 +202,9 @@ export async function createWaitlistCampaign(request, env) {
   }, 201);
 }
 
-export async function getOperationsReadiness(request, env) {
-  await requireOperator(request, env);
+export async function getOperationsReadiness(request, env, { authorization = "operator" } = {}) {
+  if (authorization === "deployment_admin") await requireDeploymentAdmin(request, env);
+  else await requireOperator(request, env);
   const now = Date.now();
   const routeEmployeeRefs = String(env.DELIVERY_EMPLOYEE_REFS || "").split(",")
     .map((value) => value.trim()).filter((value) => /^[A-Za-z0-9._:-]{2,80}$/.test(value));
@@ -778,6 +779,17 @@ export async function getOperationsReadiness(request, env) {
     && failedNotifications === 0 && degradedNotifications === 0
     && Number(settings?.waitlist_active || 0) < Math.min(100, Number(settings?.waitlist_capacity || 0));
   const checks = [
+    readinessCheck(
+      "deployment_admin_resume",
+      "Controlled checkout restart",
+      String(env.DEPLOYMENT_ADMIN_TOKEN || "").length >= 32 ? "ready" : "blocked",
+      String(env.DEPLOYMENT_ADMIN_TOKEN || "").length >= 32
+        ? "A separate deployment-admin credential is configured for audited checkout restart."
+        : "The separate deployment-admin restart credential is not configured.",
+      String(env.DEPLOYMENT_ADMIN_TOKEN || "").length >= 32
+        ? "Keep this credential out of the route desk and rotate it under the incident-access procedure."
+        : "Configure a unique deployment-admin token before any controlled launch."
+    ),
     readinessCheck("operator_pause", "Emergency checkout pause", settings?.commerce_paused === 1 ? "waiting" : "ready", settings?.commerce_paused === 1 ? "New checkout is paused in the durable operator latch." : "The operator latch permits new checkout when the deployment switch and every readiness gate also pass.", settings?.commerce_paused === 1 ? "Keep paused until the controlled launch is approved; resume only through the deployment-admin procedure." : "Use the pause control immediately if payment, inventory, licensing, identity, or delivery state becomes uncertain."),
     readinessCheck("checkout_switch", "Checkout switch", commerce.available ? "ready" : commercePreflight.available ? "waiting" : "blocked", commerce.available ? "Customer checkout is available." : commercePreflight.available ? "Preflight passes; the final switch remains off." : `Preflight is blocked: ${reasonLabel(commercePreflight.reason)}.`, commercePreflight.available ? "Enable only for a controlled launch window after final owner approval." : "Clear the preflight blocker before enabling checkout."),
     readinessCheck("payment_mode", "Payment mode", paymentMode === "live" ? "ready" : paymentMode === "test" ? "waiting" : "blocked", paymentMode === "live" ? "The payment adapter expects live Stripe objects." : paymentMode === "test" ? "Stripe sandbox mode is active; no production launch is permitted." : "Stripe mode is not configured.", paymentMode === "live" ? "Confirm written processor approval still covers this business and delivery model." : "Complete sandbox testing, then intentionally configure approved live credentials."),
@@ -866,6 +878,7 @@ export async function getOperationsReadiness(request, env) {
     generatedAt: now,
     summary: {
       checkoutAvailable: commerce.available,
+      preflightAvailable: commercePreflight.available,
       commercePaused: settings?.commerce_paused !== 0,
       readyToEnable: commercePreflight.available && paymentMode === "live" && blockerCount === 0,
       sandboxReady: commercePreflight.available && paymentMode === "test" && blockerCount === 0,
@@ -1052,6 +1065,88 @@ export async function pauseOperationsCommerce(request, env) {
   ]);
   const changed = Number(results[1]?.meta?.changes || 0) === 1;
   return jsonResponse({ paused: true, duplicate: !changed, pausedAt: changed ? now : null, evidenceRef }, changed ? 201 : 200);
+}
+
+export async function resumeDeploymentAdminCommerce(request, env) {
+  const input = await readJson(request);
+  const reason = String(input?.reason || "").trim();
+  const evidenceRef = String(input?.evidenceRef || "").trim();
+  const approvalRef = String(input?.approvalRef || "").trim();
+  const idempotencyKey = String(input?.idempotencyKey || "").trim();
+  if (input?.confirmed !== true || input?.confirmation !== "RESUME NEW CHECKOUT") {
+    throw httpError(400, "commerce_resume_confirmation_required", "Confirm the exact controlled checkout restart before continuing.");
+  }
+  if (reason.length < 10 || reason.length > 500) {
+    throw httpError(400, "invalid_commerce_resume_reason", "Enter a 10â€“500 character restart reason.");
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._:/#-]{7,199}$/.test(evidenceRef)) {
+    throw httpError(400, "invalid_commerce_resume_evidence", "Enter an 8â€“200 character incident or evidence reference.");
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._:/#-]{7,199}$/.test(approvalRef)) {
+    throw httpError(400, "invalid_commerce_resume_approval", "Enter an 8â€“200 character restart approval reference.");
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{11,99}$/.test(idempotencyKey)) {
+    throw httpError(400, "invalid_commerce_resume_idempotency", "Enter a unique 12â€“100 character idempotency key.");
+  }
+
+  const readinessResponse = await getOperationsReadiness(request, env, { authorization: "deployment_admin" });
+  const readiness = await readinessResponse.json();
+  if (!readiness?.summary?.preflightAvailable || Number(readiness?.summary?.blockerCount || 0) !== 0) {
+    const blockers = (readiness?.checks || []).filter((check) => check.status === "blocked").map((check) => check.id);
+    throw httpError(409, "commerce_resume_preflight_blocked", `Checkout restart is blocked${blockers.length ? ` by: ${blockers.join(", ")}` : "."}`);
+  }
+
+  const requestDigest = await sha256(JSON.stringify({ reason, evidenceRef, approvalRef, idempotencyKey }));
+  const eventId = `commerce-resume:${await sha256(idempotencyKey)}`;
+  const [existing, settings] = await Promise.all([
+    env.DB.prepare("SELECT metadata_json FROM audit_events WHERE id = ? AND action = 'commerce.checkout_resumed'").bind(eventId).first(),
+    env.DB.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").first()
+  ]);
+  if (existing) {
+    const metadata = parseJson(existing.metadata_json);
+    if (metadata?.requestDigest !== requestDigest) {
+      throw httpError(409, "commerce_resume_idempotency_conflict", "That restart idempotency key is already associated with different evidence.");
+    }
+    if (settings?.commerce_paused !== 0) {
+      throw httpError(409, "commerce_resume_idempotency_reused", "That restart approval was already used before a later pause. Use a new approval and idempotency key.");
+    }
+    return jsonResponse({ resumed: true, duplicate: true, resumedAt: null, evidenceRef, approvalRef }, 200);
+  }
+  if (settings?.commerce_paused !== 1) {
+    throw httpError(409, "commerce_resume_state_unexpected", "Checkout is not paused and no matching restart audit event exists. Investigate before changing commerce state.");
+  }
+
+  const now = Date.now();
+  const metadata = JSON.stringify({
+    reason,
+    evidenceRef,
+    approvalRef,
+    requestDigest,
+    readinessGeneratedAt: readiness.generatedAt,
+    releaseBinding: readiness.releaseBinding
+  });
+  const results = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO audit_events (id, actor_ref, action, object_type, object_ref, metadata_json, occurred_at)
+      SELECT ?, 'deployment-admin', 'commerce.checkout_resumed', 'site_settings', '1', ?, ?
+      WHERE EXISTS (SELECT 1 FROM site_settings WHERE id = 1 AND commerce_paused = 1)
+        AND NOT EXISTS (SELECT 1 FROM audit_events WHERE id = ?)
+    `).bind(eventId, metadata, now, eventId),
+    env.DB.prepare(`
+      UPDATE site_settings SET commerce_paused = 0, updated_at = ?
+      WHERE id = 1 AND commerce_paused = 1
+        AND EXISTS (
+          SELECT 1 FROM audit_events
+          WHERE id = ? AND action = 'commerce.checkout_resumed' AND object_type = 'site_settings' AND object_ref = '1'
+        )
+    `).bind(now, eventId)
+  ]);
+  const recorded = Number(results[0]?.meta?.changes || 0) === 1;
+  const changed = Number(results[1]?.meta?.changes || 0) === 1;
+  if (!recorded || !changed) {
+    throw httpError(409, "commerce_resume_state_changed", "Checkout pause state changed during restart. Re-run readiness and use a new approval if commerce is paused again.");
+  }
+  return jsonResponse({ resumed: true, duplicate: false, resumedAt: now, evidenceRef, approvalRef }, 201);
 }
 
 export async function runStripeWebhookProbe(request, env) {
@@ -1402,6 +1497,8 @@ export async function listDeliveryRouteSlots(request, env, url) {
   const through = clampInteger(url.searchParams.get("through"), now, now + 30 * 24 * 60 * 60 * 1000, now + OPERATING_HORIZON_MS);
   const [rows, zones] = await Promise.all([env.DB.prepare(`
     SELECT slot.id, slot.zone_id, zone.locality, zone.postal_code,
+      zone.status AS zone_status, zone.effective_at AS zone_effective_at, zone.expires_at AS zone_expires_at,
+      location.status AS location_status, location.license_expires_at, location.delivery_permit_expires_at,
       slot.starts_at, slot.ends_at, slot.cutoff_at, slot.stop_capacity, slot.status,
       slot.assigned_employee_ref, slot.employee_eligibility_id, slot.retail_license_evidence_id,
       slot.delivery_permit_evidence_id, slot.evidence_ref, slot.created_at, slot.updated_at,
@@ -1433,6 +1530,7 @@ export async function listDeliveryRouteSlots(request, env, url) {
       COALESCE(SUM(CASE WHEN reservation.status = 'confirmed' THEN 1 ELSE 0 END), 0) AS confirmed_stops
     FROM delivery_route_slots slot
     JOIN delivery_zones zone ON zone.id = slot.zone_id
+    JOIN retail_locations location ON location.id = zone.retail_location_id
     LEFT JOIN delivery_route_reservations reservation ON reservation.slot_id = slot.id
     WHERE slot.ends_at >= ? AND slot.starts_at <= ?
     GROUP BY slot.id
@@ -1451,6 +1549,8 @@ export async function listDeliveryRouteSlots(request, env, url) {
     zones: (zones.results || []).map((zone) => ({ id: zone.id, locality: zone.locality, postalCode: zone.postal_code })),
     slots: (rows.results || []).map((row) => {
       const reservedStops = Number(row.reserved_stops);
+      const eligibilityIssues = deliveryRouteEligibilityIssues(row, activeEmployeeRefs);
+      const routeEligible = eligibilityIssues.length === 0;
       const availableActions = [];
       if (row.status === "open") availableActions.push("close");
       if (["open", "closed"].includes(row.status) && reservedStops === 0) availableActions.push("cancel");
@@ -1470,7 +1570,9 @@ export async function listDeliveryRouteSlots(request, env, url) {
         status: row.status,
         availableActions,
         assignedEmployeeRef: row.assigned_employee_ref,
-        assignedEmployeeEligible: activeEmployeeRefs.has(row.assigned_employee_ref) && row.exact_evidence_valid === 1,
+        assignedEmployeeEligible: routeEligible,
+        routeEligible,
+        eligibilityIssues,
         exactEvidenceValid: row.exact_evidence_valid === 1,
         employeeEligibilityId: row.employee_eligibility_id,
         retailLicenseEvidenceId: row.retail_license_evidence_id,
@@ -1481,6 +1583,19 @@ export async function listDeliveryRouteSlots(request, env, url) {
       };
     })
   });
+}
+
+function deliveryRouteEligibilityIssues(row, activeEmployeeRefs) {
+  const issues = [];
+  if (!activeEmployeeRefs.has(row.assigned_employee_ref)) issues.push("employee_not_in_active_roster");
+  if (row.zone_status !== "active") issues.push("zone_inactive");
+  if (Number(row.zone_effective_at) > Number(row.starts_at)) issues.push("zone_not_effective_at_route_start");
+  if (row.zone_expires_at != null && Number(row.zone_expires_at) <= Number(row.ends_at)) issues.push("zone_expires_before_route_end");
+  if (row.location_status !== "active") issues.push("retail_location_inactive");
+  if (Number(row.license_expires_at) <= Number(row.ends_at)) issues.push("retail_license_expires_before_route_end");
+  if (Number(row.delivery_permit_expires_at) <= Number(row.ends_at)) issues.push("delivery_permit_expires_before_route_end");
+  if (row.exact_evidence_valid !== 1) issues.push("exact_route_evidence_invalid");
+  return issues;
 }
 
 export async function createDeliveryRouteSlot(request, env) {
@@ -1747,7 +1862,7 @@ export async function listInventoryLots(request, env, url) {
   await requireOperator(request, env);
   const includeEmpty = url.searchParams.get("include_empty") === "true";
   const now = Date.now();
-  const [rows, skus] = await Promise.all([env.DB.prepare(`
+  const [rows, skus, unresolvedAllocations, staleQuarantine] = await Promise.all([env.DB.prepare(`
     SELECT lot.id, lot.sku, sku.display_name, lot.lot_code, lot.supplier_invoice_ref,
       lot.quantity_received, lot.quantity_available, lot.received_at, lot.expires_at, lot.updated_at,
       receipt.id AS receipt_id, receipt.evidence_ref AS receipt_evidence_ref,
@@ -1765,7 +1880,51 @@ export async function listInventoryLots(request, env, url) {
     JOIN current_catalog_authority authority ON authority.sku = sku.sku AND authority.review_id = sku.authority_review_id
     WHERE sku.active = 1 AND sku.authority_review_expires_at > ? AND length(trim(sku.marketing_authority_ref)) >= 8
     ORDER BY sku.display_name, sku.sku
-  `).bind(now).all()]);
+  `).bind(now).all(), env.DB.prepare(`
+    SELECT orders.id AS order_id, orders.status AS order_status, delivery.status AS delivery_status,
+      item.lot_id, MIN(orders.created_at) AS opened_at,
+      SUM(item.quantity) AS allocated_quantity,
+      COALESCE((SELECT SUM(movement.quantity) FROM inventory_custody_movements movement
+        WHERE movement.order_id = orders.id AND movement.lot_id = item.lot_id
+          AND movement.from_bucket = 'allocated'), 0) AS resolved_quantity
+    FROM orders
+    JOIN deliveries delivery ON delivery.order_id = orders.id
+    JOIN order_items item ON item.order_id = orders.id
+    WHERE orders.status IN ('paid_exception', 'cancelled', 'refunded', 'disputed')
+      AND delivery.status != 'delivered'
+    GROUP BY orders.id, orders.status, delivery.status, item.lot_id
+    HAVING resolved_quantity < allocated_quantity
+    ORDER BY opened_at, orders.id, item.lot_id
+    LIMIT 100
+  `).all(), env.DB.prepare(`
+    SELECT unmatched.order_id, orders.status AS order_status, delivery.status AS delivery_status,
+      unmatched.lot_id, unmatched.opened_at, unmatched.quantity
+    FROM (
+      SELECT incoming.order_id, incoming.lot_id, MIN(incoming.recorded_at) AS opened_at,
+        (SELECT COALESCE(SUM(movement.quantity), 0) FROM inventory_custody_movements movement
+          WHERE movement.order_id = incoming.order_id AND movement.lot_id = incoming.lot_id
+            AND movement.to_bucket = 'quarantine') -
+        (SELECT COALESCE(SUM(movement.quantity), 0) FROM inventory_custody_movements movement
+          WHERE movement.order_id = incoming.order_id AND movement.lot_id = incoming.lot_id
+            AND movement.from_bucket = 'quarantine') AS quantity
+      FROM inventory_custody_movements incoming
+      WHERE incoming.to_bucket = 'quarantine'
+        AND (SELECT COALESCE(SUM(prior.quantity), 0) FROM inventory_custody_movements prior
+          WHERE prior.order_id = incoming.order_id AND prior.lot_id = incoming.lot_id
+            AND prior.to_bucket = 'quarantine'
+            AND (prior.recorded_at < incoming.recorded_at OR
+              (prior.recorded_at = incoming.recorded_at AND prior.id <= incoming.id))) >
+          (SELECT COALESCE(SUM(outgoing.quantity), 0) FROM inventory_custody_movements outgoing
+            WHERE outgoing.order_id = incoming.order_id AND outgoing.lot_id = incoming.lot_id
+              AND outgoing.from_bucket = 'quarantine')
+      GROUP BY incoming.order_id, incoming.lot_id
+    ) unmatched
+    JOIN orders ON orders.id = unmatched.order_id
+    JOIN deliveries delivery ON delivery.order_id = unmatched.order_id
+    WHERE unmatched.opened_at <= ? AND unmatched.quantity > 0
+    ORDER BY unmatched.opened_at, unmatched.order_id, unmatched.lot_id
+    LIMIT 100
+  `).bind(now - 24 * 60 * 60 * 1000).all()]);
   return jsonResponse({
     generatedAt: now,
     skus: (skus.results || []).map((row) => ({ sku: row.sku, displayName: row.display_name, distributorSku: row.distributor_sku })),
@@ -1784,7 +1943,31 @@ export async function listInventoryLots(request, env, url) {
       activeReservations: Number(row.active_reservations),
       adjustmentCount: Number(row.adjustment_count),
       updatedAt: row.updated_at
-    }))
+    })),
+    custodyBlockers: [
+      ...(unresolvedAllocations.results || []).map((row) => ({
+        kind: "terminal_allocation_unresolved",
+        orderId: row.order_id,
+        orderReference: publicOrderReference(row.order_id),
+        orderStatus: row.order_status,
+        deliveryStatus: row.delivery_status,
+        lotId: row.lot_id,
+        quantity: Math.max(0, Number(row.allocated_quantity) - Number(row.resolved_quantity)),
+        openedAt: Number(row.opened_at),
+        ageMs: Math.max(0, now - Number(row.opened_at))
+      })),
+      ...(staleQuarantine.results || []).map((row) => ({
+        kind: "stale_quarantine",
+        orderId: row.order_id,
+        orderReference: publicOrderReference(row.order_id),
+        orderStatus: row.order_status,
+        deliveryStatus: row.delivery_status,
+        lotId: row.lot_id,
+        quantity: Number(row.quantity),
+        openedAt: Number(row.opened_at),
+        ageMs: Math.max(0, now - Number(row.opened_at))
+      }))
+    ]
   });
 }
 
@@ -3239,6 +3422,18 @@ async function requireOperator(request, env) {
   if (!token) throw httpError(401, "operator_unauthorized", "Operator authorization required.");
   const [actual, expected] = await Promise.all([sha256(token), sha256(env.OPS_API_TOKEN)]);
   if (!constantTimeEqual(actual, expected)) throw httpError(401, "operator_unauthorized", "Operator authorization required.");
+}
+
+async function requireDeploymentAdmin(request, env) {
+  if (String(env.DEPLOYMENT_ADMIN_TOKEN || "").length < 32) {
+    throw httpError(503, "deployment_admin_unconfigured", "Deployment administration is unavailable.");
+  }
+  const token = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!token) throw httpError(401, "deployment_admin_unauthorized", "Deployment administrator authorization required.");
+  const [actual, expected] = await Promise.all([sha256(token), sha256(env.DEPLOYMENT_ADMIN_TOKEN)]);
+  if (!constantTimeEqual(actual, expected)) {
+    throw httpError(401, "deployment_admin_unauthorized", "Deployment administrator authorization required.");
+  }
 }
 
 async function decryptOptional(cipher, iv, key, aad) {

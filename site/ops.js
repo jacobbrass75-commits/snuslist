@@ -94,6 +94,10 @@ detailPanel.addEventListener("submit", handleRouteReassignment);
 detailPanel.addEventListener("submit", handleInventoryDisposition);
 detailPanel.addEventListener("click", handleStatusAccess);
 detailPanel.addEventListener("click", handleSubscriptionAccess);
+document.getElementById("ops-inventory-blockers").addEventListener("click", (event) => {
+  const trigger = event.target.closest("[data-inventory-order-id]");
+  if (trigger) loadOrder(trigger.dataset.inventoryOrderId);
+});
 campaignForm.addEventListener("submit", handleCampaign);
 document.getElementById("ops-campaign-preview").addEventListener("click", () => submitCampaign(true));
 
@@ -120,12 +124,12 @@ async function loadRouteSlots() {
   zoneSelect.innerHTML = state.routeZones.map((zone) => `<option value="${escapeAttribute(zone.id)}">${escapeHtml(zone.locality)} · ${escapeHtml(zone.postalCode)}</option>`).join("");
   if (state.routeZones.some((zone) => zone.id === selected)) zoneSelect.value = selected;
   zoneSelect.disabled = !state.routeZones.length || state.busy;
-  const inactiveBookedRoutes = state.routeSlots.filter((slot) => slot.assignedEmployeeEligible === false && Number(slot.reservedStops) > 0).length;
-  const openRosteredRoutes = state.routeSlots.filter((slot) => slot.status === "open" && slot.assignedEmployeeEligible === true && Number(slot.cutoffAt) > Date.now());
+  const inactiveBookedRoutes = state.routeSlots.filter((slot) => slot.routeEligible === false && Number(slot.reservedStops) > 0).length;
+  const openRosteredRoutes = state.routeSlots.filter((slot) => slot.status === "open" && slot.routeEligible === true && Number(slot.cutoffAt) > Date.now());
   const openRosteredStops = openRosteredRoutes.reduce((sum, slot) => sum + Number(slot.remainingStops || 0), 0);
-  document.getElementById("ops-route-slot-summary").textContent = `${openRosteredRoutes.length} open evidenced · ${openRosteredStops} stops with open cutoff · ${inactiveBookedRoutes} booked invalid-evidence route${inactiveBookedRoutes === 1 ? "" : "s"}`;
+  document.getElementById("ops-route-slot-summary").textContent = `${openRosteredRoutes.length} open eligible · ${openRosteredStops} stops with open cutoff · ${inactiveBookedRoutes} booked ineligible route${inactiveBookedRoutes === 1 ? "" : "s"}`;
   document.getElementById("ops-route-slot-list").innerHTML = state.routeSlots.length
-    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)} · ${escapeHtml(statusLabel(slot.status))}${slot.assignedEmployeeEligible === false ? " · INVALID DRIVER / ROUTE EVIDENCE" : ""}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.heldStops || 0)} held · ${Number(slot.confirmedStops || 0)} confirmed · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small><small>Eligibility ${escapeHtml(slot.employeeEligibilityId || "missing")} · license ${escapeHtml(slot.retailLicenseEvidenceId || "missing")} · permit ${escapeHtml(slot.deliveryPermitEvidenceId || "missing")}</small></span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
+    ? state.routeSlots.map((slot) => `<div><span><strong>${escapeHtml(slot.locality)} · ${escapeHtml(slot.postalCode)} · ${escapeHtml(statusLabel(slot.status))}${slot.routeEligible === false ? " · ROUTE INELIGIBLE" : ""}</strong><small>${escapeHtml(slot.assignedEmployeeRef)} · ${Number(slot.heldStops || 0)} held · ${Number(slot.confirmedStops || 0)} confirmed · ${Number(slot.reservedStops)}/${Number(slot.stopCapacity)} stops · cutoff ${escapeHtml(formatDateTime(slot.cutoffAt))}</small><small>Eligibility ${escapeHtml(slot.employeeEligibilityId || "missing")} · license ${escapeHtml(slot.retailLicenseEvidenceId || "missing")} · permit ${escapeHtml(slot.deliveryPermitEvidenceId || "missing")}</small>${slot.routeEligible === false ? `<small>Blocked: ${escapeHtml((slot.eligibilityIssues || []).map(routeEligibilityIssueLabel).join("; "))}</small>` : ""}</span><time>${escapeHtml(formatDateTime(slot.startsAt))}</time></div>`).join("")
     : '<p class="ops-note">No route slots are recorded. Checkout remains blocked.</p>';
   const transitionSelect = routeTransitionForm.elements.slotId;
   const previousTransitionSlot = transitionSelect.value;
@@ -134,6 +138,19 @@ async function loadRouteSlots() {
   if (actionableSlots.some((slot) => slot.id === previousTransitionSlot)) transitionSelect.value = previousTransitionSlot;
   transitionSelect.disabled = !actionableSlots.length || state.busy;
   syncRouteTransitionActions();
+}
+
+function routeEligibilityIssueLabel(issue) {
+  return ({
+    employee_not_in_active_roster: "driver is not in the active roster",
+    zone_inactive: "delivery zone is inactive",
+    zone_not_effective_at_route_start: "delivery zone is not effective at route start",
+    zone_expires_before_route_end: "delivery zone expires before route end",
+    retail_location_inactive: "retail location is inactive",
+    retail_license_expires_before_route_end: "retail license expires before route end",
+    delivery_permit_expires_before_route_end: "delivery permit expires before route end",
+    exact_route_evidence_invalid: "driver, license, or permit evidence is invalid"
+  })[issue] || "route eligibility check failed";
 }
 
 async function handleRouteSlotCreate(event) {
@@ -259,7 +276,14 @@ async function loadInventoryLots() {
   lotSelect.disabled = !state.inventoryLots.length || state.busy;
   const receiptBackedAvailable = state.inventoryLots.reduce((sum, lot) => sum + (lot.receiptVerified ? Number(lot.quantityAvailable || 0) : 0), 0);
   const unreceiptedLots = state.inventoryLots.filter((lot) => !lot.receiptVerified);
-  document.getElementById("ops-inventory-summary").textContent = `${receiptBackedAvailable} receipt-backed available · ${unreceiptedLots.length} unreceipted warning${unreceiptedLots.length === 1 ? "" : "s"}`;
+  const custodyBlockers = payload.custodyBlockers || [];
+  document.getElementById("ops-inventory-summary").textContent = `${receiptBackedAvailable} receipt-backed available · ${unreceiptedLots.length} unreceipted warning${unreceiptedLots.length === 1 ? "" : "s"} · ${custodyBlockers.length} custody blocker${custodyBlockers.length === 1 ? "" : "s"}`;
+  document.getElementById("ops-inventory-blockers").innerHTML = custodyBlockers.length ? custodyBlockers.map((blocker) => `
+    <article class="is-blocking">
+      <div><strong>${blocker.kind === "stale_quarantine" ? "Stale quarantine" : "Terminal allocation unresolved"}</strong><span>${escapeHtml(blocker.orderReference)} · lot ${escapeHtml(blocker.lotId)} · ${Number(blocker.quantity)} unit${Number(blocker.quantity) === 1 ? "" : "s"}</span><time>Open since ${escapeHtml(formatDateTime(blocker.openedAt))}</time><small>${escapeHtml(statusLabel(blocker.orderStatus))} order · ${escapeHtml(statusLabel(blocker.deliveryStatus))} delivery</small></div>
+      <button class="text-button" type="button" data-inventory-order-id="${escapeAttribute(blocker.orderId)}">Open order</button>
+    </article>
+  `).join("") : "";
   document.getElementById("ops-inventory-list").innerHTML = state.inventoryLots.length
     ? state.inventoryLots.map((lot) => {
       const receiptStatus = lot.receiptVerified
@@ -1189,7 +1213,7 @@ function isStaleOpsSession(error) {
 function statusQuery(filter, cursor = null) {
   const query = new URLSearchParams();
   if (filter === "exceptions") {
-    ["paid_exception", "failed_delivery", "refunded", "disputed"].forEach((status) => query.append("status", status));
+    ["paid_exception", "failed_delivery", "cancelled", "refunded", "disputed"].forEach((status) => query.append("status", status));
     query.set("refunded", "partial");
   }
   const statuses = {

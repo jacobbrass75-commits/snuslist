@@ -31,6 +31,7 @@ const story = {
       id: "list",
       label: "The Snus List",
       navLabel: "The List",
+      navTarget: "#list",
       accent: "#8da9a2",
       art: { type: "vault" },
       eyebrow: "A founding Boulder pilot",
@@ -43,6 +44,7 @@ const story = {
       id: "catalog",
       label: "The Catalog",
       navLabel: "Shop",
+      navTarget: "#shop",
       accent: "#c9794b",
       art: { type: "finder" },
       eyebrow: "Exact products only",
@@ -55,6 +57,7 @@ const story = {
       id: "route",
       label: "The Route",
       navLabel: "Delivery",
+      navTarget: "#delivery",
       accent: "#aabfcc",
       art: { type: "route" },
       eyebrow: "Boulder delivery only",
@@ -67,6 +70,7 @@ const story = {
       id: "monthly",
       label: "Northbound",
       navLabel: "Updates",
+      navTarget: "#list",
       accent: "#c8d58a",
       art: { type: "monthly" },
       scroll: 1.3,
@@ -496,6 +500,15 @@ function setupWaitlist() {
   const success = document.getElementById("signup-success");
   const error = document.getElementById("signup-error");
   const submitButton = form.querySelector("button[type='submit']");
+  const retryButton = success.querySelector("[data-retry-signup]");
+
+  retryButton?.addEventListener("click", () => {
+    success.hidden = true;
+    form.hidden = false;
+    submitButton.disabled = false;
+    submitButton.textContent = "Request one of 100 places";
+    form.elements.email?.focus();
+  });
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();

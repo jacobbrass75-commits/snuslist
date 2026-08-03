@@ -291,6 +291,30 @@ test("public waitlist routes are rate-limited before readiness and token parsing
   assert.equal(native.prepare("SELECT SUM(hits) AS hits FROM rate_limits").get().hits, 5);
 });
 
+test("public rate-limit counters saturate after the first blocked request", async (context) => {
+  const { db, native } = createMigratedD1();
+  context.after(() => native.close());
+  const env = { DB: db, RATE_LIMIT_HMAC_KEY: CURRENT_KEY, PUBLIC_ORIGIN: ORIGIN };
+  const commonHeaders = {
+    "CF-Connecting-IP": "203.0.113.53",
+    Origin: ORIGIN,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json"
+  };
+
+  let lastResponse;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    lastResponse = await worker.fetch(new Request(`${ORIGIN}/api/v1/waitlist`, {
+      method: "POST",
+      headers: commonHeaders,
+      body: "not-json"
+    }), env, testContext([]));
+  }
+
+  assert.equal(lastResponse.status, 429);
+  assert.deepEqual({ ...native.prepare("SELECT hits FROM rate_limits").get() }, { hits: 9 });
+});
+
 test("waitlist lifecycle batches roll back member, event, outbox, and cleanup changes together", async (context) => {
   const { db, native } = createMigratedD1();
   const now = Date.now();

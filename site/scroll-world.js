@@ -135,10 +135,11 @@
       route.appendChild(dot);
       dots.push(dot);
 
-      const navButton = element("button", "sw-nav__item");
-      navButton.type = "button";
+      const navButton = element(section.navTarget ? "a" : "button", "sw-nav__item");
+      if (section.navTarget) navButton.href = section.navTarget;
+      else navButton.type = "button";
       navButton.textContent = section.navLabel || section.label || "";
-      navButton.addEventListener("click", () => jumpTo(index, true));
+      if (!section.navTarget) navButton.addEventListener("click", () => jumpTo(index, true));
       nav.appendChild(navButton);
     });
 

@@ -1540,6 +1540,7 @@
   .success-panel h2 { max-width: 8ch; }
   .success-panel > p:not(.kicker) { max-width: 45ch; margin: 24px 0 30px; line-height: 1.65; }
   .success-panel .button { justify-self: start; }
+  .success-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 22px; }
 
   .route-drawer {
     width: min(1220px, 100vw);
@@ -1967,14 +1968,17 @@
   }
 
   .sw-nav__item {
+    display: inline-flex;
     min-height: 34px;
     padding: 0 12px;
+    align-items: center;
     cursor: pointer;
     color: rgb(241 238 229 / 64%);
     background: transparent;
     border: 0;
     font: 650 0.6rem/1 var(--mono);
     letter-spacing: 0.04em;
+    text-decoration: none;
     text-transform: uppercase;
   }
 

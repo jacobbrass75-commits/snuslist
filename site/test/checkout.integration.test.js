@@ -104,6 +104,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     MAINTENANCE_TOKEN: "maintenance-token-at-least-32-bytes",
     WORKERS_PAID_PLAN_CONFIRMED: "true",
     OPS_API_TOKEN: "operations-token-at-least-32-bytes",
+    DEPLOYMENT_ADMIN_TOKEN: "deployment-admin-token-at-least-32-bytes",
     EMAIL_PROVIDER_ENDPOINT: "https://email.example.test/send",
     EMAIL_PROVIDER_TOKEN: "email-provider-secret",
     OPERATIONS_EMAIL: "operations@example.com",
@@ -316,6 +317,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(readinessResponse.status, 200);
   const readiness = await readinessResponse.json();
   assert.equal(readiness.summary.checkoutAvailable, true);
+  assert.equal(readiness.summary.preflightAvailable, true);
   assert.equal(readiness.summary.readyToEnable, false);
   assert.equal(readiness.summary.sandboxReady, true);
   assert.equal(readiness.summary.paymentMode, "test");
@@ -372,7 +374,64 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(duplicatePause.status, 200, await duplicatePause.clone().text());
   assert.equal((await duplicatePause.json()).duplicate, true);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'commerce.checkout_paused'").get().count, 1);
-  native.prepare("UPDATE site_settings SET commerce_paused = 0 WHERE id = 1").run();
+  const unauthorizedResume = await callApi(worker, env, "/api/v1/deployment-admin/commerce/resume", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
+    body: {
+      reason: "All checkout incident blockers have been reconciled.",
+      evidenceRef: "incident-checkout-pause-0001",
+      approvalRef: "approval-checkout-resume-0001",
+      idempotencyKey: "checkout-resume-0001",
+      confirmed: true,
+      confirmation: "RESUME NEW CHECKOUT"
+    }
+  });
+  assert.equal(unauthorizedResume.status, 401, await unauthorizedResume.clone().text());
+  assert.equal(native.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").get().commerce_paused, 1);
+  const resumeBody = {
+    reason: "All checkout incident blockers have been reconciled.",
+    evidenceRef: "incident-checkout-pause-0001",
+    approvalRef: "approval-checkout-resume-0001",
+    idempotencyKey: "checkout-resume-0001",
+    confirmed: true,
+    confirmation: "RESUME NEW CHECKOUT"
+  };
+  const resumeResponse = await callApi(worker, env, "/api/v1/deployment-admin/commerce/resume", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.DEPLOYMENT_ADMIN_TOKEN}` },
+    body: resumeBody
+  });
+  assert.equal(resumeResponse.status, 201, await resumeResponse.clone().text());
+  const resumePayload = await resumeResponse.json();
+  assert.deepEqual({ ...resumePayload, resumedAt: null }, {
+    resumed: true,
+    duplicate: false,
+    resumedAt: null,
+    evidenceRef: "incident-checkout-pause-0001",
+    approvalRef: "approval-checkout-resume-0001"
+  });
+  assert.ok(Number(resumePayload.resumedAt) >= now);
+  assert.equal(native.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").get().commerce_paused, 0);
+  const resumeAudit = native.prepare("SELECT actor_ref, metadata_json FROM audit_events WHERE action = 'commerce.checkout_resumed'").get();
+  assert.equal(resumeAudit.actor_ref, "deployment-admin");
+  assert.equal(JSON.parse(resumeAudit.metadata_json).approvalRef, "approval-checkout-resume-0001");
+  assert.equal(JSON.parse(resumeAudit.metadata_json).evidenceRef, "incident-checkout-pause-0001");
+  const duplicateResume = await callApi(worker, env, "/api/v1/deployment-admin/commerce/resume", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.DEPLOYMENT_ADMIN_TOKEN}` },
+    body: resumeBody
+  });
+  assert.equal(duplicateResume.status, 200, await duplicateResume.clone().text());
+  assert.equal((await duplicateResume.json()).duplicate, true);
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'commerce.checkout_resumed'").get().count, 1);
+  const conflictingResume = await callApi(worker, env, "/api/v1/deployment-admin/commerce/resume", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.DEPLOYMENT_ADMIN_TOKEN}` },
+    body: { ...resumeBody, reason: "A different incident reason must not reuse this restart key." }
+  });
+  assert.equal(conflictingResume.status, 409, await conflictingResume.clone().text());
+  assert.equal((await conflictingResume.json()).error, "commerce_resume_idempotency_conflict");
+  assert.equal(native.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'commerce.checkout_resumed'").get().count, 1);
 
   const validInviteStatus = await callApi(worker, env, "/api/v1/member-invites/status", {
     method: "POST", body: { memberInvite }
@@ -1132,6 +1191,16 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal(rosterDriftRouteList.find((slot) => slot.id === originalRouteSlotId).assignedEmployeeEligible, false);
   assert.equal(rosterDriftRouteList.find((slot) => slot.id === originalRouteSlotId).exactEvidenceValid, false);
   assert.equal(rosterDriftRouteList.find((slot) => slot.id === replacementRouteSlotId).assignedEmployeeEligible, true);
+  native.prepare("UPDATE delivery_zones SET status = 'disabled' WHERE id = 'zone_1'").run();
+  const inactiveZoneRoutesResponse = await callApi(worker, env, "/api/v1/internal/route-slots", {
+    method: "GET", headers: operatorHeaders
+  });
+  assert.equal(inactiveZoneRoutesResponse.status, 200, await inactiveZoneRoutesResponse.clone().text());
+  const inactiveZoneRoute = (await inactiveZoneRoutesResponse.json()).slots.find((slot) => slot.id === replacementRouteSlotId);
+  assert.equal(inactiveZoneRoute.exactEvidenceValid, true);
+  assert.equal(inactiveZoneRoute.routeEligible, false);
+  assert.deepEqual(inactiveZoneRoute.eligibilityIssues, ["zone_inactive"]);
+  native.prepare("UPDATE delivery_zones SET status = 'active' WHERE id = 'zone_1'").run();
   const financialBeforeRouteMove = { ...native.prepare(`
     SELECT status, subtotal_amount, discount_amount, delivery_amount, tax_amount,
       total_amount, refunded_amount FROM orders WHERE id = ?
@@ -1781,15 +1850,22 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
     reasonCode: "return-intake", evidenceRef: "inspection-evidence-001",
     idempotencyKey: "custody-return-intake-0001"
   };
+  Date.now = () => custodyOccurredAt - 25 * 60 * 60 * 1000;
   const returnIntake = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
     method: "POST", headers: operatorHeaders, body: returnIntakeBody
   });
+  Date.now = originalDateNow;
   assert.equal(returnIntake.status, 201, await returnIntake.clone().text());
   const duplicateReturnIntake = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
     method: "POST", headers: operatorHeaders, body: returnIntakeBody
   });
   assert.equal(duplicateReturnIntake.status, 200);
   assert.equal((await duplicateReturnIntake.json()).duplicate, true);
+  const staleInventoryLots = await callApi(worker, env, "/api/v1/internal/inventory/lots?include_empty=true", { headers: operatorHeaders });
+  assert.equal(staleInventoryLots.status, 200, await staleInventoryLots.clone().text());
+  assert.deepEqual((await staleInventoryLots.json()).custodyBlockers.map(({ kind, orderId: blockerOrderId, lotId, quantity }) => ({
+    kind, orderId: blockerOrderId, lotId, quantity
+  })), [{ kind: "stale_quarantine", orderId, lotId: custodyItem.lot_id, quantity: 1 }]);
   const availableBeforeRestock = native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = ?").get(custodyItem.lot_id).quantity_available;
   const inspectedRestock = await callApi(worker, env, `/api/v1/internal/orders/${orderId}/inventory-dispositions`, {
     method: "POST",
@@ -1807,6 +1883,7 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   const inventoryLots = await callApi(worker, env, "/api/v1/internal/inventory/lots?include_empty=true", { headers: operatorHeaders });
   assert.equal(inventoryLots.status, 200);
   const inventoryLotsPayload = await inventoryLots.json();
+  assert.deepEqual(inventoryLotsPayload.custodyBlockers, []);
   assert.equal(inventoryLotsPayload.lots.some((lot) => lot.id === custodyItem.lot_id && lot.receiptVerified), true);
   assert.equal(inventoryLotsPayload.lots.some((lot) => lot.id === "lot_bad" && !lot.receiptVerified), true);
   const receiptNow = Date.now();

@@ -296,8 +296,8 @@
       </div>
       <ol class="process-grid">
         <li><span>01</span><h3>Check the drop</h3><p>See verified products and whether your ZIP is currently served.</p></li>
-        <li><span>02</span><h3>Verify 21+</h3><p>Complete identity and age verification before payment. A site gate alone never counts.</p></li>
-        <li><span>03</span><h3>Review the route</h3><p>Review the active route, delivery fee, and final tax total for your verified Boulder address.</p></li>
+        <li><span>02</span><h3>Verify the address</h3><p>Confirm your full Boulder address and review the active route, delivery fee, and estimated tax.</p></li>
+        <li><span>03</span><h3>Verify 21+</h3><p>Complete identity and age verification before payment. A site gate alone never counts.</p></li>
         <li><span>04</span><h3>Show ID</h3><p>An adult 21+ employee checks your government ID at the attended handoff.</p></li>
       </ol>
     </section>
@@ -403,8 +403,11 @@
         <section class="success-panel" id="signup-success" hidden aria-live="polite">
           <p class="kicker">Request received</p>
           <h2>Check your inbox.</h2>
-          <p>If a place was available, you will receive an email to confirm it within 24 hours. No product or delivery was reserved, and nothing was charged.</p>
-          <button class="button button--ink" type="button" data-close-dialog>Done</button>
+          <p>If the address was eligible, a confirmation email should arrive shortly. Its link expires 24 hours after it is issued. Check spam or promotions; you may safely submit again if nothing arrives. No place, product, or delivery was reserved, and nothing was charged.</p>
+          <div class="success-actions">
+            <button class="button button--ink" type="button" data-retry-signup>Review or use another email</button>
+            <button class="text-button text-button--dark" type="button" data-close-dialog>Done</button>
+          </div>
         </section>
       </div>
     </dialog>

@@ -24,7 +24,24 @@ Controlled launch sequence: keep subscriptions and promotions off; confirm the r
 
 Rollback immediately if there is a paid exception, provider/D1 mismatch, terminal notification, identity or address uncertainty, expired evidence, inventory mismatch, maintenance gap, or unexplained customer-status error. Use the route desk's pause-only emergency stop first, then disable `LIVE_CHECKOUT_ENABLED`; preserve payment and audit records, stop new scheduling, notify the owner/on-call operator, reconcile affected customers without requesting duplicate payment, and record the incident and restart approval.
 
-The durable `site_settings.commerce_paused` latch defaults to paused and blocks new checkout independently of the deployment switch. The route desk can move it only from unpaused to paused and writes one immutable `commerce.checkout_paused` audit event with the incident reason and evidence reference. It never cancels paid orders, releases reservations, or interrupts fulfillment. Resuming requires a deployment administrator to confirm a blocker-free preflight, record a separate restart approval in the incident log and immutable audit trail, clear the latch through the controlled database procedure, and enable `LIVE_CHECKOUT_ENABLED` last. Never add a low-friction resume action to the route desk.
+The durable `site_settings.commerce_paused` latch defaults to paused and blocks new checkout independently of the deployment switch. The route desk can move it only from unpaused to paused and writes one immutable `commerce.checkout_paused` audit event with the incident reason and evidence reference. It never cancels paid orders, releases reservations, or interrupts fulfillment. Never add a low-friction resume action to the route desk.
+
+Configure a unique `DEPLOYMENT_ADMIN_TOKEN` of at least 32 characters in the hosted runtime and keep it separate from `OPS_API_TOKEN`. Resuming is available only through `POST /api/v1/deployment-admin/commerce/resume`. The command authenticates the deployment administrator, re-runs the complete readiness preflight, requires an approval reference and incident evidence, and atomically records `commerce.checkout_resumed` before clearing the latch. Every restart needs a new idempotency key and approval; an approval used before a later pause cannot clear that later incident. Run it from an approved administrator workstation without putting the token in a URL, file, shell history, or route-desk browser:
+
+```powershell
+$snusHeaders = @{ Authorization = "Bearer $env:SNUS_DEPLOYMENT_ADMIN_TOKEN" }
+$snusResume = @{
+  reason = "All incident blockers reconciled and launch approval recorded."
+  evidenceRef = "incident-2026-08-03-0001"
+  approvalRef = "approval-2026-08-03-0001"
+  idempotencyKey = "resume-2026-08-03-0001"
+  confirmed = $true
+  confirmation = "RESUME NEW CHECKOUT"
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "$env:SNUS_PUBLIC_ORIGIN/api/v1/deployment-admin/commerce/resume" -Headers $snusHeaders -ContentType "application/json" -Body $snusResume
+```
+
+Verify the response and immutable audit event, then enable `LIVE_CHECKOUT_ENABLED` last. If the command reports a blocker, leave the latch paused and correct the named readiness check; never clear the database flag manually.
 
 ## 1. Business and licensing
 

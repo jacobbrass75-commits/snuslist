@@ -192,6 +192,15 @@ test("conversion controls and accessible status updates fail closed", () => {
   assert.match(worker, /member-invites\/status/);
   assert.match(commerce, /memberInviteStatus[\s\S]*activeMemberForInvite/);
   assert.match(app, /document\.querySelectorAll\("\[data-open-list\]"\)[\s\S]*button instanceof HTMLElement/);
+  assert.match(app, /navTarget: "#shop"/);
+  assert.match(app, /navTarget: "#delivery"/);
+  assert.match(story, /element\(section\.navTarget \? "a" : "button", "sw-nav__item"\)/);
+  assert.match(story, /if \(section\.navTarget\) navButton\.href = section\.navTarget/);
+  assert.match(index, /<li><span>02<\/span><h3>Verify the address<\/h3>/);
+  assert.match(index, /<li><span>03<\/span><h3>Verify 21\+<\/h3>/);
+  assert.match(index, /data-retry-signup>Review or use another email<\/button>/);
+  assert.match(index, /Its link expires 24 hours after it is issued/);
+  assert.match(app, /retryButton\?\.addEventListener\("click"/);
   assert.doesNotMatch(app, /if \(!\(button instanceof HTMLButtonElement\)\) return;/);
   assert.ok(story.indexOf("if (reducedMotion)") < story.indexOf('container.classList.add("sw-root")'));
   assert.match(index, /data-open-list>Join The Snus List<\/a>/);
@@ -573,6 +582,9 @@ test("public GET requests can use short server caches while mutations remain unc
   assert.match(worker, /PUBLIC_PROBE_CACHE_CONTROL = "public, max-age=5, must-revalidate"/);
   assert.match(worker, /const key = `\$\{url\.pathname\}\|\$\{publicCacheNamespace\(env\)\}`/);
   assert.match(worker, /const publicGetCaches = new WeakMap\(\)/);
+  assert.match(worker, /body: response\.body == null \? null : await response\.text\(\)/);
+  assert.match(worker, /return new Response\(entry\.body/);
+  assert.doesNotMatch(worker, /cached\?\.response|cached\?\.pending|response\.clone\(\)/);
   assert.doesNotMatch(worker, /caches\?\.default|caches\.default/);
   assert.doesNotMatch(worker, /stale-if-error/);
 });
@@ -595,23 +607,23 @@ test("required nicotine warning and policy approval gate are present", () => {
   assert.doesNotMatch(index, /\bmild\b/i);
 });
 
-test("draft launch pages turn blockers into an owner handoff without weakening preview locks", () => {
+test("customer policy pages stay honest without exposing owner-only launch checklists", () => {
   const legal = readFileSync(resolve(root, "legal.html"), "utf8");
   const privacy = readFileSync(resolve(root, "privacy.html"), "utf8");
   const terms = readFileSync(resolve(root, "terms.html"), "utf8");
   const config = readFileSync(resolve(root, "config.js"), "utf8");
-  const styles = readFileSync(resolve(root, "styles.css"), "utf8");
 
-  assert.match(legal, /id="owner-launch-sequence"/);
-  assert.match(legal, /Retailer availability alone is not federal authorization evidence\./);
-  assert.match(legal, /if evidence is missing, expired, uncertain, or does not match the deployed operation, keep signup and checkout off\./);
+  assert.doesNotMatch(legal, /owner launch sequence|owner-launch-sequence/i);
+  assert.doesNotMatch(privacy, /owner completion record/i);
+  assert.doesNotMatch(terms, /owner completion record/i);
+  assert.match(legal, /Signup, checkout, promotions, monthly plans, and delivery are closed\./);
+  assert.match(legal, /A confirmed place on The Snus List will not guarantee stock or delivery\./);
   assert.match(privacy, /data-policy-status="draft" data-policy-version="preview-2026-08-03"/);
   assert.match(terms, /data-policy-status="draft" data-policy-version="preview-2026-08-03"/);
-  assert.match(privacy, /identified-gap checklist, not a claim that the final notice is legally complete/);
-  assert.match(terms, /identified-gap checklist, not a claim that the final terms are legally complete/);
+  assert.match(privacy, /Draft notice only\. Do not activate public data collection/);
+  assert.match(terms, /Draft terms only\. Do not activate commerce/);
   assert.match(config, /shipped to every browser: use only a public, monitored mailbox/);
   assert.match(config, /supportEmail:\s*""/);
-  assert.match(styles, /\.owner-record \{ display: grid/);
 });
 
 test("route desk scrubs decrypted customer data on lock and browser lifecycle exits", () => {
@@ -677,11 +689,17 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(ops, /route-reassignments/);
   assert.match(ops, /original slot, reservation history, payment, and inventory records remain preserved/i);
   assert.match(ops, /route window missed without dispatch/i);
-  assert.match(ops, /INVALID DRIVER \/ ROUTE EVIDENCE/);
+  assert.match(ops, /ROUTE INELIGIBLE/);
+  assert.match(ops, /routeEligible/);
+  assert.match(ops, /delivery permit expires before route end/);
   assert.match(ops, /openRosteredRoutes/);
   const operations = readFileSync(resolve(root, "worker", "operations.js"), "utf8");
   assert.match(operations, /Post-payment delivery recovery/);
   assert.match(operations, /ineligible_booked_routes/);
+  assert.match(opsHtml, /id="ops-inventory-blockers"/);
+  assert.match(ops, /Terminal allocation unresolved/);
+  assert.match(ops, /data-inventory-order-id/);
+  assert.match(ops, /"cancelled", "refunded", "disputed"/);
   assert.match(ops, /Evidence reference/);
   assert.match(opsHtml, /id="ops-provider-probe"/);
   assert.match(ops, /provider-probes\/stripe-webhook/);

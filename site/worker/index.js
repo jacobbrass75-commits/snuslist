@@ -39,7 +39,7 @@ import {
   reconcileExpiredStripeCheckouts,
   storefrontCheckoutContext
 } from "./commerce.js";
-import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, manageOperationsSubscriptionAccess, pauseOperationsCommerce, reassignDeliveryRoute, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, resolveOperationsNotification, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
+import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, manageOperationsSubscriptionAccess, pauseOperationsCommerce, reassignDeliveryRoute, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, resolveOperationsNotification, resumeDeploymentAdminCommerce, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
 import { createSubscriptionPortal, discoverSubscriptionRenewalInvoices, reconcileSubscriptionRenewalAttempts, subscriptionStatus } from "./subscriptions.js";
@@ -149,6 +149,10 @@ async function routeApi(request, env, ctx, url) {
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/delivery/eligibility`) return deliveryEligibility(request, env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/webhooks/age-verification`) return handleAgeWebhook(request, env);
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/webhooks/stripe`) return handleStripeWebhook(request, env, ctx);
+  if (request.method === "POST" && url.pathname === `${API_PREFIX}/deployment-admin/commerce/resume`) {
+    await enforceRateLimit(request, env, "deployment-admin-commerce-resume", 5, 15 * 60 * 1000);
+    return resumeDeploymentAdminCommerce(request, env);
+  }
   if (request.method === "POST" && url.pathname === `${API_PREFIX}/internal/maintenance`) {
     if (!env.MAINTENANCE_TOKEN) throw httpError(503, "maintenance_unconfigured", "Maintenance unavailable.");
     const supplied = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
@@ -353,22 +357,29 @@ async function cachedPublicGet(env, url, load, cacheControl = "public, max-age=5
   const key = `${url.pathname}|${publicCacheNamespace(env)}`;
   const now = Date.now();
   const cached = cache.get(key);
-  if (cached?.response && cached.expiresAt > now) return cached.response.clone();
-  if (cached?.pending && cached.expiresAt > now) return (await cached.pending).clone();
+  if (cached?.expiresAt > now) return responseFromPublicCache(cached);
 
-  const pending = (async () => {
-    const response = await load();
-    response.headers.set("Cache-Control", cacheControl);
-    cache.set(key, { response: response.clone(), expiresAt: Date.now() + PUBLIC_GET_CACHE_TTL_MS });
-    return response;
-  })();
-  cache.set(key, { pending, expiresAt: now + PUBLIC_GET_CACHE_TTL_MS });
-  try {
-    return await pending;
-  } catch (error) {
-    if (cache.get(key)?.pending === pending) cache.delete(key);
-    throw error;
-  }
+  // Cloudflare request-scoped streams cannot be retained between invocations.
+  // Cache only inert data and construct a new Response in the current request.
+  const response = await load();
+  response.headers.set("Cache-Control", cacheControl);
+  const entry = {
+    body: response.body == null ? null : await response.text(),
+    status: response.status,
+    statusText: response.statusText,
+    headers: [...response.headers.entries()],
+    expiresAt: Date.now() + PUBLIC_GET_CACHE_TTL_MS
+  };
+  cache.set(key, entry);
+  return responseFromPublicCache(entry);
+}
+
+function responseFromPublicCache(entry) {
+  return new Response(entry.body, {
+    status: entry.status,
+    statusText: entry.statusText,
+    headers: entry.headers
+  });
 }
 
 function publicCacheNamespace(env) {
@@ -991,11 +1002,14 @@ async function enforceRateLimit(request, env, scope, limit, windowMs) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   const bucket = Math.floor(Date.now() / windowMs);
   const keyHash = await hmac(`${scope}:${ip}`, env.RATE_LIMIT_HMAC_KEY);
+  const maximumHits = limit + 1;
   const row = await env.DB.prepare(`
     INSERT INTO rate_limits (key_hash, bucket, hits, updated_at) VALUES (?, ?, 1, ?)
-    ON CONFLICT(key_hash, bucket) DO UPDATE SET hits = hits + 1, updated_at = excluded.updated_at
+    ON CONFLICT(key_hash, bucket) DO UPDATE SET
+      hits = CASE WHEN hits < ? THEN hits + 1 ELSE hits END,
+      updated_at = CASE WHEN hits < ? THEN excluded.updated_at ELSE updated_at END
     RETURNING hits
-  `).bind(keyHash, bucket, Date.now()).first();
+  `).bind(keyHash, bucket, Date.now(), maximumHits, maximumHits).first();
   if (Number(row?.hits || 0) > limit) throw httpError(429, "rate_limited", "Too many requests. Try again later.");
 }
 
