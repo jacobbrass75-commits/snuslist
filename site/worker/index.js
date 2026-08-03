@@ -37,7 +37,7 @@ import {
 import { createDeliveryRouteSlot, createWaitlistCampaign, getOperationsOrder, getOperationsReadiness, listDeliveryRouteSlots, listInventoryLots, listOperationsOrders, manageOperationsOrderStatusAccess, pauseOperationsCommerce, receiveInventoryLot, recordInventoryDisposition, recordInventoryLotAdjustment, retryOperationsCheckoutRecovery, retryOperationsNotification, retryOperationsPaymentEvent, runStripeWebhookProbe, transitionDelivery, transitionDeliveryRouteSlot } from "./operations.js";
 import { processDueCommerceOutbox, processWaitlistOutbox } from "./notifications.js";
 import { listPublicOffers } from "./offers.js";
-import { createSubscriptionPortal, subscriptionStatus } from "./subscriptions.js";
+import { createSubscriptionPortal, discoverSubscriptionRenewalInvoices, reconcileSubscriptionRenewalAttempts, subscriptionStatus } from "./subscriptions.js";
 
 const GENERIC_WAITLIST_RESPONSE = {
   accepted: true,
@@ -721,6 +721,10 @@ async function runMaintenance(env, ctx) {
   if (Number(lease.meta?.changes || 0) !== 1) return { skipped: true };
   try {
       await processDueStripeEvents(env, ctx, 4);
+      const renewalDiscovery = await discoverSubscriptionRenewalInvoices(env, 4);
+      if (renewalDiscovery.outboxIds?.length) ctx?.waitUntil(processDueCommerceOutbox(env, 6));
+      const renewalReconciliation = await reconcileSubscriptionRenewalAttempts(env, 4);
+      if (renewalReconciliation.outboxIds?.length) ctx?.waitUntil(processDueCommerceOutbox(env, 6));
       const reconciliation = await reconcileExpiredStripeCheckouts(env, now);
       await expireAbandonedCreatingCheckouts(env, now);
       await redactExpiredCommercePii(env, now);
@@ -762,6 +766,12 @@ async function runMaintenance(env, ctx) {
       ]);
       if (Number(reconciliation?.failures || 0) > 0) {
         throw Object.assign(new Error("checkout_reconciliation_failed"), { code: "checkout_reconciliation_failed" });
+      }
+      if (Number(renewalReconciliation?.failures || 0) > 0) {
+        throw Object.assign(new Error("subscription_renewal_reconciliation_failed"), { code: "subscription_renewal_reconciliation_failed" });
+      }
+      if (Number(renewalDiscovery?.failures || 0) > 0) {
+        throw Object.assign(new Error("subscription_renewal_discovery_failed"), { code: "subscription_renewal_discovery_failed" });
       }
     await env.DB.prepare(`
         UPDATE maintenance_state SET status = 'succeeded', completed_at = ?, last_success_at = ?, last_error_code = NULL, updated_at = ?

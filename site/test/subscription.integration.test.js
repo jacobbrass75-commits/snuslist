@@ -62,7 +62,19 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     SOURCE_RETAIL_LOCATION_ID: "location_1",
     DELIVERY_EMPLOYEE_REFS: "driver-monthly-1"
   };
-  const providerState = { emails: [], invoiceReads: 0, failedInvoiceReads: 0, pauseCalls: [], pauseShouldFail: false };
+  const providerState = {
+    emails: [], invoiceReads: 0, failedInvoiceReads: 0, guardCalls: [], pauseCalls: [],
+    finalizeCalls: 0, payCalls: 0, renewalInvoiceStatus: "draft", pauseShouldFail: false,
+    expiringInvoiceStatus: "draft", expiringFinalizeCalls: 0, expiringPayCalls: 0, voidCalls: 0,
+    noCapacityInvoiceStatus: "draft", noCapacityVoidCalls: 0, invoiceListCalls: 0,
+    cancelInvoiceStatus: "draft", cancelPayCalls: 0, cancelVoidCalls: 0,
+    cachedInvoiceStatus: "draft", cachedPayCalls: 0,
+    driftInvoiceStatus: "draft", driftPayCalls: 0, driftVoidCalls: 0,
+    periodDriftInvoiceStatus: "draft", periodDriftPayCalls: 0, periodDriftVoidCalls: 0,
+    cancellationRaceInvoiceStatus: "draft", cancellationRacePayCalls: 0, cancellationRaceVoidCalls: 0,
+    providerCancelAt: null, onCancellationRaceOpen: null,
+    expireRenewalRouteHold: null
+  };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = subscriptionProviderFetch(providerState, now);
   context.after(() => {
@@ -129,7 +141,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     cookie,
     body: {
       mode: "subscription",
-      items: [{ sku: "SKU-1", quantity: 1 }],
+      items: [{ sku: "SKU-1", quantity: 2 }],
       recurringConsent: true,
       subscriptionTermsVersion: SUBSCRIPTION_TERMS_VERSION
     }
@@ -159,7 +171,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     headers: { "Idempotency-Key": "subscription-integration-key-0001" },
     body: {
       mode: "subscription",
-      items: [{ sku: "SKU-1", quantity: 1 }],
+      items: [{ sku: "SKU-1", quantity: 2 }],
       recurringConsent: true,
       subscriptionTermsVersion: SUBSCRIPTION_TERMS_VERSION
     }
@@ -172,6 +184,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(providerState.checkoutForm.get("line_items[0][price]"), "price_recurringABC");
   assert.equal(providerState.checkoutForm.get("line_items[1][price]"), "price_deliveryMonthly");
   assert.equal(providerState.checkoutForm.get("subscription_data[metadata][terms_version]"), SUBSCRIPTION_TERMS_VERSION);
+  assert.equal(providerState.checkoutForm.get("line_items[0][quantity]"), "2");
   const attempt = native.prepare(`
     SELECT id, flow_id, recurring_consent_at, subscription_terms_version
     FROM checkout_attempts
@@ -192,7 +205,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(reservedOwnerStorefront.commerce.available, true);
   assert.equal(reservedOwnerStorefront.subscriptions.available, true);
   assert.equal(reservedOwnerStorefront.products.length, 1);
-  assert.equal(reservedOwnerStorefront.products[0].maxQuantity, 1);
+  assert.equal(reservedOwnerStorefront.products[0].maxQuantity, 2);
   assert.deepEqual(reservedOwnerStorefront.products[0].subscription, {
     unitAmount: 900,
     currency: "usd",
@@ -204,7 +217,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(reservedAnonymousStorefront.commerce.available, false);
   assert.equal(reservedAnonymousStorefront.subscriptions.available, false);
   assert.deepEqual(reservedAnonymousStorefront.products, []);
-  native.prepare("UPDATE inventory_lots SET quantity_available = 9 WHERE id = 'lot_1'").run();
+  native.prepare("UPDATE inventory_lots SET quantity_available = 8 WHERE id = 'lot_1'").run();
 
   const checkoutEvent = JSON.stringify({
     id: "evt_monthlycheckout123",
@@ -220,7 +233,11 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 1);
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 1);
   assert.equal(native.prepare("SELECT provider_payment_ref FROM orders").get().provider_payment_ref, "pi_initial123");
-  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 9);
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 8);
+  const collectionGuard = native.prepare("SELECT collection_guarded, collection_guarded_at FROM subscriptions").get();
+  assert.equal(collectionGuard.collection_guarded, 1);
+  assert.ok(collectionGuard.collection_guarded_at >= now);
+  assert.equal(providerState.guardCalls.length, 1);
   const confirmation = providerState.emails.find((email) => email.template === "snus-order-confirmation");
   assert.equal(confirmation.mode, "subscription");
   assert.equal(confirmation.cadenceDays, 30);
@@ -265,7 +282,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.deepEqual(status.items[0], {
     sku: "SKU-1",
     product_name: "77 Watermelon Ice Strong",
-    quantity: 1,
+    quantity: 2,
     unit_amount: 900
   });
   assert.equal(status.latestOrder.status, "paid_pending_review");
@@ -281,7 +298,23 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   const portalReturn = new URL(providerState.portalForm.get("return_url"));
   assert.equal(new URLSearchParams(portalReturn.hash.slice(1)).get("token"), manageToken);
 
-  native.prepare("UPDATE subscription_items SET quantity = 2 WHERE sku = 'SKU-1'").run();
+  assert.throws(
+    () => native.prepare("UPDATE subscription_items SET quantity = 3 WHERE sku = 'SKU-1'").run(),
+    /subscription_item_update_forbidden/
+  );
+  assert.throws(() => native.prepare(`
+    INSERT INTO subscription_renewal_attempts (
+      id, provider_invoice_ref, subscription_id, created_event_id, billing_period_start, billing_period_end,
+      route_slot_id, policy_evidence_ref, manifest_digest, subtotal_amount, delivery_amount, amount_total,
+      currency, provider_payment_ref, status, finalize_idempotency_key, pay_idempotency_key,
+      void_idempotency_key, lease_until, attempts, processed_at, created_at, updated_at
+    ) VALUES (
+      'invalid_paid_attempt', 'in_invalidpaid123', (SELECT id FROM subscriptions), 'evt_invalidpaid123', 1, 2,
+      NULL, 'policy-invalid', ?, 0, 0, 0, 'usd', 'pi_invalidpaid123', 'paid',
+      'renewal:in_invalidpaid123:finalize', 'renewal:in_invalidpaid123:pay',
+      'renewal:in_invalidpaid123:void', NULL, 0, 1, 1, 1
+    )
+  `).run("d".repeat(64)), /subscription_renewal_attempt_insert_invalid/);
   native.prepare("UPDATE inventory_lots SET quantity_available = 1 WHERE id = 'lot_1'").run();
   native.prepare(`
     INSERT INTO inventory_lots (
@@ -302,6 +335,64 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     )
   `).run(now + 1000, now + 1000);
 
+  providerState.expireRenewalRouteHold = () => native.prepare(`
+    UPDATE delivery_route_reservations SET status = 'expired', updated_at = ?
+    WHERE renewal_attempt_id = (
+      SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_routeexpired123'
+    ) AND status = 'held'
+  `).run(Date.now());
+  const cutoffRaceEvent = JSON.stringify({
+    id: "evt_invoicecreatedrouteexpired123",
+    type: "invoice.created",
+    livemode: false,
+    data: { object: { id: "in_routeexpired123" } }
+  });
+  const cutoffRaceWebhook = await signedStripeWebhook(worker, env, cutoffRaceEvent, []);
+  assert.equal(cutoffRaceWebhook.status, 200, await cutoffRaceWebhook.clone().text());
+  assert.equal(native.prepare(`
+    SELECT status FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_routeexpired123'
+  `).get().status, "voided");
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM subscription_renewal_inventory_reservations
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_routeexpired123')
+      AND status = 'released'
+  `).get().count, 2);
+  assert.equal(native.prepare(`
+    SELECT status FROM delivery_route_reservations
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_routeexpired123')
+  `).get().status, "expired");
+  assert.equal(providerState.expiringFinalizeCalls, 1);
+  assert.equal(providerState.expiringPayCalls, 0);
+  assert.equal(providerState.voidCalls, 1);
+  assert.equal(native.prepare("SELECT SUM(quantity_available) AS quantity FROM inventory_lots").get().quantity, 2);
+
+  native.prepare("UPDATE subscriptions SET next_charge_at = ?").run(Date.now() - 1);
+  const renewalCreatedTasks = [];
+  const renewalCreatedWebhook = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    pendingTasks: renewalCreatedTasks
+  });
+  assert.equal(renewalCreatedWebhook.status, 200, await renewalCreatedWebhook.clone().text());
+  await Promise.all(renewalCreatedTasks);
+  assert.equal(providerState.invoiceListCalls, 1);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, route_slot_id, provider_payment_ref FROM subscription_renewal_attempts
+    WHERE provider_invoice_ref = 'in_renewal123'
+  `).get() }, { status: "fulfilled", route_slot_id: "route_slot_1", provider_payment_ref: "pi_renewal123" });
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM subscription_renewal_inventory_reservations
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_renewal123')
+      AND status = 'consumed'
+  `).get().count, 2);
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM delivery_route_reservations
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_renewal123')
+      AND status = 'confirmed'
+  `).get().count, 1);
+  assert.equal(providerState.finalizeCalls, 1);
+  assert.equal(providerState.payCalls, 1);
+
   const renewalEvent = JSON.stringify({
     id: "evt_invoicepaidmonthly123",
     type: "invoice.paid",
@@ -319,7 +410,23 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM order_items").get().count, 3);
   assert.deepEqual({ ...native.prepare(`
     SELECT status, event_id FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_renewal123'
-  `).get() }, { status: "fulfilled", event_id: "evt_invoicepaidmonthly123" });
+  `).get() }, { status: "fulfilled", event_id: "discovery:in_renewal123" });
+  assert.equal(native.prepare(`
+    SELECT status FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_renewal123'
+  `).get().status, "fulfilled");
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM subscription_renewal_inventory_reservations
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_renewal123')
+      AND status = 'consumed'
+  `).get().count, 2);
+  assert.equal(native.prepare(`
+    SELECT status FROM delivery_route_reservations
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_renewal123')
+  `).get().status, "confirmed");
+  assert.throws(() => native.prepare(`
+    UPDATE subscription_renewal_inventory_reservations SET status = 'released', released_at = ?
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_renewal123')
+  `).run(Date.now()), /subscription_inventory_transition_invalid/);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 0);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_2'").get().quantity_available, 0);
   const renewalConfirmation = providerState.emails.filter((email) => email.template === "snus-order-confirmation").at(-1);
@@ -337,7 +444,25 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(renewalStatus.referenceType, "order");
   assert.equal(renewalStatus.financialState, "final");
   assert.equal(renewalStatus.items.reduce((sum, item) => sum + Number(item.quantity), 0), 2);
-  assert.equal(providerState.invoiceReads, 1);
+  assert.equal(providerState.invoiceReads, 4);
+
+  const noCapacityEvent = JSON.stringify({
+    id: "evt_invoicecreatednocapacity123",
+    type: "invoice.created",
+    livemode: false,
+    data: { object: { id: "in_nocapacity123" } }
+  });
+  const payCallsBeforeNoCapacity = providerState.payCalls;
+  const noCapacityWebhook = await signedStripeWebhook(worker, env, noCapacityEvent, []);
+  assert.equal(noCapacityWebhook.status, 200, await noCapacityWebhook.clone().text());
+  assert.equal(providerState.payCalls, payCallsBeforeNoCapacity);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, route_slot_id, last_error_code FROM subscription_renewal_attempts
+    WHERE provider_invoice_ref = 'in_nocapacity123'
+  `).get() }, {
+    status: "voided", route_slot_id: null, last_error_code: "subscription_route_capacity_unavailable"
+  });
+  assert.equal(providerState.noCapacityVoidCalls, 1);
 
   const replay = await signedStripeWebhook(worker, env, renewalEvent, []);
   assert.equal(replay.status, 200, await replay.clone().text());
@@ -345,7 +470,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM subscription_inventory_allocations").get().count, 2);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 0);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_2'").get().quantity_available, 0);
-  assert.equal(providerState.invoiceReads, 1);
+  assert.equal(providerState.invoiceReads, 4);
 
   const operationsResponse = await callApi(worker, env, "/api/v1/internal/orders", {
     method: "GET",
@@ -397,9 +522,68 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     headers: { Authorization: `Bearer ${env.OPS_API_TOKEN}` },
     body: { action: "schedule", employeeRef: "driver-monthly-1", scheduledAt: Date.now() + 60 * 60 * 1000 }
   });
-  assert.equal(scheduleResponse.status, 400, await scheduleResponse.clone().text());
-  assert.equal((await scheduleResponse.json()).error, "route_slot_required");
-  assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(renewalOrder.deliveryId).status, "pending");
+  assert.equal(scheduleResponse.status, 200, await scheduleResponse.clone().text());
+  assert.equal(native.prepare("SELECT status FROM deliveries WHERE id = ?").get(renewalOrder.deliveryId).status, "scheduled");
+
+  native.prepare(`
+    INSERT INTO delivery_route_slots (
+      id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
+      assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
+    ) VALUES ('route_slot_2', 'zone_1', ?, ?, ?, 1, 'open', 'driver-monthly-1',
+      'route_evidence_2', 'subscription-route-slot-0002', ?, ?)
+  `).run(now + 3 * 24 * 60 * 60 * 1000, now + 3 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000, now + 2 * 24 * 60 * 60 * 1000, now, now);
+  native.prepare(`
+    INSERT INTO inventory_lots (
+      id, sku, lot_code, supplier_invoice_ref, quantity_received, quantity_available,
+      received_at, expires_at, created_at, updated_at
+    ) VALUES ('lot_3', 'SKU-1', 'LOT-3', 'invoice_ref_3', 2, 2, ?, ?, ?, ?)
+  `).run(now + 2000, now + 40 * 24 * 60 * 60 * 1000, now, now);
+  native.prepare(`
+    INSERT INTO inventory_lot_receipts (
+      id, idempotency_key, payload_digest, lot_id, supplier_invoice_ref, evidence_ref,
+      quantity_invoiced, quantity_counted, quantity_accepted, quantity_rejected, variance_reason,
+      actor_ref, occurred_at, recorded_at
+    ) VALUES (
+      'receipt_3', 'inventory-receipt-subscription-0003',
+      'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+      'lot_3', 'invoice_ref_3', 'receiving-record-subscription-0003', 2, 2, 2, 0, NULL,
+      'operator:route-desk', ?, ?
+    )
+  `).run(now + 2000, now + 2000);
+  const cancelRaceEvent = JSON.stringify({
+    id: "evt_invoicecreatedcancelrace123", type: "invoice.created", livemode: false,
+    data: { object: { id: "in_cancelrace123" } }
+  });
+  const cancelRaceWebhook = await signedStripeWebhook(worker, env, cancelRaceEvent, []);
+  assert.ok(cancelRaceWebhook.status >= 500, await cancelRaceWebhook.clone().text());
+  assert.equal(native.prepare(`
+    SELECT status FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_cancelrace123'
+  `).get().status, "pay_dispatching");
+  assert.equal(providerState.cancelPayCalls, 1);
+  providerState.providerSubscriptionStatus = "canceled";
+  const cancelledSubscriptionEvent = JSON.stringify({
+    id: "evt_subscriptioncancelrace123", type: "customer.subscription.deleted", livemode: false,
+    data: { object: { id: "sub_monthly123", customer: "cus_monthly123" } }
+  });
+  const cancelledSubscriptionWebhook = await signedStripeWebhook(worker, env, cancelledSubscriptionEvent, []);
+  assert.equal(cancelledSubscriptionWebhook.status, 200, await cancelledSubscriptionWebhook.clone().text());
+  native.prepare(`
+    UPDATE subscription_renewal_attempts SET lease_until = ? WHERE provider_invoice_ref = 'in_cancelrace123'
+  `).run(Date.now() - 1);
+  const cancellationMaintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST", headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` }
+  });
+  assert.equal(cancellationMaintenance.status, 200, await cancellationMaintenance.clone().text());
+  assert.equal(native.prepare(`
+    SELECT status FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_cancelrace123'
+  `).get().status, "voided");
+  assert.equal(providerState.cancelPayCalls, 1);
+  assert.equal(providerState.cancelVoidCalls, 1);
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_3'").get().quantity_available, 2);
+  assert.equal(native.prepare(`
+    SELECT status FROM delivery_route_reservations
+    WHERE renewal_attempt_id = (SELECT id FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_cancelrace123')
+  `).get().status, "released");
 
   const failedInvoiceEvent = JSON.stringify({
     id: "evt_invoicepaymentfailed123",
@@ -407,8 +591,10 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
     livemode: false,
     data: { object: { id: "in_failed123" } }
   });
-  const failedWebhook = await signedStripeWebhook(worker, env, failedInvoiceEvent, []);
+  const failedWebhookTasks = [];
+  const failedWebhook = await signedStripeWebhook(worker, env, failedInvoiceEvent, failedWebhookTasks);
   assert.equal(failedWebhook.status, 200, await failedWebhook.clone().text());
+  await Promise.all(failedWebhookTasks);
   assert.equal(native.prepare("SELECT status FROM subscriptions").get().status, "past_due");
   assert.deepEqual({ ...native.prepare(`
     SELECT status, error_code FROM payment_events
@@ -419,6 +605,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_1'").get().quantity_available, 0);
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_2'").get().quantity_available, 0);
   assert.equal(providerState.failedInvoiceReads, 1);
+  assert.equal(providerState.emails.find((email) => email.template === "snus-subscription-payment-not-collected")?.email, "ada@example.com");
 
   const failedReplay = await signedStripeWebhook(worker, env, failedInvoiceEvent, []);
   assert.equal(failedReplay.status, 200, await failedReplay.clone().text());
@@ -429,14 +616,34 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_2'").get().quantity_available, 0);
   assert.equal(providerState.failedInvoiceReads, 1);
 
+  const actionRequiredAfterFailureEvent = JSON.stringify({
+    id: "evt_invoiceactionrequired123",
+    type: "invoice.payment_action_required",
+    livemode: false,
+    data: { object: { id: "in_failed123" } }
+  });
+  const actionRequiredTasks = [];
+  const actionRequiredAfterFailure = await signedStripeWebhook(worker, env, actionRequiredAfterFailureEvent, actionRequiredTasks);
+  assert.equal(actionRequiredAfterFailure.status, 200, await actionRequiredAfterFailure.clone().text());
+  await Promise.all(actionRequiredTasks);
+  assert.equal(native.prepare(`
+    SELECT COUNT(*) AS count FROM commerce_outbox
+    WHERE subject_ref = 'in_failed123' AND kind IN ('subscription_payment_failure', 'operator_subscription_payment_failure')
+  `).get().count, 2);
+  assert.equal(native.prepare(`
+    SELECT status FROM payment_events WHERE provider = 'stripe' AND event_id = 'evt_invoiceactionrequired123'
+  `).get().status, "processed");
+
   const staleFailureEvent = JSON.stringify({
     id: "evt_stalefailure123",
     type: "invoice.payment_failed",
     livemode: false,
     data: { object: { id: "in_stalefailed123" } }
   });
-  const staleFailureWebhook = await signedStripeWebhook(worker, env, staleFailureEvent, []);
+  const staleFailureTasks = [];
+  const staleFailureWebhook = await signedStripeWebhook(worker, env, staleFailureEvent, staleFailureTasks);
   assert.equal(staleFailureWebhook.status, 200, await staleFailureWebhook.clone().text());
+  await Promise.all(staleFailureTasks);
   assert.equal(native.prepare("SELECT status FROM subscriptions").get().status, "active");
   assert.deepEqual({ ...native.prepare(`
     SELECT status, error_code FROM payment_events WHERE provider = 'stripe' AND event_id = 'evt_stalefailure123'
@@ -456,7 +663,7 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(native.prepare("SELECT next_charge_at FROM subscriptions").get().next_charge_at, null);
   assert.deepEqual({ ...native.prepare(`
     SELECT status, error_code FROM subscription_renewal_claims WHERE provider_invoice_ref = 'in_exception123'
-  `).get() }, { status: "paid_exception", error_code: "subscription_inventory_unavailable" });
+  `).get() }, { status: "paid_exception", error_code: "renewal_precharge_claim_missing" });
   assert.equal(providerState.pauseCalls[0], "renewal-paid-exception:in_exception123");
   assert.equal(native.prepare("SELECT COUNT(*) AS count FROM orders").get().count, 3);
   const renewalExceptionOrder = native.prepare(`
@@ -619,6 +826,89 @@ test("monthly checkout creates a manageable subscription and fulfills one idempo
   assert.equal(subscription.status, "paused");
   assert.equal(subscription.next_charge_at, null);
   assert.equal(providerState.pauseCalls.at(-1), `financial-hold:full-refund:${subscription.id}`);
+
+  native.prepare(`
+    UPDATE subscriptions SET status = 'active', collection_guarded = 1,
+      collection_guarded_at = ?, next_charge_at = ?, updated_at = ?
+  `).run(Date.now(), Date.now() + 30 * 24 * 60 * 60 * 1000, Date.now());
+  providerState.providerSubscriptionStatus = "active";
+  const driftEvent = JSON.stringify({
+    id: "evt_invoicecreateddrift123", type: "invoice.created", livemode: false,
+    data: { object: { id: "in_amountdrift123" } }
+  });
+  const driftWebhook = await signedStripeWebhook(worker, env, driftEvent, []);
+  assert.equal(driftWebhook.status, 200, await driftWebhook.clone().text());
+  assert.equal(providerState.driftPayCalls, 0);
+  assert.equal(providerState.driftVoidCalls, 1);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, last_error_code FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_amountdrift123'
+  `).get() }, { status: "voided", last_error_code: "subscription_invoice_amount_mismatch" });
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_3'").get().quantity_available, 2);
+  const periodDriftEvent = JSON.stringify({
+    id: "evt_invoicecreatedperioddrift123", type: "invoice.created", livemode: false,
+    data: { object: { id: "in_perioddrift123" } }
+  });
+  const periodDriftWebhook = await signedStripeWebhook(worker, env, periodDriftEvent, []);
+  assert.equal(periodDriftWebhook.status, 200, await periodDriftWebhook.clone().text());
+  assert.equal(providerState.periodDriftPayCalls, 0);
+  assert.equal(providerState.periodDriftVoidCalls, 1);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, last_error_code FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_perioddrift123'
+  `).get() }, { status: "voided", last_error_code: "subscription_invoice_manifest_mismatch" });
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_3'").get().quantity_available, 2);
+  providerState.onCancellationRaceOpen = () => native.prepare("UPDATE subscriptions SET cancel_at = ?").run(now + 30 * 24 * 60 * 60 * 1000);
+  const cancellationRaceEvent = JSON.stringify({
+    id: "evt_invoicecreatedcancellationrace123", type: "invoice.created", livemode: false,
+    data: { object: { id: "in_cancellationrace123" } }
+  });
+  const cancellationRaceWebhook = await signedStripeWebhook(worker, env, cancellationRaceEvent, []);
+  assert.equal(cancellationRaceWebhook.status, 200, await cancellationRaceWebhook.clone().text());
+  assert.equal(providerState.cancellationRacePayCalls, 0);
+  assert.equal(providerState.cancellationRaceVoidCalls, 1);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, last_error_code FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_cancellationrace123'
+  `).get() }, { status: "voided", last_error_code: "subscription_not_guarded" });
+  native.prepare("UPDATE subscriptions SET cancel_at = NULL").run();
+  providerState.providerCancelAt = null;
+  providerState.onCancellationRaceOpen = null;
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_3'").get().quantity_available, 2);
+  const cachedPayEvent = JSON.stringify({
+    id: "evt_invoicecreatedcachedpay123", type: "invoice.created", livemode: false,
+    data: { object: { id: "in_cachedpay123" } }
+  });
+  const cachedPayWebhook = await signedStripeWebhook(worker, env, cachedPayEvent, []);
+  assert.ok(cachedPayWebhook.status >= 500, await cachedPayWebhook.clone().text());
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, last_error_code FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_cachedpay123'
+  `).get() }, { status: "blocked", last_error_code: "subscription_pay_provider_indeterminate" });
+  assert.equal(providerState.cachedPayCalls, 1);
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_3'").get().quantity_available, 0);
+  providerState.cachedInvoiceStatus = "paid";
+  const cachedPayMaintenanceTasks = [];
+  const cachedPayMaintenance = await callApi(worker, env, "/api/v1/internal/maintenance", {
+    method: "POST", headers: { Authorization: `Bearer ${env.MAINTENANCE_TOKEN}` },
+    pendingTasks: cachedPayMaintenanceTasks
+  });
+  assert.equal(cachedPayMaintenance.status, 200, await cachedPayMaintenance.clone().text());
+  await Promise.all(cachedPayMaintenanceTasks);
+  assert.equal(providerState.cachedPayCalls, 1);
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, provider_payment_ref FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_cachedpay123'
+  `).get() }, { status: "fulfilled", provider_payment_ref: "in_cachedpay123" });
+  assert.deepEqual({ ...native.prepare(`
+    SELECT status, provider_payment_ref FROM orders WHERE provider_invoice_ref = 'in_cachedpay123'
+  `).get() }, { status: "paid_pending_review", provider_payment_ref: "in_cachedpay123" });
+  native.prepare(`
+    UPDATE subscription_renewal_attempts SET attempts = 25 WHERE provider_invoice_ref = 'in_cachedpay123'
+  `).run();
+  assert.equal(native.prepare(`
+    SELECT attempts FROM subscription_renewal_attempts WHERE provider_invoice_ref = 'in_cachedpay123'
+  `).get().attempts, 25);
+  assert.throws(() => native.prepare(`
+    UPDATE subscription_renewal_attempts SET provider_payment_ref = 'pi_replaced123'
+    WHERE provider_invoice_ref = 'in_cachedpay123'
+  `).run(), /subscription_renewal_payment_identity_immutable/);
+  assert.equal(native.prepare("SELECT quantity_available FROM inventory_lots WHERE id = 'lot_3'").get().quantity_available, 0);
 });
 
 function seedSubscriptionCommerce(database, now) {
@@ -651,7 +941,7 @@ function seedSubscriptionCommerce(database, now) {
     INSERT INTO delivery_route_slots (
       id, zone_id, starts_at, ends_at, cutoff_at, stop_capacity, status,
       assigned_employee_ref, evidence_ref, idempotency_key, created_at, updated_at
-    ) VALUES ('route_slot_1', 'zone_1', ?, ?, ?, 20, 'open', 'driver-monthly-1',
+    ) VALUES ('route_slot_1', 'zone_1', ?, ?, ?, 2, 'open', 'driver-monthly-1',
       'route_evidence_1', 'subscription-route-slot-0001', ?, ?)
   `).run(now + 2 * 24 * 60 * 60 * 1000, now + 2 * 24 * 60 * 60 * 1000 + 3 * 60 * 60 * 1000, now + 24 * 60 * 60 * 1000, now, now);
   const controls = [
@@ -811,9 +1101,9 @@ function subscriptionProviderFetch(state, now) {
         livemode: false,
         automatic_tax: { enabled: true, status: "complete" },
         currency: "usd",
-        amount_subtotal: 1400,
-        amount_total: 1512,
-        total_details: { amount_discount: 0, amount_tax: 112 }
+        amount_subtotal: 2300,
+        amount_total: 2484,
+        total_details: { amount_discount: 0, amount_tax: 184 }
       });
     }
     if (target.endsWith("/v1/billing_portal/sessions")) {
@@ -823,31 +1113,277 @@ function subscriptionProviderFetch(state, now) {
         url: "https://billing.stripe.com/p/session/bps_monthly123"
       });
     }
+    if (target.includes("/v1/invoices?") && options.method === "GET") {
+      state.invoiceListCalls += 1;
+      return Response.json({
+        data: [{
+          id: "in_renewal123", subscription: "sub_monthly123", customer: "cus_monthly123",
+          status: "draft", auto_advance: false, livemode: false, created: Math.floor(now / 1000)
+        }],
+        has_more: false
+      });
+    }
     if (target.includes("/v1/invoices/in_renewal123?")) {
       state.invoiceReads += 1;
+      const periodStart = Math.floor(now / 1000);
       const nextPeriodEnd = Math.floor((now + 30 * 24 * 60 * 60 * 1000) / 1000);
       return Response.json({
         id: "in_renewal123",
         billing_reason: "subscription_cycle",
-        status: "paid",
-        paid: true,
+        status: state.renewalInvoiceStatus,
+        paid: state.renewalInvoiceStatus === "paid",
+        auto_advance: false,
+        collection_method: "charge_automatically",
         currency: "usd",
         livemode: false,
         automatic_tax: { enabled: true, status: "complete" },
         subscription: "sub_monthly123",
         customer: "cus_monthly123",
-        payment_intent: "pi_renewal123",
+        payment_intent: state.renewalInvoiceStatus === "paid" ? "pi_renewal123" : null,
         subtotal: 2300,
         total: 2484,
+        amount_due: 2484,
+        amount_remaining: state.renewalInvoiceStatus === "paid" ? 0 : 2484,
+        amount_paid: state.renewalInvoiceStatus === "paid" ? 2484 : 0,
+        starting_balance: 0,
+        pre_payment_credit_notes_amount: 0,
+        post_payment_credit_notes_amount: 0,
         total_discount_amounts: [],
         total_tax_amounts: [{ amount: 184 }],
         lines: {
           data: [
-            { price: { id: "price_recurringABC" }, quantity: 2, period: { end: nextPeriodEnd } },
-            { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { end: nextPeriodEnd } }
+            { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: nextPeriodEnd } },
+            { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: nextPeriodEnd } }
           ]
         }
       });
+    }
+    if (target.endsWith("/v1/invoices/in_renewal123/finalize") && options.method === "POST") {
+      state.finalizeCalls += 1;
+      state.renewalInvoiceStatus = "open";
+      return Response.json({
+        id: "in_renewal123", status: "open", paid: false, auto_advance: false,
+        currency: "usd", livemode: false, subscription: "sub_monthly123", customer: "cus_monthly123"
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_renewal123/pay") && options.method === "POST") {
+      state.payCalls += 1;
+      state.renewalInvoiceStatus = "paid";
+      return Response.json({
+        id: "in_renewal123", status: "paid", paid: true, auto_advance: false,
+        currency: "usd", livemode: false, subscription: "sub_monthly123", customer: "cus_monthly123",
+        payment_intent: "pi_renewal123", total: 2484
+      });
+    }
+    if (target.includes("/v1/invoices/in_routeexpired123?")) {
+      const periodStart = Math.floor((now + 60 * 60 * 1000) / 1000);
+      const periodEnd = Math.floor((now + (30 * 24 + 1) * 60 * 60 * 1000) / 1000);
+      return Response.json({
+        id: "in_routeexpired123", billing_reason: "subscription_cycle",
+        status: state.expiringInvoiceStatus, paid: false, auto_advance: false,
+        currency: "usd", livemode: false, automatic_tax: { enabled: true, status: null },
+        subscription: "sub_monthly123", customer: "cus_monthly123", payment_intent: null,
+        subtotal: 2300, total: 2300, total_discount_amounts: [], total_tax_amounts: [],
+        lines: { data: [
+          { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: periodEnd } },
+          { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: periodEnd } }
+        ] }
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_routeexpired123/finalize") && options.method === "POST") {
+      state.expiringFinalizeCalls += 1;
+      state.expiringInvoiceStatus = "open";
+      state.expireRenewalRouteHold?.();
+      return Response.json({
+        id: "in_routeexpired123", status: "open", paid: false, auto_advance: false,
+        currency: "usd", livemode: false, subscription: "sub_monthly123", customer: "cus_monthly123"
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_routeexpired123/pay") && options.method === "POST") {
+      state.expiringPayCalls += 1;
+      return Response.json({ id: "in_routeexpired123", status: "paid", paid: true });
+    }
+    if (target.endsWith("/v1/invoices/in_routeexpired123/void") && options.method === "POST") {
+      state.voidCalls += 1;
+      state.expiringInvoiceStatus = "void";
+      return Response.json({ id: "in_routeexpired123", status: "void", paid: false });
+    }
+    if (target.includes("/v1/invoices/in_cancelrace123?")) {
+      const periodStart = Math.floor((now + 3 * 60 * 60 * 1000) / 1000);
+      const periodEnd = Math.floor((now + (30 * 24 + 3) * 60 * 60 * 1000) / 1000);
+      return Response.json({
+        id: "in_cancelrace123", billing_reason: "subscription_cycle", status: state.cancelInvoiceStatus,
+        paid: false, auto_advance: false, collection_method: "charge_automatically",
+        currency: "usd", livemode: false, automatic_tax: { enabled: true, status: "complete" },
+        subscription: "sub_monthly123", customer: "cus_monthly123", payment_intent: null,
+        subtotal: 2300, total: 2484, amount_due: 2484, amount_remaining: 2484,
+        amount_paid: 0, starting_balance: 0, pre_payment_credit_notes_amount: 0,
+        post_payment_credit_notes_amount: 0, total_discount_amounts: [], total_tax_amounts: [{ amount: 184 }],
+        lines: { data: [
+          { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: periodEnd } },
+          { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: periodEnd } }
+        ] }
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_cancelrace123/finalize") && options.method === "POST") {
+      state.cancelInvoiceStatus = "open";
+      return Response.json({ id: "in_cancelrace123", status: "open", paid: false, auto_advance: false });
+    }
+    if (target.endsWith("/v1/invoices/in_cancelrace123/pay") && options.method === "POST") {
+      state.cancelPayCalls += 1;
+      throw new Error("simulated payment transport failure");
+    }
+    if (target.endsWith("/v1/invoices/in_cancelrace123/void") && options.method === "POST") {
+      state.cancelVoidCalls += 1;
+      state.cancelInvoiceStatus = "void";
+      return Response.json({ id: "in_cancelrace123", status: "void", paid: false });
+    }
+    if (target.includes("/v1/invoices/in_cachedpay123?")) {
+      const periodStart = Math.floor((now + 4 * 60 * 60 * 1000) / 1000);
+      const periodEnd = Math.floor((now + (30 * 24 + 4) * 60 * 60 * 1000) / 1000);
+      const paid = state.cachedInvoiceStatus === "paid";
+      return Response.json({
+        id: "in_cachedpay123", billing_reason: "subscription_cycle", status: state.cachedInvoiceStatus,
+        paid, auto_advance: false, collection_method: "charge_automatically",
+        currency: "usd", livemode: false, automatic_tax: { enabled: true, status: "complete" },
+        subscription: "sub_monthly123", customer: "cus_monthly123", payment_intent: null,
+        subtotal: 2300, total: 2484, amount_due: 2484, amount_remaining: paid ? 0 : 2484,
+        amount_paid: paid ? 2484 : 0, starting_balance: 0, pre_payment_credit_notes_amount: 0,
+        post_payment_credit_notes_amount: 0, total_discount_amounts: [], total_tax_amounts: [{ amount: 184 }],
+        lines: { data: [
+          { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: periodEnd } },
+          { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: periodEnd } }
+        ] }
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_cachedpay123/finalize") && options.method === "POST") {
+      state.cachedInvoiceStatus = "open";
+      return Response.json({ id: "in_cachedpay123", status: "open", paid: false, auto_advance: false });
+    }
+    if (target.endsWith("/v1/invoices/in_cachedpay123/pay") && options.method === "POST") {
+      state.cachedPayCalls += 1;
+      return Response.json({ error: { type: "api_error" } }, { status: 500 });
+    }
+    if (target.includes("/v1/invoices/in_amountdrift123?")) {
+      const periodStart = Math.floor((now + 5 * 60 * 60 * 1000) / 1000);
+      const periodEnd = Math.floor((now + (30 * 24 + 5) * 60 * 60 * 1000) / 1000);
+      return Response.json({
+        id: "in_amountdrift123", billing_reason: "subscription_cycle", status: state.driftInvoiceStatus,
+        paid: false, auto_advance: false, collection_method: "charge_automatically",
+        currency: "usd", livemode: false, automatic_tax: { enabled: true, status: "complete" },
+        subscription: "sub_monthly123", customer: "cus_monthly123", payment_intent: null,
+        subtotal: 2300, total: 2384, amount_due: 2384, amount_remaining: 2384,
+        amount_paid: 0, starting_balance: 0, pre_payment_credit_notes_amount: 0,
+        post_payment_credit_notes_amount: 0, total_discount_amounts: [{ amount: 100 }], total_tax_amounts: [{ amount: 184 }],
+        lines: { data: [
+          { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: periodEnd } },
+          { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: periodEnd } }
+        ] }
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_amountdrift123/finalize") && options.method === "POST") {
+      state.driftInvoiceStatus = "open";
+      return Response.json({ id: "in_amountdrift123", status: "open", paid: false, auto_advance: false });
+    }
+    if (target.endsWith("/v1/invoices/in_amountdrift123/pay") && options.method === "POST") {
+      state.driftPayCalls += 1;
+      return Response.json({ id: "in_amountdrift123", status: "paid", paid: true });
+    }
+    if (target.endsWith("/v1/invoices/in_amountdrift123/void") && options.method === "POST") {
+      state.driftVoidCalls += 1;
+      state.driftInvoiceStatus = "void";
+      return Response.json({ id: "in_amountdrift123", status: "void", paid: false });
+    }
+    if (target.includes("/v1/invoices/in_perioddrift123?")) {
+      const shifted = state.periodDriftInvoiceStatus === "open" ? 60 * 60 : 0;
+      const periodStart = Math.floor((now + 6 * 60 * 60 * 1000) / 1000) + shifted;
+      const periodEnd = Math.floor((now + (30 * 24 + 6) * 60 * 60 * 1000) / 1000) + shifted;
+      return Response.json({
+        id: "in_perioddrift123", billing_reason: "subscription_cycle", status: state.periodDriftInvoiceStatus,
+        paid: false, auto_advance: false, collection_method: "charge_automatically",
+        currency: "usd", livemode: false, automatic_tax: { enabled: true, status: "complete" },
+        subscription: "sub_monthly123", customer: "cus_monthly123", payment_intent: null,
+        subtotal: 2300, total: 2484, amount_due: 2484, amount_remaining: 2484,
+        amount_paid: 0, starting_balance: 0, pre_payment_credit_notes_amount: 0,
+        post_payment_credit_notes_amount: 0, total_discount_amounts: [], total_tax_amounts: [{ amount: 184 }],
+        lines: { data: [
+          { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: periodEnd } },
+          { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: periodEnd } }
+        ] }
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_perioddrift123/finalize") && options.method === "POST") {
+      state.periodDriftInvoiceStatus = "open";
+      return Response.json({ id: "in_perioddrift123", status: "open", paid: false, auto_advance: false });
+    }
+    if (target.endsWith("/v1/invoices/in_perioddrift123/pay") && options.method === "POST") {
+      state.periodDriftPayCalls += 1;
+      return Response.json({ id: "in_perioddrift123", status: "paid", paid: true });
+    }
+    if (target.endsWith("/v1/invoices/in_perioddrift123/void") && options.method === "POST") {
+      state.periodDriftVoidCalls += 1;
+      state.periodDriftInvoiceStatus = "void";
+      return Response.json({ id: "in_perioddrift123", status: "void", paid: false });
+    }
+    if (target.includes("/v1/invoices/in_cancellationrace123?")) {
+      const periodStart = Math.floor((now + 7 * 60 * 60 * 1000) / 1000);
+      const periodEnd = Math.floor((now + (30 * 24 + 7) * 60 * 60 * 1000) / 1000);
+      if (state.cancellationRaceInvoiceStatus === "open" && state.onCancellationRaceOpen) {
+        const callback = state.onCancellationRaceOpen;
+        state.onCancellationRaceOpen = null;
+        state.providerCancelAt = periodEnd;
+        callback();
+      }
+      return Response.json({
+        id: "in_cancellationrace123", billing_reason: "subscription_cycle", status: state.cancellationRaceInvoiceStatus,
+        paid: false, auto_advance: false, collection_method: "charge_automatically",
+        currency: "usd", livemode: false, automatic_tax: { enabled: true, status: "complete" },
+        subscription: "sub_monthly123", customer: "cus_monthly123", payment_intent: null,
+        subtotal: 2300, total: 2484, amount_due: 2484, amount_remaining: 2484,
+        amount_paid: 0, starting_balance: 0, pre_payment_credit_notes_amount: 0,
+        post_payment_credit_notes_amount: 0, total_discount_amounts: [], total_tax_amounts: [{ amount: 184 }],
+        lines: { data: [
+          { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: periodEnd } },
+          { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: periodEnd } }
+        ] }
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_cancellationrace123/finalize") && options.method === "POST") {
+      state.cancellationRaceInvoiceStatus = "open";
+      return Response.json({ id: "in_cancellationrace123", status: "open", paid: false, auto_advance: false });
+    }
+    if (target.endsWith("/v1/invoices/in_cancellationrace123/pay") && options.method === "POST") {
+      state.cancellationRacePayCalls += 1;
+      return Response.json({ id: "in_cancellationrace123", status: "paid", paid: true });
+    }
+    if (target.endsWith("/v1/invoices/in_cancellationrace123/void") && options.method === "POST") {
+      state.cancellationRaceVoidCalls += 1;
+      state.cancellationRaceInvoiceStatus = "void";
+      return Response.json({ id: "in_cancellationrace123", status: "void", paid: false });
+    }
+    if (target.includes("/v1/invoices/in_nocapacity123?")) {
+      const periodStart = Math.floor((now + 2 * 60 * 60 * 1000) / 1000);
+      const periodEnd = Math.floor((now + (30 * 24 + 2) * 60 * 60 * 1000) / 1000);
+      return Response.json({
+        id: "in_nocapacity123", billing_reason: "subscription_cycle", status: state.noCapacityInvoiceStatus, paid: false,
+        auto_advance: false, currency: "usd", livemode: false,
+        automatic_tax: { enabled: true, status: null },
+        subscription: "sub_monthly123", customer: "cus_monthly123", payment_intent: null,
+        subtotal: 2300, total: 2300, total_discount_amounts: [], total_tax_amounts: [],
+        lines: { data: [
+          { price: { id: "price_recurringABC" }, quantity: 2, period: { start: periodStart, end: periodEnd } },
+          { price: { id: "price_deliveryMonthly" }, quantity: 1, period: { start: periodStart, end: periodEnd } }
+        ] }
+      });
+    }
+    if (target.endsWith("/v1/invoices/in_nocapacity123/finalize") && options.method === "POST") {
+      state.noCapacityInvoiceStatus = "open";
+      return Response.json({ id: "in_nocapacity123", status: "open", paid: false, auto_advance: false });
+    }
+    if (target.endsWith("/v1/invoices/in_nocapacity123/void") && options.method === "POST") {
+      state.noCapacityVoidCalls += 1;
+      state.noCapacityInvoiceStatus = "void";
+      return Response.json({ id: "in_nocapacity123", status: "void", paid: false });
     }
     if (target.includes("/v1/invoices/in_initial123?")) {
       const nextPeriodEnd = Math.floor((now + 30 * 24 * 60 * 60 * 1000) / 1000);
@@ -862,8 +1398,8 @@ function subscriptionProviderFetch(state, now) {
         subscription: "sub_monthly123",
         customer: "cus_monthly123",
         payment_intent: "pi_initial123",
-        subtotal: 1400,
-        total: 1512,
+        subtotal: 2300,
+        total: 2484,
         lines: { data: [{ id: "il_initial123", period: { end: nextPeriodEnd } }] }
       });
     }
@@ -948,7 +1484,10 @@ function subscriptionProviderFetch(state, now) {
       });
     }
     if (target.endsWith("/v1/subscriptions/sub_monthly123") && options.method === "POST") {
-      state.pauseCalls.push(options.headers["Idempotency-Key"]);
+      const form = new URLSearchParams(options.body);
+      const behavior = form.get("pause_collection[behavior]");
+      if (behavior === "keep_as_draft") state.guardCalls.push(options.headers["Idempotency-Key"]);
+      else state.pauseCalls.push(options.headers["Idempotency-Key"]);
       if (state.pauseShouldFail) return Response.json({ error: { type: "api_error" } }, { status: 500 });
       state.providerSubscriptionStatus = "active";
       return Response.json({
@@ -959,7 +1498,7 @@ function subscriptionProviderFetch(state, now) {
         current_period_end: Math.floor((now + 30 * 24 * 60 * 60 * 1000) / 1000),
         cancel_at: null,
         cancel_at_period_end: false,
-        pause_collection: { behavior: "void" }
+        pause_collection: { behavior }
       });
     }
     if (target.endsWith("/v1/subscriptions/sub_monthly123") && options.method === "GET") {
@@ -969,9 +1508,9 @@ function subscriptionProviderFetch(state, now) {
         status: state.providerSubscriptionStatus || "active",
         livemode: false,
         current_period_end: Math.floor((now + 30 * 24 * 60 * 60 * 1000) / 1000),
-        cancel_at: null,
-        cancel_at_period_end: false,
-        pause_collection: null
+        cancel_at: state.providerCancelAt,
+        cancel_at_period_end: Boolean(state.providerCancelAt),
+        pause_collection: { behavior: "keep_as_draft" }
       });
     }
     if (target.endsWith("/v1/charges/ch_exceptionclosed123") && options.method === "GET") {
@@ -997,7 +1536,7 @@ async function callApi(targetWorker, env, path, options) {
     method: options.method,
     headers,
     body: hasBody ? JSON.stringify(options.body) : undefined
-  }), env, testContext());
+  }), env, testContext(options.pendingTasks));
 }
 
 async function signedStripeWebhook(targetWorker, env, payload, pendingTasks) {

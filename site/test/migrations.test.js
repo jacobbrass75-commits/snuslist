@@ -38,10 +38,10 @@ test("the hosted Drizzle journal covers every checked-in migration in order", ()
 
 test("all D1 migrations apply cleanly with integrity and foreign keys intact", () => {
   const { native: database, migrations } = createMigratedD1();
-  assert.equal(migrations.length, 28);
+  assert.equal(migrations.length, 29);
   assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 39);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().count, 41);
   assert.equal(database.prepare("SELECT waitlist_open FROM site_settings WHERE id = 1").get().waitlist_open, 0);
   assert.equal(database.prepare("SELECT commerce_paused FROM site_settings WHERE id = 1").get().commerce_paused, 1);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uq_checkout_flow'").get());
@@ -53,6 +53,35 @@ test("all D1 migrations apply cleanly with integrity and foreign keys intact", (
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'delivery_route_slot_transitions'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'provider_probe_results'").get()?.ok, 1);
   assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'provider_webhook_signature_verifications'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'subscription_renewal_attempts'").get()?.ok, 1);
+  assert.equal(database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'subscription_renewal_inventory_reservations'").get()?.ok, 1);
+  database.close();
+});
+
+test("precharge migration refuses legacy subscriptions that could still collect automatically", () => {
+  const { native: database } = createMigratedD1({ through: "0027_emergency_commerce_pause.sql" });
+  database.exec("PRAGMA foreign_keys=OFF");
+  database.exec(`
+    INSERT INTO subscriptions (
+      id, order_id, payment_provider, provider_subscription_ref, provider_customer_ref,
+      status, cadence_days, terms_version, manage_token_hash, manage_token_issued_at,
+      manage_token_expires_at, recipient_name_cipher, recipient_name_iv,
+      customer_email_cipher, customer_email_iv, customer_phone_cipher, customer_phone_iv,
+      delivery_address_cipher, delivery_address_iv, pii_key_version, service_zip,
+      delivery_zone_id, source_retail_location_id, age_verification_ref, created_at, updated_at
+    ) VALUES (
+      'legacy_collectible', 'missing_order', 'stripe', 'sub_legacy123', 'cus_legacy123',
+      'active', 30, 'legacy-terms', 'legacy-manage-token-hash', 1, 9999999999999,
+      'cipher', 'iv', 'cipher', 'iv', 'cipher', 'iv', 'cipher', 'iv', 1, '80302',
+      'missing_zone', 'missing_location', 'age_legacy', 1, 1
+    )
+  `);
+  database.exec("PRAGMA foreign_keys=ON");
+  assert.throws(
+    () => applyD1Migrations(database, { after: "0027_emergency_commerce_pause.sql" }),
+    /ck_0028_no_collectible_legacy_subscriptions/
+  );
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 1);
   database.close();
 });
 
@@ -123,7 +152,8 @@ test("provider recovery migration quarantines every unresolved legacy creating c
     "0020_waitlist_club_hard_cap.sql", "0021_payment_recovery_and_order_access.sql",
     "0022_subscription_manage_token_lifecycle.sql", "0023_delivery_route_capacity.sql",
     "0024_inventory_custody_ledger.sql", "0025_inventory_receipts_and_route_lifecycle.sql",
-    "0026_provider_runtime_probe.sql", "0027_emergency_commerce_pause.sql"
+    "0026_provider_runtime_probe.sql", "0027_emergency_commerce_pause.sql",
+    "0028_subscription_precharge_capacity.sql"
   ]);
   const legacy = database.prepare(`
     SELECT provider_session_phase, provider_session_attempts, provider_session_ambiguous,
@@ -249,7 +279,7 @@ test("subscription migration preserves a historical order, item, and delivery wi
     "0021_payment_recovery_and_order_access.sql", "0022_subscription_manage_token_lifecycle.sql",
     "0023_delivery_route_capacity.sql", "0024_inventory_custody_ledger.sql",
     "0025_inventory_receipts_and_route_lifecycle.sql", "0026_provider_runtime_probe.sql",
-    "0027_emergency_commerce_pause.sql"
+    "0027_emergency_commerce_pause.sql", "0028_subscription_precharge_capacity.sql"
   ]);
   assert.deepEqual({ ...database.prepare(`
     SELECT product_media_ref, product_media_review_expires_at

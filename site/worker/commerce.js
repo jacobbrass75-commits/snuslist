@@ -25,6 +25,8 @@ import { processCommerceOutbox } from "./notifications.js";
 import { resolveAutomaticOffer } from "./offers.js";
 import {
   fulfillSubscriptionRenewal,
+  prepareSubscriptionRenewal,
+  reconcileSubscriptionRenewalVoid,
   recordSubscriptionPaymentFailure,
   updateSubscriptionFromWebhook
 } from "./subscriptions.js";
@@ -1277,10 +1279,14 @@ async function processStripeEvent(event, env, ctx) {
     let outboxIds = [];
     if (["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event.type)) {
       outboxIds = await fulfillStripeCheckout(event, env);
+    } else if (["invoice.created", "invoice.finalized", "invoice.finalization_failed"].includes(event.type)) {
+      outboxIds = await prepareSubscriptionRenewal(event, env);
     } else if (event.type === "invoice.paid") {
       outboxIds = await fulfillSubscriptionRenewal(event, env);
-    } else if (event.type === "invoice.payment_failed") {
+    } else if (["invoice.payment_failed", "invoice.payment_action_required"].includes(event.type)) {
       outboxIds = await recordSubscriptionPaymentFailure(event, env);
+    } else if (event.type === "invoice.voided") {
+      outboxIds = await reconcileSubscriptionRenewalVoid(event, env);
     } else if (["customer.subscription.updated", "customer.subscription.deleted"].includes(event.type)) {
       outboxIds = await updateSubscriptionFromWebhook(event, env);
     } else if (["checkout.session.expired", "checkout.session.async_payment_failed"].includes(event.type)) {
@@ -1885,6 +1891,20 @@ async function fulfillStripeCheckout(event, env) {
     return markPaidException(attempt.id, event.id, "payment_amount_mismatch", env, session);
   }
 
+  let collectionGuardedAt = null;
+  if (isSubscription) {
+    const guardedSubscription = await adapter.guardSubscriptionCollection({
+      subscriptionRef,
+      idempotencyKey: `subscription-collection-guard:${attempt.id}`
+    });
+    if (
+      guardedSubscription.id !== subscriptionRef || providerString(guardedSubscription.customer) !== session.customer ||
+      guardedSubscription.pause_collection?.behavior !== "keep_as_draft" ||
+      Boolean(guardedSubscription.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true")
+    ) throw codedError("subscription_collection_guard_unconfirmed");
+    collectionGuardedAt = Date.now();
+  }
+
   const existingException = await env.DB.prepare("SELECT id FROM orders WHERE checkout_id = ? AND status = 'paid_exception'")
     .bind(attempt.id).first();
   if (existingException) {
@@ -2111,8 +2131,8 @@ async function fulfillStripeCheckout(event, env) {
             recipient_name_cipher, recipient_name_iv, customer_email_cipher, customer_email_iv,
             customer_phone_cipher, customer_phone_iv, delivery_address_cipher, delivery_address_iv, pii_key_version,
             service_zip, delivery_zone_id, source_retail_location_id, age_verification_ref,
-            next_charge_at, cancel_at, created_at, updated_at
-          ) VALUES (?, ?, 'stripe', ?, ?, ?, 'active', 30, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+            next_charge_at, cancel_at, collection_guarded, collection_guarded_at, created_at, updated_at
+          ) VALUES (?, ?, 'stripe', ?, ?, ?, 'active', 30, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?)
         `).bind(
           subscriptionId, orderId, subscriptionRef, session.customer, invoiceRef,
           attempt.subscription_terms_version, manageTokenHash, now, now + RETENTION_MS,
@@ -2121,7 +2141,7 @@ async function fulfillStripeCheckout(event, env) {
           subscriptionEncrypted[2].cipher, subscriptionEncrypted[2].iv,
           subscriptionEncrypted[3].cipher, subscriptionEncrypted[3].iv,
           Number(env.PII_KEY_VERSION || 1), delivery.address.postalCode, attempt.delivery_zone_id,
-          attempt.retail_location_id, attempt.age_provider_ref, now, now
+          attempt.retail_location_id, attempt.age_provider_ref, collectionGuardedAt, now, now
         ),
         env.DB.prepare(`
           INSERT INTO subscription_items (subscription_id, sku, product_name, quantity, unit_amount, price_ref)

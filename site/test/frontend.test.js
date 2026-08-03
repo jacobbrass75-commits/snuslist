@@ -308,6 +308,21 @@ test("route desk exposes receipt-backed inventory and evidenced route lifecycle 
   assert.match(opsHtml, /Pause new checkout now/);
   assert.match(ops, /internal\/commerce\/pause/);
   assert.match(ops, /PAUSE NEW CHECKOUT/);
+  assert.match(ops, /startsAtLocal: values\.get\("startsAt"\)/);
+  assert.match(ops, /endsAtLocal: values\.get\("endsAt"\)/);
+  assert.match(ops, /cutoffAtLocal: values\.get\("cutoffAt"\)/);
+  assert.match(ops, /timeZone: "America\/Denver"/);
+  assert.match(ops, /timeZone: "America\/Denver",\s*year: "numeric"/);
+});
+
+test("renewal maintenance rotates discovery and cannot starve paid recovery", () => {
+  const subscriptions = readFileSync(resolve(root, "worker", "subscriptions.js"), "utf8");
+  const schema = readFileSync(resolve(root, "db", "schema.ts"), "utf8");
+  assert.match(schema, /renewalScanAt: integer\("renewal_scan_at"/);
+  assert.match(subscriptions, /ORDER BY COALESCE\(renewal_scan_at, 0\), COALESCE\(next_charge_at, 0\), id LIMIT \?/);
+  assert.match(subscriptions, /finally \{[\s\S]*UPDATE subscriptions SET renewal_scan_at = \?/);
+  assert.match(subscriptions, /ORDER BY CASE status WHEN 'paid' THEN 0 WHEN 'void_dispatching' THEN 1 ELSE 2 END/);
+  assert.match(subscriptions, /subscription_pay_provider_indeterminate[\s\S]*UPDATE subscription_renewal_attempts SET lease_until = \?, updated_at = \?/);
 });
 
 test("every displayed pouch uses an exact cited product package image", () => {

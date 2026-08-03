@@ -135,9 +135,10 @@ async function handleRouteSlotCreate(event) {
       body: JSON.stringify({
         zoneId: values.get("zoneId"),
         employeeRef: values.get("employeeRef"),
-        startsAt: new Date(values.get("startsAt")).getTime(),
-        endsAt: new Date(values.get("endsAt")).getTime(),
-        cutoffAt: new Date(values.get("cutoffAt")).getTime(),
+        startsAtLocal: values.get("startsAt"),
+        endsAtLocal: values.get("endsAt"),
+        cutoffAtLocal: values.get("cutoffAt"),
+        timeZone: "America/Denver",
         stopCapacity: Number(values.get("stopCapacity")),
         evidenceRef: values.get("evidenceRef"),
         idempotencyKey: values.get("idempotencyKey")
@@ -368,13 +369,13 @@ function setInventoryAdjustmentKey() {
 
 function setRouteSlotDefaults() {
   const start = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
-  start.setHours(17, 0, 0, 0);
-  const end = new Date(start.getTime() + 3 * 60 * 60 * 1000);
   const cutoff = new Date(start.getTime() - 24 * 60 * 60 * 1000);
-  routeSlotForm.elements.startsAt.value = toLocalInput(start);
-  routeSlotForm.elements.endsAt.value = toLocalInput(end);
-  routeSlotForm.elements.cutoffAt.value = toLocalInput(cutoff);
-  routeSlotForm.elements.idempotencyKey.value = `boulder-route-${start.toISOString().slice(0, 16).replace(/[:T]/g, "-")}`;
+  const routeDate = toMountainInput(start).slice(0, 10);
+  const cutoffDate = toMountainInput(cutoff).slice(0, 10);
+  routeSlotForm.elements.startsAt.value = `${routeDate}T17:00`;
+  routeSlotForm.elements.endsAt.value = `${routeDate}T20:00`;
+  routeSlotForm.elements.cutoffAt.value = `${cutoffDate}T17:00`;
+  routeSlotForm.elements.idempotencyKey.value = `boulder-route-${routeDate}-17-00-mt`;
 }
 
 function setRouteTransitionKey() {
@@ -1007,7 +1008,7 @@ function formatMoney(amount, currency = "usd") {
 }
 
 function formatDateTime(value) {
-  return new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(new Date(Number(value)));
+  return new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "America/Denver" }).format(new Date(Number(value)));
 }
 
 function formatPhone(value) {
@@ -1018,6 +1019,19 @@ function formatPhone(value) {
 function toLocalInput(date) {
   const shifted = new Date(date.getTime() - date.getTimezoneOffset() * 60 * 1000);
   return shifted.toISOString().slice(0, 16);
+}
+
+function toMountainInput(date) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Denver",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(date).filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
 
 function escapeHtml(value) {

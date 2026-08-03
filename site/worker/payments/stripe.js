@@ -255,6 +255,42 @@ export async function retrieveStripeSubscription(subscriptionId, env, fetchImpl 
   return stripeRequest(`/subscriptions/${encodeURIComponent(subscriptionId)}`, { method: "GET" }, env, fetchImpl);
 }
 
+export async function listStripeDraftSubscriptionInvoices(input, env, fetchImpl = fetch) {
+  if (
+    !/^sub_[A-Za-z0-9]+$/.test(input?.subscriptionRef || "") ||
+    !/^cus_[A-Za-z0-9]+$/.test(input?.customerRef || "")
+  ) throw providerError("stripe_invalid_subscription_invoice_query", "Renewal invoice discovery is not configured.");
+  const invoices = [];
+  let cursor = null;
+  while (invoices.length < 20) {
+    const query = new URLSearchParams({
+      subscription: input.subscriptionRef,
+      customer: input.customerRef,
+      status: "draft",
+      limit: "10"
+    });
+    if (cursor) query.set("starting_after", cursor);
+    const page = await stripeRequest(`/invoices?${query}`, { method: "GET" }, env, fetchImpl);
+    if (!Array.isArray(page.data)) throw providerError("stripe_invoice_list_invalid", "Renewal invoice discovery failed.", true);
+    for (const invoice of page.data) {
+      if (
+        !/^in_[A-Za-z0-9]+$/.test(String(invoice?.id || "")) ||
+        stripeObjectRef(invoice.subscription) !== input.subscriptionRef ||
+        stripeObjectRef(invoice.customer) !== input.customerRef || invoice.status !== "draft" ||
+        invoice.auto_advance !== false || Boolean(invoice.livemode) !== (env.PAYMENT_EXPECT_LIVEMODE === "true")
+      ) throw providerError("stripe_invoice_list_identity_mismatch", "Renewal invoice discovery failed.", true);
+      invoices.push(invoice);
+      if (invoices.length >= 20) break;
+    }
+    if (page.has_more !== true) break;
+    cursor = page.data.at(-1)?.id;
+    if (!/^in_[A-Za-z0-9]+$/.test(String(cursor || "")) || !page.data.length) {
+      throw providerError("stripe_invoice_list_cursor", "Renewal invoice discovery failed.", true);
+    }
+  }
+  return invoices.sort((left, right) => Number(left.created || 0) - Number(right.created || 0));
+}
+
 export async function retrieveStripeWebhookEndpoint(endpointId, env, fetchImpl = fetch) {
   if (!/^we_[A-Za-z0-9]+$/.test(endpointId || "")) {
     throw providerError("stripe_invalid_webhook_endpoint", "Invalid webhook endpoint reference.");
@@ -278,6 +314,64 @@ export async function pauseStripeSubscriptionCollection(input, env, fetchImpl = 
     throw providerError("stripe_subscription_pause_unconfirmed", "The subscription could not be paused.");
   }
   return subscription;
+}
+
+export async function guardStripeSubscriptionCollection(input, env, fetchImpl = fetch) {
+  if (
+    !/^sub_[A-Za-z0-9]+$/.test(input?.subscriptionRef || "") ||
+    !/^[A-Za-z0-9._:-]{16,200}$/.test(input?.idempotencyKey || "")
+  ) throw providerError("stripe_invalid_subscription_guard", "Renewal collection could not be guarded.");
+  const form = new URLSearchParams();
+  form.set("pause_collection[behavior]", "keep_as_draft");
+  const subscription = await stripeRequest(`/subscriptions/${encodeURIComponent(input.subscriptionRef)}`, {
+    method: "POST",
+    form,
+    idempotencyKey: input.idempotencyKey
+  }, env, fetchImpl);
+  if (subscription.id !== input.subscriptionRef || subscription.pause_collection?.behavior !== "keep_as_draft") {
+    throw providerError("stripe_subscription_guard_unconfirmed", "Renewal collection could not be guarded.", true, true);
+  }
+  return subscription;
+}
+
+export async function finalizeStripeInvoice(input, env, fetchImpl = fetch) {
+  validateInvoiceMutation(input, "finalize");
+  const form = new URLSearchParams({ auto_advance: "false" });
+  const invoice = await stripeRequest(`/invoices/${encodeURIComponent(input.invoiceRef)}/finalize`, {
+    method: "POST",
+    form,
+    idempotencyKey: input.idempotencyKey
+  }, env, fetchImpl);
+  if (invoice.id !== input.invoiceRef || invoice.status !== "open" || invoice.auto_advance !== false) {
+    throw providerError("stripe_invoice_finalize_unconfirmed", "The renewal invoice could not be finalized.", true, true);
+  }
+  return invoice;
+}
+
+export async function payStripeInvoice(input, env, fetchImpl = fetch) {
+  validateInvoiceMutation(input, "pay");
+  const invoice = await stripeRequest(`/invoices/${encodeURIComponent(input.invoiceRef)}/pay`, {
+    method: "POST",
+    form: new URLSearchParams(),
+    idempotencyKey: input.idempotencyKey
+  }, env, fetchImpl);
+  if (invoice.id !== input.invoiceRef) {
+    throw providerError("stripe_invoice_payment_unconfirmed", "The renewal payment outcome is unclear.", true, true);
+  }
+  return invoice;
+}
+
+export async function voidStripeInvoice(input, env, fetchImpl = fetch) {
+  validateInvoiceMutation(input, "void");
+  const invoice = await stripeRequest(`/invoices/${encodeURIComponent(input.invoiceRef)}/void`, {
+    method: "POST",
+    form: new URLSearchParams(),
+    idempotencyKey: input.idempotencyKey
+  }, env, fetchImpl);
+  if (invoice.id !== input.invoiceRef || invoice.status !== "void") {
+    throw providerError("stripe_invoice_void_unconfirmed", "The renewal invoice could not be voided.", true, true);
+  }
+  return invoice;
 }
 
 export async function createStripePortalSession(input, env, fetchImpl = fetch) {
@@ -337,6 +431,13 @@ function setAddress(form, prefix, address) {
   form.set(`${prefix}[country]`, "US");
 }
 
+function validateInvoiceMutation(input, action) {
+  if (
+    !/^in_[A-Za-z0-9]+$/.test(input?.invoiceRef || "") ||
+    !new RegExp(`^[A-Za-z0-9._:-]{16,200}:${action}$`).test(input?.idempotencyKey || "")
+  ) throw providerError(`stripe_invalid_invoice_${action}`, "The renewal invoice operation is invalid.");
+}
+
 async function stripeRequest(path, options, env, fetchImpl) {
   if (!/^\d{4}-\d{2}-\d{2}\.[a-z]+$/.test(String(env.PAYMENT_PROVIDER_API_VERSION || ""))) {
     throw providerError("stripe_api_version_unconfigured", "The payment provider API version is not pinned.");
@@ -368,7 +469,10 @@ async function stripeRequest(path, options, env, fetchImpl) {
     // Stripe rate limiters and lock timeouts reject 429 requests before the
     // idempotency layer executes them, so they are retryable but not ambiguous.
     const ambiguous = mutating && (response.status >= 500 || idempotencyAmbiguity);
-    throw providerError(`stripe_${code}`, "The payment provider could not create the session.", retryable, ambiguous);
+    const error = providerError(`stripe_${code}`, "The payment provider could not create the session.", retryable, ambiguous);
+    error.httpStatus = response.status;
+    error.cachedFailure = response.status >= 500;
+    throw error;
   }
   if (!parsed) throw providerError("stripe_invalid_response", "The payment provider returned an invalid response.", true, mutating);
   return payload;
@@ -398,4 +502,8 @@ function providerError(code, message, retryable = false, ambiguous = false) {
   error.retryable = retryable;
   error.ambiguous = ambiguous;
   return error;
+}
+
+function stripeObjectRef(value) {
+  return typeof value === "string" ? value : value?.id;
 }

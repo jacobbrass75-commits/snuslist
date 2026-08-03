@@ -5,8 +5,13 @@ export const STRIPE_WEBHOOK_PROBE_TTL_MS = 24 * 60 * 60 * 1000;
 export const REQUIRED_STRIPE_WEBHOOK_EVENTS = Object.freeze([
   "checkout.session.completed",
   "checkout.session.async_payment_succeeded",
+  "invoice.created",
+  "invoice.finalized",
+  "invoice.finalization_failed",
   "invoice.paid",
   "invoice.payment_failed",
+  "invoice.payment_action_required",
+  "invoice.voided",
   "customer.subscription.updated",
   "customer.subscription.deleted",
   "checkout.session.expired",

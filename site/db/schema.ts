@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { check, index, integer, primaryKey, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 
 const timestamps = {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
@@ -553,7 +553,7 @@ export const commerceOutbox = sqliteTable(
   (table) => [
     uniqueIndex("uq_commerce_outbox_subject_kind").on(table.subjectRef, table.kind),
     index("idx_commerce_outbox_status_attempt").on(table.status, table.nextAttemptAt),
-    check("ck_commerce_outbox_kind", sql`${table.kind} IN ('order_confirmation', 'operator_new_order', 'operator_paid_exception', 'delivery_update')`),
+    check("ck_commerce_outbox_kind", sql`${table.kind} IN ('order_confirmation', 'operator_new_order', 'operator_paid_exception', 'delivery_update', 'subscription_payment_failure', 'operator_subscription_payment_failure')`),
     check("ck_commerce_outbox_status", sql`${table.status} IN ('pending', 'sending', 'sent', 'failed')`),
     check("ck_commerce_outbox_attempts", sql`${table.attempts} BETWEEN 0 AND 12`)
   ]
@@ -698,7 +698,8 @@ export const deliveryRouteReservations = sqliteTable(
   {
     id: text("id").primaryKey(),
     slotId: text("slot_id").notNull().references(() => deliveryRouteSlots.id),
-    checkoutId: text("checkout_id").notNull().references(() => checkoutAttempts.id, { onDelete: "cascade" }),
+    checkoutId: text("checkout_id").references(() => checkoutAttempts.id, { onDelete: "cascade" }),
+    renewalAttemptId: text("renewal_attempt_id").references((): AnySQLiteColumn => subscriptionRenewalAttempts.id),
     orderId: text("order_id").references(() => orders.id),
     deliveryId: text("delivery_id").references(() => deliveries.id),
     status: text("status").notNull().default("held"),
@@ -707,7 +708,9 @@ export const deliveryRouteReservations = sqliteTable(
   },
   (table) => [
     uniqueIndex("uq_route_reservation_checkout_slot").on(table.checkoutId, table.slotId),
+    uniqueIndex("uq_route_reservation_renewal_slot").on(table.renewalAttemptId, table.slotId),
     index("idx_route_reservations_slot_status").on(table.slotId, table.status, table.holdExpiresAt),
+    check("ck_route_reservation_owner", sql`(${table.checkoutId} IS NOT NULL) <> (${table.renewalAttemptId} IS NOT NULL)`),
     check("ck_route_reservation_status", sql`${table.status} IN ('held', 'confirmed', 'released', 'expired', 'completed', 'failed', 'cancelled')`),
     check("ck_route_reservation_expiry", sql`${table.holdExpiresAt} > ${table.createdAt}`)
   ]
@@ -815,6 +818,9 @@ export const subscriptions = sqliteTable(
     ageVerificationRef: text("age_verification_ref").notNull(),
     nextChargeAt: integer("next_charge_at", { mode: "timestamp_ms" }),
     cancelAt: integer("cancel_at", { mode: "timestamp_ms" }),
+    collectionGuarded: integer("collection_guarded", { mode: "boolean" }).notNull().default(false),
+    collectionGuardedAt: integer("collection_guarded_at", { mode: "timestamp_ms" }),
+    renewalScanAt: integer("renewal_scan_at", { mode: "timestamp_ms" }),
     ...timestamps
   },
   (table) => [
@@ -822,7 +828,8 @@ export const subscriptions = sqliteTable(
     uniqueIndex("uq_subscriptions_manage_token").on(table.manageTokenHash),
     index("idx_subscriptions_manage_token_expiry").on(table.manageTokenExpiresAt, table.manageTokenRevokedAt),
     check("ck_subscription_status", sql`${table.status} IN ('active', 'paused', 'past_due', 'cancelled', 'ended')`),
-    check("ck_subscription_cadence", sql`${table.cadenceDays} BETWEEN 7 AND 365`)
+    check("ck_subscription_cadence", sql`${table.cadenceDays} BETWEEN 7 AND 365`),
+    check("ck_subscription_collection_guard", sql`(${table.collectionGuarded} = 0 AND ${table.collectionGuardedAt} IS NULL) OR (${table.collectionGuarded} = 1 AND ${table.collectionGuardedAt} IS NOT NULL)`)
   ]
 );
 
@@ -840,6 +847,70 @@ export const subscriptionItems = sqliteTable(
     primaryKey({ columns: [table.subscriptionId, table.sku] }),
     check("ck_subscription_item_quantity", sql`${table.quantity} BETWEEN 1 AND 24`),
     check("ck_subscription_item_amount", sql`${table.unitAmount} > 0`)
+  ]
+);
+
+export const subscriptionRenewalAttempts = sqliteTable(
+  "subscription_renewal_attempts",
+  {
+    id: text("id").primaryKey(),
+    providerInvoiceRef: text("provider_invoice_ref").notNull(),
+    subscriptionId: text("subscription_id").notNull().references(() => subscriptions.id),
+    createdEventId: text("created_event_id").notNull(),
+    billingPeriodStart: integer("billing_period_start", { mode: "timestamp_ms" }).notNull(),
+    billingPeriodEnd: integer("billing_period_end", { mode: "timestamp_ms" }).notNull(),
+    routeSlotId: text("route_slot_id").references(() => deliveryRouteSlots.id),
+    policyEvidenceRef: text("policy_evidence_ref").notNull(),
+    manifestDigest: text("manifest_digest").notNull(),
+    subtotalAmount: integer("subtotal_amount").notNull(),
+    deliveryAmount: integer("delivery_amount").notNull(),
+    amountTotal: integer("amount_total"),
+    currency: text("currency").notNull().default("usd"),
+    providerPaymentRef: text("provider_payment_ref"),
+    status: text("status").notNull().default("planning"),
+    finalizeIdempotencyKey: text("finalize_idempotency_key").notNull(),
+    payIdempotencyKey: text("pay_idempotency_key").notNull(),
+    voidIdempotencyKey: text("void_idempotency_key").notNull(),
+    leaseUntil: integer("lease_until", { mode: "timestamp_ms" }),
+    attempts: integer("attempts").notNull().default(0),
+    lastErrorCode: text("last_error_code"),
+    processedAt: integer("processed_at", { mode: "timestamp_ms" }),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("uq_subscription_renewal_attempt_invoice").on(table.providerInvoiceRef),
+    uniqueIndex("uq_subscription_renewal_attempt_period").on(table.subscriptionId, table.billingPeriodStart, table.billingPeriodEnd),
+    uniqueIndex("uq_subscription_renewal_attempt_created_event").on(table.createdEventId),
+    uniqueIndex("uq_subscription_renewal_attempt_payment").on(table.providerPaymentRef),
+    index("idx_subscription_renewal_attempt_status_lease").on(table.status, table.leaseUntil),
+    check("ck_subscription_renewal_attempt_period", sql`${table.billingPeriodStart} < ${table.billingPeriodEnd}`),
+    check("ck_subscription_renewal_attempt_currency", sql`${table.currency} = 'usd'`),
+    check("ck_subscription_renewal_attempt_amounts", sql`${table.subtotalAmount} >= 0 AND ${table.deliveryAmount} >= 0 AND (${table.amountTotal} IS NULL OR ${table.amountTotal} >= 0)`),
+    check("ck_subscription_renewal_attempt_digest", sql`length(${table.manifestDigest}) = 64`),
+    check("ck_subscription_renewal_attempt_status", sql`${table.status} IN ('planning', 'held', 'finalize_dispatching', 'finalized', 'pay_dispatching', 'paid', 'materializing', 'fulfilled', 'void_dispatching', 'voided', 'blocked', 'paid_exception')`),
+    check("ck_subscription_renewal_attempt_attempts", sql`${table.attempts} >= 0`)
+  ]
+);
+
+export const subscriptionRenewalInventoryReservations = sqliteTable(
+  "subscription_renewal_inventory_reservations",
+  {
+    id: text("id").primaryKey(),
+    renewalAttemptId: text("renewal_attempt_id").notNull().references(() => subscriptionRenewalAttempts.id),
+    lotId: text("lot_id").notNull().references(() => inventoryLots.id),
+    sku: text("sku").notNull().references(() => catalogSkus.sku),
+    quantity: integer("quantity").notNull(),
+    status: text("status").notNull().default("reserved"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    releasedAt: integer("released_at", { mode: "timestamp_ms" }),
+    consumedAt: integer("consumed_at", { mode: "timestamp_ms" })
+  },
+  (table) => [
+    uniqueIndex("uq_subscription_renewal_inventory_lot").on(table.renewalAttemptId, table.lotId),
+    index("idx_subscription_renewal_inventory_status").on(table.status, table.updatedAt),
+    check("ck_subscription_renewal_inventory_quantity", sql`${table.quantity} > 0`),
+    check("ck_subscription_renewal_inventory_status", sql`${table.status} IN ('reserved', 'released', 'consumed')`)
   ]
 );
 

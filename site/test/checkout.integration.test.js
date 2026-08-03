@@ -760,12 +760,14 @@ test("verified checkout reserves inventory and fulfills one order from a signed 
   assert.equal((await blockedSchedule.json()).error, "delivery_controls_inactive");
   native.prepare("UPDATE compliance_controls SET approved = 1 WHERE control = 'delivery_permit'").run();
 
+  Date.now = () => Number(detail.route.startsAt) - 20 * 60 * 1000;
   const serverAssignedSchedule = await callApi(worker, env, `/api/v1/internal/deliveries/${deliveryId}/transitions`, {
     method: "POST",
     headers: operatorHeaders,
     body: { action: "schedule", employeeRef: "not-on-roster", scheduledAt: now + 60 * 60 * 1000 }
   });
   assert.equal(serverAssignedSchedule.status, 200, await serverAssignedSchedule.clone().text());
+  Date.now = () => now;
   assert.deepEqual({ ...native.prepare("SELECT assigned_employee_ref, scheduled_at FROM deliveries WHERE id = ?").get(deliveryId) }, {
     assigned_employee_ref: "employee_7",
     scheduled_at: now + 2 * 24 * 60 * 60 * 1000

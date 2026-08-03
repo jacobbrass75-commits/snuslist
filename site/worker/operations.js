@@ -293,10 +293,21 @@ export async function getOperationsReadiness(request, env) {
             OR (status = 'received' AND received_at < ?)) AS stale_payment_events,
         (SELECT COUNT(*) FROM payment_events
           WHERE status = 'failed' AND attempts < 24 AND COALESCE(error_code, '') != 'webhook_attempts_exhausted'
-            AND COALESCE(last_attempt_at, received_at) >= ?) AS retrying_payment_events
+            AND COALESCE(last_attempt_at, received_at) >= ?) AS retrying_payment_events,
+        (SELECT COUNT(*) FROM subscriptions
+          WHERE status = 'active' AND collection_guarded != 1) AS unguarded_active_subscriptions,
+        (SELECT COUNT(*) FROM subscription_renewal_attempts
+          WHERE status NOT IN ('fulfilled', 'voided', 'paid_exception') AND updated_at < ?) AS stale_renewal_attempts,
+        (SELECT COUNT(*) FROM subscription_renewal_attempts
+          WHERE status IN ('paid', 'materializing') AND updated_at < ?) AS paid_unmaterialized_renewals,
+        (SELECT COUNT(*) FROM delivery_route_reservations reservation
+          JOIN delivery_route_slots slot ON slot.id = reservation.slot_id
+          WHERE reservation.renewal_attempt_id IS NOT NULL AND reservation.status = 'held'
+            AND slot.cutoff_at <= ?) AS renewal_holds_past_cutoff
     `).bind(
       now - 5 * 60 * 1000, now - 5 * 60 * 1000,
-      now - 15 * 60 * 1000, now - 5 * 60 * 1000, now - 5 * 60 * 1000, now - 15 * 60 * 1000
+      now - 15 * 60 * 1000, now - 5 * 60 * 1000, now - 5 * 60 * 1000, now - 15 * 60 * 1000,
+      now - 5 * 60 * 1000, now - 5 * 60 * 1000, now
     ).first(),
     env.DB.prepare("SELECT status, started_at, completed_at, last_success_at, last_error_code FROM maintenance_state WHERE id = 1").first(),
     env.DB.prepare(`
@@ -423,6 +434,10 @@ export async function getOperationsReadiness(request, env) {
   const retryingPaymentEvents = Number(exceptions?.retrying_payment_events || 0);
   const staleCheckoutSessions = Number(exceptions?.stale_checkout_sessions || 0);
   const retryingCheckoutSessions = Number(exceptions?.retrying_checkout_sessions || 0);
+  const renewalRecoveryIssues = Number(exceptions?.unguarded_active_subscriptions || 0)
+    + Number(exceptions?.stale_renewal_attempts || 0)
+    + Number(exceptions?.paid_unmaterialized_renewals || 0)
+    + Number(exceptions?.renewal_holds_past_cutoff || 0);
   const maintenanceHealthy = ["succeeded", "running"].includes(maintenance?.status)
     && Number(maintenance.last_success_at || 0) >= now - 15 * 60 * 1000
     && (maintenance.status !== "running" || Number(maintenance.started_at || 0) >= now - 15 * 60 * 1000);
@@ -500,6 +515,15 @@ export async function getOperationsReadiness(request, env) {
     readinessCheck("checkout_recovery", "Checkout-session recovery", staleCheckoutSessions ? "blocked" : retryingCheckoutSessions ? "warning" : "ready",
       staleCheckoutSessions ? `${staleCheckoutSessions} checkout session${staleCheckoutSessions === 1 ? " has" : "s have"} an unresolved provider outcome.` : retryingCheckoutSessions ? `${retryingCheckoutSessions} checkout session${retryingCheckoutSessions === 1 ? " is" : "s are"} inside the recovery window.` : "No checkout sessions have an ambiguous provider outcome.",
       staleCheckoutSessions ? "Reconcile the saved Stripe request before releasing inventory or accepting more orders." : "Retry with the saved request until the provider session is recorded."),
+    readinessCheck(
+      "subscription_recovery",
+      "Renewal pre-charge recovery",
+      renewalRecoveryIssues ? "blocked" : "ready",
+      renewalRecoveryIssues
+        ? `${Number(exceptions?.unguarded_active_subscriptions || 0)} unguarded active subscription${Number(exceptions?.unguarded_active_subscriptions || 0) === 1 ? "" : "s"}; ${Number(exceptions?.stale_renewal_attempts || 0)} stale renewal attempt${Number(exceptions?.stale_renewal_attempts || 0) === 1 ? "" : "s"}; ${Number(exceptions?.paid_unmaterialized_renewals || 0)} paid renewal${Number(exceptions?.paid_unmaterialized_renewals || 0) === 1 ? "" : "s"} awaiting an order; ${Number(exceptions?.renewal_holds_past_cutoff || 0)} route hold${Number(exceptions?.renewal_holds_past_cutoff || 0) === 1 ? "" : "s"} past cutoff.`
+        : "Every active monthly subscription is provider-guarded and no renewal claim is stale, past cutoff, or paid without an order.",
+      renewalRecoveryIssues ? "Reconcile Stripe state before enabling or continuing monthly renewal." : "Keep the one-minute reconciler and exact webhook event set active."
+    ),
     readinessCheck("maintenance", "Maintenance heartbeat", maintenanceHealthy ? "ready" : "blocked", maintenanceHealthy ? `Last succeeded ${relativeMinutes(now, maintenance.last_success_at)}.` : maintenance?.status === "failed" ? `The last maintenance run failed (${reasonLabel(maintenance.last_error_code)}).` : "No successful maintenance run was recorded in the last 15 minutes.", maintenanceHealthy ? "Keep the one-minute schedule and alert if this check ages out." : "Restore the scheduled worker before opening the list or checkout."),
     readinessCheck("waitlist", "Snus List", waitlistEffectiveOpen ? "ready" : settings?.waitlist_open === 1 ? "blocked" : "waiting",
       `${Number(settings?.waitlist_active || 0)} confirmed, ${Number(settings?.waitlist_pending || 0)} pending, ${Math.max(0, Math.min(100, Number(settings?.waitlist_capacity || 0)) - Number(settings?.waitlist_active || 0) - Number(settings?.waitlist_pending || 0))} of 100 maximum places remaining; ${Number(settings?.waitlist_legacy || 0)} legacy token and ${Number(settings?.waitlist_stale_consent || 0)} stale-consent record${Number(settings?.waitlist_legacy || 0) + Number(settings?.waitlist_stale_consent || 0) === 1 ? "" : "s"}; public signup is ${waitlistEffectiveOpen ? "open" : "closed"}.`,
@@ -523,6 +547,7 @@ export async function getOperationsReadiness(request, env) {
       retryingPaymentEvents,
       staleCheckoutSessions,
       retryingCheckoutSessions,
+      renewalRecoveryIssues,
       activeSubscriptions: Number(subscriptions?.active || 0)
     },
     checks,
@@ -868,9 +893,9 @@ export async function createDeliveryRouteSlot(request, env) {
   const now = Date.now();
   const zoneId = String(input?.zoneId || "").trim();
   if (!/^[A-Za-z0-9._:-]{2,80}$/.test(zoneId)) throw httpError(400, "invalid_zone_id", "Enter a valid active delivery-zone reference.");
-  const startsAt = parseTimestamp(input?.startsAt);
-  const endsAt = parseTimestamp(input?.endsAt);
-  const cutoffAt = parseTimestamp(input?.cutoffAt);
+  const startsAt = parseMountainRouteTimestamp(input?.startsAtLocal, input?.timeZone);
+  const endsAt = parseMountainRouteTimestamp(input?.endsAtLocal, input?.timeZone);
+  const cutoffAt = parseMountainRouteTimestamp(input?.cutoffAtLocal, input?.timeZone);
   const stopCapacity = Number(input?.stopCapacity);
   const employeeRef = validateEmployeeRef(input?.employeeRef, env);
   const evidenceRef = String(input?.evidenceRef || "").trim();
@@ -1375,11 +1400,12 @@ export async function getOperationsOrder(request, env, orderId) {
         (SELECT COUNT(*) FROM delivery_route_reservations reservation
           WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) AS reserved_stops
       FROM delivery_route_slots slot
-      WHERE slot.zone_id = ? AND slot.status = 'open' AND slot.starts_at >= ? AND slot.ends_at <= ?
+      WHERE slot.zone_id = ? AND slot.status = 'open' AND slot.cutoff_at > ?
+        AND slot.starts_at >= ? AND slot.ends_at <= ?
         AND (SELECT COUNT(*) FROM delivery_route_reservations reservation
           WHERE reservation.slot_id = slot.id AND reservation.status IN ('held', 'confirmed')) < slot.stop_capacity
       ORDER BY slot.starts_at LIMIT 20
-    `).bind(row.zone_id, Date.now() + 15 * 60 * 1000, Date.now() + OPERATING_HORIZON_MS).all(),
+    `).bind(row.zone_id, Date.now() + 15 * 60 * 1000, Date.now() + 15 * 60 * 1000, Date.now() + OPERATING_HORIZON_MS).all(),
     env.DB.prepare(`
       SELECT id, lot_id, from_bucket, to_bucket, quantity, reason_code, evidence_ref, actor_ref, occurred_at, recorded_at
       FROM inventory_custody_movements WHERE order_id = ? ORDER BY recorded_at, id
@@ -1610,8 +1636,12 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
       SELECT slot.* FROM delivery_route_slots slot
       WHERE slot.id = ? AND slot.zone_id = ?
         AND slot.status IN (${delivery.status === "failed" ? "'open'" : "'open', 'closed'"})
+        AND (? != 'failed' OR slot.cutoff_at > ?)
         AND slot.starts_at >= ? AND slot.ends_at <= ?
-    `).bind(requestedSlotId, delivery.zone_id, now + 15 * 60 * 1000, now + OPERATING_HORIZON_MS).first();
+    `).bind(
+      requestedSlotId, delivery.zone_id, delivery.status, now + 15 * 60 * 1000,
+      now + 15 * 60 * 1000, now + OPERATING_HORIZON_MS
+    ).first();
     if (!routeSlot) throw httpError(409, "route_slot_unavailable", "That attended route is no longer available for this delivery.");
     const employeeRef = validateEmployeeRef(routeSlot.assigned_employee_ref, env);
     const scheduledAt = Number(routeSlot.starts_at);
@@ -1620,10 +1650,15 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
     if (delivery.status === "failed") {
       beforeTransition.push(env.DB.prepare(`
         INSERT INTO delivery_route_reservations (
-          id, slot_id, checkout_id, order_id, delivery_id, status, hold_expires_at, created_at, updated_at
-        ) SELECT ?, ?, orders.checkout_id, orders.id, delivery.id, 'confirmed', ?, ?, ?
-        FROM deliveries delivery JOIN orders ON orders.id = delivery.order_id
-        WHERE delivery.id = ? AND delivery.status = 'failed' AND orders.checkout_id IS NOT NULL
+          id, slot_id, checkout_id, renewal_attempt_id, order_id, delivery_id,
+          status, hold_expires_at, created_at, updated_at
+        ) SELECT ?, ?, orders.checkout_id, attempt.id, orders.id, delivery.id, 'confirmed', ?, ?, ?
+        FROM deliveries delivery
+        JOIN orders ON orders.id = delivery.order_id
+        LEFT JOIN subscription_renewal_attempts attempt
+          ON attempt.subscription_id = orders.subscription_id AND attempt.provider_invoice_ref = orders.provider_invoice_ref
+        WHERE delivery.id = ? AND delivery.status = 'failed'
+          AND ((orders.checkout_id IS NOT NULL AND attempt.id IS NULL) OR (orders.checkout_id IS NULL AND attempt.id IS NOT NULL))
       `).bind(crypto.randomUUID(), routeSlot.id, Number(routeSlot.starts_at), now, now, deliveryId));
     }
     statement = env.DB.prepare(`
@@ -1636,7 +1671,7 @@ export async function transitionDelivery(request, env, deliveryId, ctx) {
         AND EXISTS (
           SELECT 1 FROM delivery_route_reservations reservation
           JOIN orders ON orders.id = deliveries.order_id
-          WHERE reservation.checkout_id = orders.checkout_id
+          WHERE reservation.order_id = orders.id
             AND reservation.slot_id = ? AND reservation.delivery_id = deliveries.id
             AND reservation.status = 'confirmed'
         )
@@ -1841,6 +1876,54 @@ function parseTimestamp(value) {
   const timestamp = typeof value === "number" ? value : Date.parse(String(value || ""));
   if (!Number.isFinite(timestamp)) throw httpError(400, "invalid_schedule", "Enter a valid delivery time.");
   return Math.trunc(timestamp);
+}
+
+export function parseMountainRouteTimestamp(value, timeZone) {
+  if (String(timeZone || "").trim() !== "America/Denver") {
+    throw httpError(400, "route_slot_timezone_invalid", "Route times must use America/Denver Mountain Time.");
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(value || "").trim());
+  if (!match) throw httpError(400, "route_slot_time_invalid", "Enter a complete Mountain Time route date and time.");
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText = "00"] = match;
+  const expected = {
+    year: Number(yearText),
+    month: Number(monthText),
+    day: Number(dayText),
+    hour: Number(hourText),
+    minute: Number(minuteText),
+    second: Number(secondText)
+  };
+  const calendarCheck = new Date(Date.UTC(expected.year, expected.month - 1, expected.day, expected.hour, expected.minute, expected.second));
+  if (
+    expected.year < 2020 || expected.year > 2100 ||
+    calendarCheck.getUTCFullYear() !== expected.year || calendarCheck.getUTCMonth() !== expected.month - 1 ||
+    calendarCheck.getUTCDate() !== expected.day || calendarCheck.getUTCHours() !== expected.hour ||
+    calendarCheck.getUTCMinutes() !== expected.minute || calendarCheck.getUTCSeconds() !== expected.second
+  ) {
+    throw httpError(400, "route_slot_time_invalid", "Enter a valid Mountain Time route date and time.");
+  }
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Denver",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  });
+  const localAsUtc = calendarCheck.getTime();
+  const matches = [6, 7].map((offsetHours) => localAsUtc + offsetHours * 60 * 60 * 1000).filter((candidate) => {
+    const actual = Object.fromEntries(formatter.formatToParts(candidate).filter((part) => part.type !== "literal").map((part) => [part.type, Number(part.value)]));
+    return Object.entries(expected).every(([key, part]) => actual[key] === part);
+  });
+  if (matches.length === 0) {
+    throw httpError(400, "route_slot_time_nonexistent", "That Mountain Time does not exist because the clocks move forward. Choose another time.");
+  }
+  if (matches.length > 1) {
+    throw httpError(400, "route_slot_time_ambiguous", "That Mountain Time occurs twice because the clocks move back. Choose another time.");
+  }
+  return matches[0];
 }
 
 function clampInteger(value, minimum, maximum, fallback) {

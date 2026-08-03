@@ -3,12 +3,17 @@ import test from "node:test";
 import {
   createStripePortalSession,
   createStripeSession,
+  finalizeStripeInvoice,
+  guardStripeSubscriptionCollection,
+  listStripeDraftSubscriptionInvoices,
+  payStripeInvoice,
   pauseStripeSubscriptionCollection,
   retrieveStripeCharge,
   retrieveStripeInvoice,
   retrieveStripeSession,
   retrieveStripeSubscription,
-  retrieveStripeWebhookEndpoint
+  retrieveStripeWebhookEndpoint,
+  voidStripeInvoice
 } from "../worker/payments/stripe.js";
 
 const env = {
@@ -423,6 +428,61 @@ test("Stripe subscription reads and collection pauses are authenticated and idem
   assert.match(calls[0].url, /subscriptions\/sub_monthly123$/);
   assert.equal(calls[1].options.headers["Idempotency-Key"], "renewal-paid-exception:in_monthly123");
   assert.equal(new URLSearchParams(calls[1].options.body).get("pause_collection[behavior]"), "void");
+});
+
+test("Stripe renewal guard, finalize, pay, and void calls are explicit and idempotent", async () => {
+  const calls = [];
+  const fakeFetch = async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith("/subscriptions/sub_guarded123")) {
+      return Response.json({ id: "sub_guarded123", pause_collection: { behavior: "keep_as_draft" } });
+    }
+    if (url.endsWith("/invoices/in_guarded123/finalize")) {
+      return Response.json({ id: "in_guarded123", status: "open", auto_advance: false });
+    }
+    if (url.endsWith("/invoices/in_guarded123/pay")) {
+      return Response.json({ id: "in_guarded123", status: "paid", paid: true, payment_intent: "pi_guarded123" });
+    }
+    return Response.json({ id: "in_guarded123", status: "void" });
+  };
+  await guardStripeSubscriptionCollection({
+    subscriptionRef: "sub_guarded123",
+    idempotencyKey: "subscription-collection-guard:checkout123"
+  }, env, fakeFetch);
+  await finalizeStripeInvoice({ invoiceRef: "in_guarded123", idempotencyKey: "renewal:in_guarded123:finalize" }, env, fakeFetch);
+  await payStripeInvoice({ invoiceRef: "in_guarded123", idempotencyKey: "renewal:in_guarded123:pay" }, env, fakeFetch);
+  await voidStripeInvoice({ invoiceRef: "in_guarded123", idempotencyKey: "renewal:in_guarded123:void" }, env, fakeFetch);
+  assert.equal(new URLSearchParams(calls[0].options.body).get("pause_collection[behavior]"), "keep_as_draft");
+  assert.equal(new URLSearchParams(calls[1].options.body).get("auto_advance"), "false");
+  assert.deepEqual(calls.map((call) => call.options.headers["Idempotency-Key"]), [
+    "subscription-collection-guard:checkout123",
+    "renewal:in_guarded123:finalize",
+    "renewal:in_guarded123:pay",
+    "renewal:in_guarded123:void"
+  ]);
+});
+
+test("Stripe renewal discovery lists only guarded draft invoices for one subscription customer", async () => {
+  const calls = [];
+  const invoices = await listStripeDraftSubscriptionInvoices({
+    subscriptionRef: "sub_guarded123",
+    customerRef: "cus_guarded123"
+  }, env, async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({
+      data: [
+        { id: "in_later123", subscription: "sub_guarded123", customer: "cus_guarded123", status: "draft", auto_advance: false, livemode: false, created: 2 },
+        { id: "in_earlier123", subscription: "sub_guarded123", customer: "cus_guarded123", status: "draft", auto_advance: false, livemode: false, created: 1 }
+      ],
+      has_more: false
+    });
+  });
+  assert.deepEqual(invoices.map((invoice) => invoice.id), ["in_earlier123", "in_later123"]);
+  const query = new URL(calls[0].url).searchParams;
+  assert.equal(query.get("subscription"), "sub_guarded123");
+  assert.equal(query.get("customer"), "cus_guarded123");
+  assert.equal(query.get("status"), "draft");
+  assert.equal(calls[0].options.method, "GET");
 });
 
 function stripePrice(id, unitAmount, recurring = false, product = "prod_rareMint") {
