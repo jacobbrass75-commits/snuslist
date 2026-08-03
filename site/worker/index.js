@@ -248,10 +248,12 @@ async function joinWaitlist(request, env, ctx) {
   const memberId = crypto.randomUUID();
   const confirmationToken = randomToken();
   const unsubscribeToken = randomToken();
+  const piiKeyVersion = Number(env.PII_KEY_VERSION || 1);
+  const piiEncryptionKey = piiKeyForVersion(env, piiKeyVersion);
   const [emailLookupHmac, encryptedEmail, encryptedFirstName, confirmationTokenHash, unsubscribeTokenHash] = await Promise.all([
     hmac(data.email, env.PII_LOOKUP_HMAC_KEY),
-    encryptText(data.email, env.PII_ENCRYPTION_KEY),
-    encryptText(data.firstName, env.PII_ENCRYPTION_KEY),
+    encryptText(data.email, piiEncryptionKey),
+    encryptText(data.firstName, piiEncryptionKey),
     sha256(confirmationToken),
     sha256(unsubscribeToken)
   ]);
@@ -290,7 +292,7 @@ async function joinWaitlist(request, env, ctx) {
   `).bind(
     memberId,
     emailLookupHmac,
-    Number(env.PII_KEY_VERSION || 1),
+    piiKeyVersion,
     encryptedEmail.cipher,
     encryptedEmail.iv,
     encryptedFirstName.cipher,
@@ -318,7 +320,7 @@ async function joinWaitlist(request, env, ctx) {
     const outboxId = crypto.randomUUID();
     const encryptedPayload = await encryptText(
       JSON.stringify({ email: data.email, firstName: data.firstName, confirmationUrl, unsubscribeUrl }),
-      piiKeyForVersion(env, row.pii_key_version),
+      piiEncryptionKey,
       `waitlist-outbox:${outboxId}`
     );
     await env.DB.batch([
@@ -329,7 +331,7 @@ async function joinWaitlist(request, env, ctx) {
         INSERT INTO waitlist_outbox (
           id, member_id, kind, payload_cipher, payload_iv, pii_key_version, status, attempts, next_attempt_at, created_at
         ) VALUES (?, ?, 'confirmation', ?, ?, ?, 'pending', 0, ?, ?)
-      `).bind(outboxId, result.id, encryptedPayload.cipher, encryptedPayload.iv, Number(env.PII_KEY_VERSION || 1), now, now)
+      `).bind(outboxId, result.id, encryptedPayload.cipher, encryptedPayload.iv, piiKeyVersion, now, now)
     ]);
     ctx.waitUntil(processWaitlistOutbox(env, outboxId));
   } else {
@@ -456,7 +458,7 @@ async function processWaitlistOutbox(env, outboxId) {
     const payload = JSON.parse(await decryptText(
       row.payload_cipher,
       row.payload_iv,
-      env.PII_ENCRYPTION_KEY,
+      piiKeyForVersion(env, row.pii_key_version),
       `waitlist-outbox:${row.id}`
     ));
     await sendWaitlistEmail(env, payload);
